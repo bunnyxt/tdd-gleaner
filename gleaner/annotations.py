@@ -1,7 +1,8 @@
 """Human annotation export and import through UTF-8 CSV.
 
 Each exported row is one snapshot. Editable columns are the two labels
-(``true`` or ``false``; every annotated row needs an answer), ``text_evidence``,
+(``true`` or ``false``; every annotated row needs an answer), ``text_evidence``
+(``sufficient`` or ``insufficient``),
 an optional ``rationale`` note, and ``annotator``. Context columns (title, desc, tags) are for reading only and
 are never used as import input.
 
@@ -22,7 +23,7 @@ EDITABLE = ["uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "an
 KEYS = ["aid", "snapshot_id", "base_revision", "input_sha256"]
 CONTEXT = ["title", "desc", "tags"]
 COLUMNS = KEYS + EDITABLE + CONTEXT
-TEXT_EVIDENCE = ("sufficient", "insufficient", "uncertain")
+TEXT_EVIDENCE = ("sufficient", "insufficient")
 LABEL_VALUES = {"true": 1, "false": 0}
 
 
@@ -70,7 +71,8 @@ def export_annotations(store: Store, out: Path, all_snapshots: bool = False) -> 
                     "base_revision": current["revision"],
                     "uses_voicebank": _label_text(current["uses_voicebank"]),
                     "is_vocal_work": _label_text(current["is_vocal_work"]),
-                    "text_evidence": current["text_evidence"],
+                    # older revisions may hold "uncertain"; export it blank so it must be answered again
+                    "text_evidence": current["text_evidence"] if current["text_evidence"] in TEXT_EVIDENCE else "",
                     "rationale": current["rationale"],
                     "annotator": current["annotator"],
                 })

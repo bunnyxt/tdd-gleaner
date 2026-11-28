@@ -493,6 +493,7 @@ class AnnotationTests(StoreTestCase):
             (dict(self.fill(dict(rows[0]), uses_voicebank="null")), "must be true or false"),
             (dict(self.fill(dict(rows[0]), is_vocal_work="")), "must be true or false"),
             (dict(self.fill(dict(rows[0]), text_evidence="enough")), "text_evidence"),
+            (dict(self.fill(dict(rows[0]), text_evidence="uncertain")), "text_evidence"),
             (dict(self.fill(dict(rows[0]), annotator="")), "annotator is required"),
             (dict(self.fill(dict(rows[0]), input_sha256="0" * 64)), "input_sha256 does not match"),
             (dict(self.fill(dict(rows[0]), aid="2")), "belongs to aid"),
@@ -546,11 +547,11 @@ class AnnotationTests(StoreTestCase):
             " annotator, rules_version, annotated_at, import_batch) VALUES ('snap-1-1', 1, NULL, 1, 'uncertain', 'old', 'a', 'rules-0', 't', 'b')")
         self.store.conn.commit()
         path2, rows2 = self.export("labels2.csv")
-        self.assertEqual(rows2[0]["uses_voicebank"], "")
+        self.assertEqual((rows2[0]["uses_voicebank"], rows2[0]["text_evidence"]), ("", ""))
         self.write_rows(path2, rows2)
         result = import_annotations(self.store, path2, "rules-2")
         self.assertIn("must be true or false", "\n".join(result["rejected"]))
-        rows2[0]["uses_voicebank"] = "true"
+        rows2[0].update({"uses_voicebank": "true", "text_evidence": "sufficient"})
         self.write_rows(path2, rows2)
         self.assertEqual(import_annotations(self.store, path2, "rules-2")["revisions_added"], 1)
 

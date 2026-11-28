@@ -88,12 +88,12 @@ Edit the file as plain text, or import every column as text. Spreadsheet program
 | --- | --- | --- |
 | `aid`, `snapshot_id`, `base_revision`, `input_sha256` | no | Row identity. Keep them as exported. |
 | `uses_voicebank`, `is_vocal_work` | yes | `true` or `false`. Every annotated row needs both answers. |
-| `text_evidence` | yes | `sufficient`, `insufficient`, or `uncertain` |
+| `text_evidence` | yes | `sufficient` or `insufficient`: whether the title, description and tags alone support the answers |
 | `rationale` | yes | Optional note written by the annotator, for what is unusual about this example (for example why it was hard to decide, or why the text alone is not enough). Leave it empty for ordinary examples. |
 | `annotator` | yes | Or pass `--annotator` |
 | `title`, `desc`, `tags` | no | For reading only; ignored on import |
 
-`import-annotations` applies each valid row and skips the rest, listing every skipped row with its line number and reason; the command exits with status 1 when any row was skipped. A row is skipped if it has an invalid value, does not match its snapshot's aid or input hash, or has a `base_revision` that is not the current revision. The last check catches both stale exports and re-imports of an already applied file. If one snapshot appears on several rows, all of them are skipped. Each applied row appends revision `base_revision + 1` with the given `--rules-version`; unchanged rows and rows whose editable columns (other than `annotator`) are all empty are left alone. Labels are binary: `null` is rejected. A revision stored before this rule with a missing label is exported with that label blank, so it has to be answered before the row can be imported again. Snapshots are never modified.
+`import-annotations` applies each valid row and skips the rest, listing every skipped row with its line number and reason; the command exits with status 1 when any row was skipped. A row is skipped if it has an invalid value, does not match its snapshot's aid or input hash, or has a `base_revision` that is not the current revision. The last check catches both stale exports and re-imports of an already applied file. If one snapshot appears on several rows, all of them are skipped. Each applied row appends revision `base_revision + 1` with the given `--rules-version`; unchanged rows and rows whose editable columns (other than `annotator`) are all empty are left alone. Labels are binary: `null` is rejected. A revision stored before these rules with a missing label, or with `text_evidence` set to `uncertain`, is exported with that value blank, so it has to be answered before the row can be imported again. Snapshots are never modified.
 
 ### Bundles
 
