@@ -1,8 +1,8 @@
 """Human annotation export and import through UTF-8 CSV.
 
-Each exported row is one snapshot. Editable columns are the two labels,
-``text_evidence``, ``rationale``, ``evidence_locator``, ``null_reason``, and
-``annotator``. Context columns (title, desc, tags) are for reading only and
+Each exported row is one snapshot. Editable columns are the two labels
+(``true`` or ``false``; every annotated row needs an answer), ``text_evidence``,
+an optional ``rationale`` note, and ``annotator``. Context columns (title, desc, tags) are for reading only and
 are never used as import input.
 
 Import locates rows by ``aid`` + ``snapshot_id`` + ``base_revision`` and
@@ -18,16 +18,17 @@ from typing import Dict, List, Optional, Tuple
 from .store import Store, StoreError
 from .util import Clock, parse_aid, utc_now
 
-EDITABLE = ["uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "evidence_locator", "null_reason", "annotator"]
+EDITABLE = ["uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "annotator"]
 KEYS = ["aid", "snapshot_id", "base_revision", "input_sha256"]
 CONTEXT = ["title", "desc", "tags"]
 COLUMNS = KEYS + EDITABLE + CONTEXT
 TEXT_EVIDENCE = ("sufficient", "insufficient", "uncertain")
-LABEL_VALUES = {"true": 1, "false": 0, "null": None}
+LABEL_VALUES = {"true": 1, "false": 0}
 
 
 def _label_text(value: Optional[int]) -> str:
-    return {1: "true", 0: "false", None: "null"}[value]
+    # Revisions made before labels became binary may hold NULL; export it blank so it must be answered again.
+    return {1: "true", 0: "false", None: ""}[value]
 
 
 def latest_revisions(store: Store) -> Dict[str, object]:
@@ -71,8 +72,6 @@ def export_annotations(store: Store, out: Path, all_snapshots: bool = False) -> 
                     "is_vocal_work": _label_text(current["is_vocal_work"]),
                     "text_evidence": current["text_evidence"],
                     "rationale": current["rationale"],
-                    "evidence_locator": current["evidence_locator"],
-                    "null_reason": current["null_reason"],
                     "annotator": current["annotator"],
                 })
             writer.writerow(row)
@@ -83,7 +82,7 @@ def _parse_row(line_no: int, row: Dict[str, str], default_annotator: Optional[st
     errors: List[str] = []
     where = f"line {line_no}"
     values = {k: (row.get(k) or "").strip() for k in KEYS + EDITABLE}
-    if not any(values[k] for k in EDITABLE if k != "annotator") and values["base_revision"] in ("", "0"):
+    if not any(values[k] for k in EDITABLE if k != "annotator"):
         return None, []  # untouched row
     try:
         aid = parse_aid(values["aid"])
@@ -99,15 +98,11 @@ def _parse_row(line_no: int, row: Dict[str, str], default_annotator: Optional[st
     for key in ("uses_voicebank", "is_vocal_work"):
         text = values[key].lower()
         if text not in LABEL_VALUES:
-            errors.append(f"{where}: {key} must be true, false, or null (got {values[key]!r})")
+            errors.append(f"{where}: {key} must be true or false (got {values[key]!r})")
         else:
             labels[key] = LABEL_VALUES[text]
     if values["text_evidence"] not in TEXT_EVIDENCE:
         errors.append(f"{where}: text_evidence must be one of {', '.join(TEXT_EVIDENCE)}")
-    if not values["rationale"]:
-        errors.append(f"{where}: rationale is required")
-    if labels and None in labels.values() and not values["null_reason"]:
-        errors.append(f"{where}: null_reason is required when a label is null")
     annotator = values["annotator"] or (default_annotator or "")
     if not annotator:
         errors.append(f"{where}: annotator is required (column or --annotator)")
@@ -116,14 +111,12 @@ def _parse_row(line_no: int, row: Dict[str, str], default_annotator: Optional[st
     return {
         "line": line_no, "aid": aid, "snapshot_id": values["snapshot_id"], "base_revision": base,
         "input_sha256": values["input_sha256"], **labels, "text_evidence": values["text_evidence"],
-        "rationale": values["rationale"], "evidence_locator": values["evidence_locator"],
-        "null_reason": values["null_reason"], "annotator": annotator,
+        "rationale": values["rationale"], "evidence_locator": "", "null_reason": "", "annotator": annotator,
     }, []
 
 
 def _same_as(current, parsed: dict) -> bool:
-    return all(current[k] == parsed[k] for k in (
-        "uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "evidence_locator", "null_reason", "annotator"))
+    return all(current[k] == parsed[k] for k in ("uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "annotator"))
 
 
 def import_annotations(
