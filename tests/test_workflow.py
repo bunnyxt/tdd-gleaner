@@ -431,7 +431,7 @@ class AnnotationTests(StoreTestCase):
 
     def fill(self, row, **values):
         base = {"uses_voicebank": "true", "is_vocal_work": "true", "text_evidence": "sufficient",
-                "rationale": "示例依据", "evidence_locator": "00:30", "null_reason": "", "annotator": "tester"}
+                "rationale": "示例依据", "annotator": "tester"}
         row.update(base)
         row.update(values)
         return row
@@ -439,20 +439,21 @@ class AnnotationTests(StoreTestCase):
     def revisions(self, sid):
         return [dict(r) for r in self.store.conn.execute("SELECT * FROM annotation WHERE snapshot_id = ? ORDER BY revision", (sid,))]
 
-    def test_round_trip_with_null_and_history(self):
+    def test_round_trip_with_history(self):
         path, rows = self.export()
         self.assertEqual([r["base_revision"] for r in rows], ["0", "0"])
         self.assertEqual(rows[0]["title"], "标题1")
+        self.assertNotIn("null_reason", rows[0])
         self.fill(rows[0])
-        self.fill(rows[1], uses_voicebank="null", text_evidence="uncertain", null_reason="混合演唱，待规则确认")
+        self.fill(rows[1], uses_voicebank="false", text_evidence="insufficient", rationale="")
         self.write_rows(path, rows)
         result = import_annotations(self.store, path, "rules-1", clock=self.clock)
         self.assertEqual(result["revisions_added"], 2)
         rev = self.revisions("snap-2-2")[0]
-        self.assertEqual((rev["uses_voicebank"], rev["is_vocal_work"], rev["rules_version"]), (None, 1, "rules-1"))
+        self.assertEqual((rev["uses_voicebank"], rev["is_vocal_work"], rev["rationale"], rev["rules_version"]), (0, 1, "", "rules-1"))
 
         path2, rows2 = self.export("labels2.csv")
-        self.assertEqual(rows2[1]["uses_voicebank"], "null")
+        self.assertEqual(rows2[1]["uses_voicebank"], "false")
         self.assertEqual(rows2[0]["base_revision"], "1")
         rows2[0]["is_vocal_work"] = "false"
         rows2[0]["rationale"] = "复查后修改"
@@ -489,9 +490,10 @@ class AnnotationTests(StoreTestCase):
     def test_validation_errors(self):
         path, rows = self.export()
         bad = [
-            (dict(self.fill(dict(rows[0]), uses_voicebank="null")), "null_reason is required"),
+            (dict(self.fill(dict(rows[0]), uses_voicebank="null")), "must be true or false"),
+            (dict(self.fill(dict(rows[0]), is_vocal_work="")), "must be true or false"),
             (dict(self.fill(dict(rows[0]), text_evidence="enough")), "text_evidence"),
-            (dict(self.fill(dict(rows[0]), rationale="")), "rationale is required"),
+            (dict(self.fill(dict(rows[0]), text_evidence="uncertain")), "text_evidence"),
             (dict(self.fill(dict(rows[0]), annotator="")), "annotator is required"),
             (dict(self.fill(dict(rows[0]), input_sha256="0" * 64)), "input_sha256 does not match"),
             (dict(self.fill(dict(rows[0]), aid="2")), "belongs to aid"),
@@ -526,6 +528,33 @@ class AnnotationTests(StoreTestCase):
         self.assertEqual((result["revisions_added"], result["untouched"]), (1, 1))
         self.assertEqual(self.revisions("snap-1-1")[0]["annotator"], "cli-user")
 
+    def test_blank_rows_with_a_base_revision_are_untouched(self):
+        path, rows = self.export()
+        self.fill(rows[0])
+        self.write_rows(path, rows)
+        import_annotations(self.store, path, "rules-1")
+        path2, rows2 = self.export("labels2.csv")
+        for key in ("uses_voicebank", "is_vocal_work", "text_evidence", "rationale"):
+            rows2[0][key] = ""
+        self.write_rows(path2, rows2)
+        result = import_annotations(self.store, path2, "rules-2")
+        self.assertEqual((result["revisions_added"], result["untouched"], result["rejected"]), (0, 2, []))
+
+    def test_legacy_missing_label_exports_blank_and_must_be_answered(self):
+        # a revision stored before labels became binary
+        self.store.conn.execute(
+            "INSERT INTO annotation (snapshot_id, revision, uses_voicebank, is_vocal_work, text_evidence, rationale,"
+            " annotator, rules_version, annotated_at, import_batch) VALUES ('snap-1-1', 1, NULL, 1, 'uncertain', 'old', 'a', 'rules-0', 't', 'b')")
+        self.store.conn.commit()
+        path2, rows2 = self.export("labels2.csv")
+        self.assertEqual((rows2[0]["uses_voicebank"], rows2[0]["text_evidence"]), ("", ""))
+        self.write_rows(path2, rows2)
+        result = import_annotations(self.store, path2, "rules-2")
+        self.assertIn("must be true or false", "\n".join(result["rejected"]))
+        rows2[0].update({"uses_voicebank": "true", "text_evidence": "sufficient"})
+        self.write_rows(path2, rows2)
+        self.assertEqual(import_annotations(self.store, path2, "rules-2")["revisions_added"], 1)
+
 
 class BundleTests(StoreTestCase):
     def populate(self):
@@ -540,8 +569,8 @@ class BundleTests(StoreTestCase):
         export_annotations(self.store, path)
         with open(path, newline="", encoding="utf-8-sig") as handle:
             rows = list(csv.DictReader(handle))
-        rows[0].update({"uses_voicebank": "true", "is_vocal_work": "null", "text_evidence": "insufficient",
-                        "rationale": "r", "null_reason": "合集", "annotator": "a"})
+        rows[0].update({"uses_voicebank": "true", "is_vocal_work": "false", "text_evidence": "insufficient",
+                        "rationale": "r", "annotator": "a"})
         with open(path, "w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
             writer.writeheader()
@@ -560,7 +589,7 @@ class BundleTests(StoreTestCase):
         dataset = [json.loads(l) for l in (bundle / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(dataset[0]["annotation_revision"], 1)
         self.assertEqual(dataset[0]["discoveries"], [{"source": "test", "locator": "", "sample_group": ""}])
-        self.assertIsNone(dataset[0]["is_vocal_work"])
+        self.assertIs(dataset[0]["is_vocal_work"], False)
         self.assertEqual(dataset[0]["input_sha256"], input_sha256(dataset[0]["input"]))
 
         restored = self.root / "restored"
