@@ -20,6 +20,7 @@ stage budget is not reset by starting a new run.
 
 import json
 import os
+from email.utils import parsedate_to_datetime
 import sqlite3
 import subprocess
 import time
@@ -32,14 +33,21 @@ import fcntl
 
 from . import __version__
 from .dataset import model_items
-from .providers import FLAGS, OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, HttpResult, Parsed, Transport
+from .providers import FLAGS, OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, TERMINAL, HttpResult, Parsed, Transport
 from .store import StoreError
 from .util import Clock, canonical_json, sha256_bytes, utc_now
 
 EVAL_DB = "eval.sqlite"
 EVAL_SCHEMA_VERSION = 1
 EVAL_DIR_ENV = "GLEANER_EVAL_DIR"
-MAX_ATTEMPTS = 2  # the first request plus at most one retry
+ATTEMPTS_PER_COMMAND = 2  # per item and command: the first request plus at most one retry
+MAX_CONSECUTIVE_TRANSIENT = 3  # transient failures in a row that stop a provider
+MAX_RETRY_AFTER = 60.0  # longest Retry-After (seconds) the runner waits for before retrying
+CODE_REVISION_ENV = "GLEANER_CODE_REVISION"
+# Failures that belong to the item itself. Others (rate limits, server errors,
+# timeouts, network errors, and provider-level auth/billing/config errors) are
+# retried when the same run is run again.
+FINAL = TERMINAL
 DEFAULT_REPEAT = "main"
 
 SCHEMA = """
@@ -187,7 +195,14 @@ def open_eval_store(root: Path) -> Iterator[EvalStore]:
 
 
 def code_revision() -> str:
-    """Git commit of the running code, with ``-dirty`` for local changes."""
+    """Git commit of the running code, with ``-dirty`` for local changes.
+
+    ``GLEANER_CODE_REVISION`` overrides it, for code run outside a Git checkout
+    (for example from an installed package or an archive).
+    """
+    explicit = os.environ.get(CODE_REVISION_ENV, "").strip()
+    if explicit:
+        return explicit
     here = Path(__file__).resolve().parent
     try:
         head = subprocess.run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
@@ -329,6 +344,28 @@ def estimate_tokens(body: bytes, overhead: int = 64) -> int:
 # -- runner --------------------------------------------------------------------
 
 
+def parse_retry_after(headers_json: Optional[str]) -> Optional[float]:
+    """Seconds from a stored ``retry-after`` header (delay-seconds or HTTP date), or None."""
+    if not headers_json:
+        return None
+    headers = json.loads(headers_json)
+    value = (headers.get("retry-after") or "").strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        now = parsedate_to_datetime(headers["date"]) if headers.get("date") else None
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None or now is None:
+        return None
+    return max(0.0, (when - now).total_seconds())
+
+
 @dataclass
 class RunReport:
     run_id: str
@@ -340,6 +377,7 @@ class RunReport:
     not_sent: int = 0
     statuses: Dict[str, Dict[str, int]] = field(default_factory=dict)
     stopped: Dict[str, str] = field(default_factory=dict)
+    stop_details: Dict[str, dict] = field(default_factory=dict)
     stop_reason: Optional[str] = None
 
     def count(self, provider: str, status: str) -> None:
@@ -353,13 +391,17 @@ class RunReport:
 class Runner:
     def __init__(self, store: EvalStore, run: dict, transports: Dict[str, Transport], credentials: Dict[str, str],
                  budget: Budget, timeout: float = 30.0, delay: float = 0.5, retry_delay: float = 2.0,
-                 max_estimated_tokens: int = 60000, clock: Clock = utc_now,
+                 max_estimated_tokens: int = 60000, max_consecutive_transient: int = MAX_CONSECUTIVE_TRANSIENT,
+                 max_retry_after: float = MAX_RETRY_AFTER, clock: Clock = utc_now,
                  sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
                  revision: Optional[str] = None):
         self.store, self.run_rec = store, run
         self.transports, self.credentials, self.budget = transports, credentials, budget
         self.timeout, self.delay, self.retry_delay = timeout, delay, retry_delay
         self.max_estimated_tokens = max_estimated_tokens
+        if max_consecutive_transient < 1:
+            raise StoreError("max consecutive transient failures must be at least 1")
+        self.max_consecutive_transient, self.max_retry_after = max_consecutive_transient, max_retry_after
         self.clock, self.sleep, self.monotonic = clock, sleep, monotonic
         self.revision = revision or code_revision()
         self.secrets = [v for v in credentials.values() if v]
@@ -381,6 +423,7 @@ class Runner:
         if limit is not None:
             items = items[:limit]
         report = RunReport(self.run_rec["run_id"], repeat_id, items=len(items))
+        consecutive = {name: 0 for name in providers}  # transient failures in a row, per provider
         first_request = True
         for index, item in enumerate(items):
             order = providers if index % 2 == 0 else list(reversed(providers))
@@ -391,28 +434,51 @@ class Runner:
                 if any(a["status"] == OK for a in previous):
                     report.reused += 1
                     continue
-                if previous and (previous[-1]["status"] not in RETRYABLE or len(previous) >= MAX_ATTEMPTS):
+                if previous and previous[-1]["status"] in FINAL:
                     report.skipped_failed += 1
                     continue
-                while len(previous) < MAX_ATTEMPTS:
+                wait = None  # seconds to wait before this command's next attempt on the item
+                for tries in range(ATTEMPTS_PER_COMMAND):
                     if not first_request:
-                        self.sleep(self.retry_delay if previous else self.delay)
+                        self.sleep(wait if wait is not None else self.delay)
                     attempt = self._attempt(name, item, repeat_id, previous, report)
                     if attempt is None:
                         break
                     first_request = False
                     previous.append(attempt)
                     report.count(name, attempt["status"])
-                    if attempt["status"] in STOP_PROVIDER:
-                        report.stopped[name] = attempt["status"]
+                    status = attempt["status"]
+                    if status in STOP_PROVIDER:
+                        self._stop(report, name, status, attempt)
                         break
-                    if attempt["status"] not in RETRYABLE:
+                    if status not in RETRYABLE:
+                        consecutive[name] = 0
                         break
+                    consecutive[name] += 1
+                    retry_after = parse_retry_after(attempt["response_headers"])
+                    if status == "rate_limited" and tries > 0:
+                        self._stop(report, name, "rate_limited", attempt, retry_after)
+                        break
+                    if consecutive[name] >= self.max_consecutive_transient:
+                        self._stop(report, name, "transient_failures", attempt, retry_after)
+                        break
+                    if retry_after is not None and retry_after > self.max_retry_after:
+                        self._stop(report, name, status, attempt, retry_after)
+                        break
+                    wait = max(self.retry_delay, retry_after or 0.0)
             if len(report.stopped) == len(providers):
                 break
         reasons = sorted(set(report.stopped.values()))
         report.stop_reason = ",".join(reasons) if reasons else None
         return report
+
+    @staticmethod
+    def _stop(report: RunReport, name: str, reason: str, attempt: dict, retry_after: Optional[float] = None) -> None:
+        report.stopped[name] = reason
+        detail = {"reason": reason, "attempt_id": attempt["id"], "status": attempt["status"], "http_status": attempt["http_status"]}
+        if retry_after is not None:
+            detail["retry_after_seconds"] = retry_after
+        report.stop_details[name] = detail
 
     def _attempt(self, name: str, item: dict, repeat_id: str, previous: List[dict], report: RunReport) -> Optional[dict]:
         provider = PROVIDERS[name]

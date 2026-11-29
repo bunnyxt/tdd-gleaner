@@ -5,7 +5,8 @@ import os
 from pathlib import Path
 
 from .dataset import build_manifest, load_manifest, write_manifest
-from .evalstore import (DEFAULT_REPEAT, EVAL_DIR_ENV, Budget, Runner, ensure_run, eval_status, load_credentials,
+from .evalstore import (CODE_REVISION_ENV, DEFAULT_REPEAT, EVAL_DIR_ENV, MAX_CONSECUTIVE_TRANSIENT, MAX_RETRY_AFTER, Budget,
+                        code_revision, Runner, ensure_run, eval_status, load_credentials,
                         load_questions, open_eval_store, provider_settings)
 from .evaluate import build_report, freeze_thresholds, frozen, load_thresholds, select_thresholds, write_report
 from .providers import PROVIDERS, http_transport, synthetic_transport
@@ -73,7 +74,12 @@ def add_parsers(sub) -> None:
     p.add_argument("--repeat-id", default=DEFAULT_REPEAT, help="use a new id for deliberate repeat measurements")
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--delay", type=float, default=0.5)
-    p.add_argument("--retry-delay", type=float, default=2.0)
+    p.add_argument("--retry-delay", type=float, default=2.0, help="minimum wait before a retry; a longer Retry-After is honoured")
+    p.add_argument("--max-retry-after", type=float, default=MAX_RETRY_AFTER,
+                   help="longest Retry-After (seconds) to wait for; a longer one stops that provider instead")
+    p.add_argument("--max-consecutive-transient", type=int, default=MAX_CONSECUTIVE_TRANSIENT,
+                   help="transient failures in a row (5xx, timeouts, network errors) that stop a provider")
+    p.add_argument("--code-revision", help=f"code revision to record when not running from a Git checkout (or set {CODE_REVISION_ENV})")
     p.add_argument("--credentials", help=f"private JSON file of API keys outside Git (or set {CREDENTIALS_ENV}); environment variables win")
     p.add_argument("--synthetic", action="store_true", help="answer offline with meaningless deterministic probabilities")
 
@@ -112,7 +118,7 @@ def run(args) -> int:
         for item in manifest["items"]:
             splits[item["split"]] = splits.get(item["split"], 0) + 1
         _print({"manifest": str(args.out), "manifest_sha256": digest, "items": len(manifest["items"]), "splits": splits,
-                "statuses": {s: sum(1 for i in manifest["items"] if i["status"] == s) for s in ("ok", "unannotated", "no_snapshot")}})
+                "statuses": {s: sum(1 for i in manifest["items"] if i["status"] == s) for s in ("ok", "unannotated", "needs_relabel", "no_snapshot")}})
         return 0
 
     root = _eval_dir(args)
@@ -135,7 +141,8 @@ def run(args) -> int:
                         raise StoreError(f"run {args.run_id!r} uses a different price for {name}; use a new run id")
             else:
                 settings = provider_settings(args.provider, models, prices)
-            run_rec = ensure_run(store, args.run_id, manifest, manifest_sha, question_set, settings)
+            revision = (args.code_revision or "").strip() or code_revision()
+            run_rec = ensure_run(store, args.run_id, manifest, manifest_sha, question_set, settings, revision=revision)
             if args.synthetic:
                 transports = {n: synthetic_transport(n) for n in args.provider}
                 credentials = {}
@@ -149,7 +156,9 @@ def run(args) -> int:
                 transports = {n: http_transport for n in args.provider}
             budget = Budget(args.max_calls, args.max_calls_per_provider, args.max_cost_usd)
             runner = Runner(store, run_rec, transports, credentials, budget, timeout=args.timeout, delay=args.delay,
-                            retry_delay=args.retry_delay, max_estimated_tokens=args.max_estimated_tokens)
+                            retry_delay=args.retry_delay, max_estimated_tokens=args.max_estimated_tokens,
+                            max_consecutive_transient=args.max_consecutive_transient, max_retry_after=args.max_retry_after,
+                            revision=revision)
             aids = [parse_aid(a) for a in args.aid] if args.aid else None
             report = runner.execute(args.provider, split=args.split, aids=aids, limit=args.limit, repeat_id=args.repeat_id)
             _print({**report.as_dict(), "spent": budget.spent(store)})

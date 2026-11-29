@@ -68,6 +68,19 @@ def _read_selection(path: Path) -> List[dict]:
     return rows
 
 
+TEXT_EVIDENCE = ("sufficient", "insufficient")
+
+
+def _complete(ann: dict) -> bool:
+    """Whether a revision has both binary labels and a valid text_evidence.
+
+    Revisions written under older rules may hold a missing label or
+    ``text_evidence = "uncertain"``; such items are pinned as ``needs_relabel``
+    and are not used as labels until they are annotated again.
+    """
+    return ann["uses_voicebank"] in (0, 1) and ann["is_vocal_work"] in (0, 1) and ann["text_evidence"] in TEXT_EVIDENCE
+
+
 def build_manifest(
     bundle: Path,
     selection_csv: Path,
@@ -99,6 +112,9 @@ def build_manifest(
         if row["aid"] in seen_aids:
             raise StoreError(f"{selection_csv}:{row['line']}: aid {row['aid']} already selected on line {seen_aids[row['aid']]}")
         seen_aids[row["aid"]] = row["line"]
+        if row["aid"] not in discoveries:
+            # A selected aid must be a known candidate; an unknown one is a typo, not an acquisition failure.
+            raise StoreError(f"{selection_csv}:{row['line']}: aid {row['aid']} is not a candidate in the bundle")
 
     # Resolve splits per family.
     family_forced: Dict[str, set] = {}
@@ -139,8 +155,14 @@ def build_manifest(
         if revision is not None and revision not in revisions:
             raise StoreError(f"{selection_csv}:{row['line']}: annotation revision {revision} not found for {snapshot_id}")
         ann = revisions.get(revision) if revision is not None else None
+        if ann is None:
+            status = "unannotated"
+        elif _complete(ann):
+            status = "ok"
+        else:
+            status = "needs_relabel"
         item.update({
-            "status": "ok" if ann else "unannotated",
+            "status": status,
             "snapshot_id": snapshot_id,
             "input_schema_version": snap["input_schema_version"],
             "input_sha256": snap["input_sha256"],

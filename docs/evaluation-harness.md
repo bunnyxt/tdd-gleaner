@@ -37,7 +37,7 @@ The evaluation directory is given with `--eval-dir` or `GLEANER_EVAL_DIR`. There
 
 Unforced families are assigned with algorithm `family-sha256-v1`: the first 64 bits of `sha256(seed + ":" + family)`, read as a fraction of 2^64, go to `acceptance` when below `--acceptance-fraction`, otherwise to `dev`. A family with members forced into both splits is an error.
 
-Each item records the snapshot, its exact model input and hash, the annotation revision, both labels (`null` stays `null`), text evidence, group, family and split. Selected aids without a snapshot stay in the manifest with status `no_snapshot`, so acquisition failures remain visible in the denominators. The manifest also records the source bundle's hashes, the selection file hash, the seed, the popular groups, and `items_sha256`; loading a manifest whose items do not match that hash fails. Runs refer to the manifest by the SHA-256 of the file.
+Each item records the snapshot, its exact model input and hash, the annotation revision and its rules version, both binary labels, text evidence (`sufficient` or `insufficient`), group, family and split. Every selected aid must be a candidate in the bundle; an unknown aid is an error. A candidate without a snapshot stays in the manifest with status `no_snapshot`, so acquisition failures remain visible in the denominators. Items with a snapshot have status `ok` (annotated) or `unannotated`. A revision written before labels became binary may still lack a label or hold `text_evidence: uncertain`; such an item is pinned as `needs_relabel` and is not scored until it is annotated again under the current rules. The manifest also records the source bundle's hashes, the selection file hash, the seed, the popular groups, and `items_sha256`; loading a manifest whose items do not match that hash fails. Runs refer to the manifest by the SHA-256 of the file.
 
 ## Questions
 
@@ -51,7 +51,7 @@ Both providers get the same text. [`examples/questions.example.json`](../example
 
 ## Runs
 
-A run is identified by `--run-id` and fixed on creation: manifest hash and full text, question set and its hash, code revision (`git` commit, with `-dirty` for local changes), and per-provider settings (requested model, URL, and the price used for estimates). Running the same id again with a different manifest, question set, model or price fails; use a new run id instead. Defaults are `jev-1.14.0` and `gpt-6-luna`; override with `--model jev=...`.
+A run is identified by `--run-id` and fixed on creation: manifest hash and full text, question set and its hash, code revision (`git` commit, with `-dirty` for local changes; outside a Git checkout, give it with `--code-revision` or `GLEANER_CODE_REVISION`, otherwise it is recorded as `unknown+<version>`), and per-provider settings (requested model, URL, and the price used for estimates). Running the same id again with a different manifest, question set, model or price fails; use a new run id instead. Defaults are `jev-1.14.0` and `gpt-6-luna`; override with `--model jev=...`.
 
 For every item, each provider gets one request containing the snapshot string and both questions. Providers alternate order between items. Requests use the standard library only, so there are no hidden SDK retries.
 
@@ -68,18 +68,29 @@ Every outbound request is one stored attempt, with:
 | Status | Meaning | Next |
 | --- | --- | --- |
 | `ok` | Both answers found by name, each a finite number in [0, 1] | reused on resume |
-| `invalid_response` | Not JSON, duplicate keys or answers, missing or extra answers, wrong type, value out of range | terminal |
-| `refusal` | The provider refused a question | terminal |
-| `input_too_large` | HTTP 413, a context-length 400, or a request estimated above `--max-estimated-tokens` (then not sent) | terminal |
-| `rate_limited`, `server_error`, `timeout`, `transport_error` | HTTP 429, HTTP 5xx, timeout, network failure | retried once |
-| `auth_error`, `billing_error`, `config_error` | HTTP 401/403, 402, other 400/404/415/422 | stops that provider for the rest of the command |
-| `http_error` | Any other status | terminal |
+| `invalid_response` | Not JSON, duplicate keys or answers, missing or extra answers, wrong type, value out of range | final |
+| `refusal` | The provider refused a question | final |
+| `input_too_large` | HTTP 413, a context-length 400, or a request estimated above `--max-estimated-tokens` (then not sent) | final |
+| `http_error` | Any other status | final |
+| `rate_limited`, `server_error`, `timeout`, `transport_error` | HTTP 429, HTTP 5xx, timeout, network failure | retried once in the command; may stop the provider (see below); retried again on resume |
+| `auth_error`, `billing_error`, `config_error` | HTTP 401/403, 402, other 400/404/415/422 | a single one stops that provider for the rest of the command; retried on resume |
 
-None of these statuses is a negative label. A timeout is marked `server_compute_unknown`, because the provider may still have processed and billed it.
+None of these statuses is a negative label. A timeout is marked `server_compute_unknown`, because the provider may still have processed and billed it. A single `config_error` (for example an HTTP 400 for an unknown field or model) stops the provider at once, because the same request shape would fail for every item.
+
+### Stopping a provider
+
+Within one command, a provider is stopped, and the command's output names it under `stopped` with a `stop_details` entry (reason, attempt id, HTTP status, and `retry_after_seconds` when given), when:
+
+- a retry is rate-limited again (`rate_limited`);
+- `--max-consecutive-transient` (default 3) transient failures happen in a row across items (`transient_failures`); any other outcome resets the count;
+- a `Retry-After` longer than `--max-retry-after` (default 60 seconds) is returned; the request is not retried;
+- an auth, billing or config error is returned, or a budget limit is reached (`budget:...`).
+
+Before a retry, the runner waits for `Retry-After` (delay-seconds, or an HTTP date relative to the response's `Date`) when it is longer than `--retry-delay`. The header is also stored with the attempt.
 
 ### Resume, retries and repeats
 
-Each item gets at most two attempts per provider and repeat id: the first and one retry, counted across interrupted and resumed commands. Running a command again skips items with an `ok` attempt and items whose failures are final, and retries only retryable failures that have not used their retry. For a deliberate stability measurement, run again with a new `--repeat-id` (for example on ten items with `--limit 10`); repeats are recorded and reported separately from the default `main`.
+Each command makes at most two attempts per item, provider and repeat id: the first and one retry. Running the same run id again skips items with an `ok` attempt and items whose last failure is final, and tries the others again, so items left by a rate limit, server errors, timeouts, network errors, or an auth, billing or config error are picked up after the cause is fixed. Every attempt is kept, with its number and retry link, and every sent attempt counts toward the budget. For a deliberate stability measurement, run again with a new `--repeat-id` (for example on ten items with `--limit 10`); repeats are recorded and reported separately from the default `main`.
 
 ### Budget
 
@@ -95,7 +106,7 @@ Keys are read from `TYPESAFE_API_KEY` and `OPENAI_API_KEY`, or from a private JS
 
 The current decision rule is `p_uses_voicebank >= t_uses_voicebank AND p_is_vocal_work >= t_is_vocal_work`, with separate thresholds per provider. Probabilities are not treated as calibrated or comparable across providers.
 
-`eval-select` searches a grid (default 0.05 to 0.95 in steps of 0.05, or `--grid`) on the **dev split only**, and writes `grid.json` with every point and `thresholds.json` with a proposal. The rule `max-popular-recall-under-fpr-v1` keeps points whose joint false-positive rate on dev is at most `--max-false-positive-rate`, then prefers the highest popular recall, the lowest false-positive rate, the highest overall recall, and thresholds closest to 0.5. When no point qualifies (for example when dev has no known negatives), the proposal's thresholds are `null`.
+`eval-select` searches a grid (default 0.05 to 0.95 in steps of 0.05, or `--grid`) on the **dev split only**, and writes `grid.json` with every point and `thresholds.json` with a proposal. The rule `max-popular-recall-under-fpr-v1` keeps points whose joint false-positive rate on dev is at most `--max-false-positive-rate`, then prefers the highest popular recall, the lowest false-positive rate, the highest overall recall, and thresholds closest to 0.5. When no point qualifies (for example when dev has no annotated negatives), the proposal's thresholds are `null`.
 
 `thresholds.json` can be edited before freezing, for example to add `acceptance_criteria` or to set thresholds by hand (then set `selection_rule` to say so). `eval-freeze` stores it under a name once. Freezing the same content again is a no-op, freezing different content under an existing name fails, and the table is append-only. Only configurations marked `selected_on_split: dev` that match the run's manifest, questions and settings can be frozen. Freeze thresholds and acceptance criteria before opening any acceptance report.
 
@@ -105,11 +116,11 @@ The current decision rule is `p_uses_voicebank >= t_uses_voicebank AND p_is_voca
 
 For each provider the report has:
 
-- **Denominators**: selected, acquisition failed, with snapshot, unannotated, human known and unknown per flag and joint, inference ok and failed by status.
-- **Confusion matrices** for `uses_voicebank`, `is_vocal_work`, and the joint decision, using items with a known label and a successful inference. The joint label exists only when both human labels are known; known single flags still count in their own matrix.
-- **Popular groups** (from the manifest): known positives, misses, recall, and a *process recall* in which inference failures count as not included.
+- **Denominators**: selected, acquisition failed, with snapshot, annotated, unannotated (and `needs_relabel` for older revisions), inference ok and failed by status.
+- **Confusion matrices** for `uses_voicebank`, `is_vocal_work`, and the joint decision (both labels true), using annotated items with a successful inference. Acquisition failures, inference failures and items without a usable annotation are counted separately and never treated as negatives.
+- **Popular groups** (from the manifest): annotated positives, misses, recall, and a *process recall* in which inference failures count as not included.
 - **Rates**: recall, false-positive rate FP/(FP+TN) and precision TP/(TP+FP), each with count, denominator and 95% Wilson interval; `N/A` when the denominator is zero.
-- **Groups**: every sampling group, `text_evidence` insufficient and uncertain, and both splits for `all`.
+- **Groups**: every sampling group, annotated items whose `text_evidence` is `insufficient`, and both splits for `all`.
 - **Usage**: attempts sent and not sent, retries, statuses, failure rate, reported input tokens, usage-based and estimated cost, cost per 1,000 successful items, returned model ids, latency p50/p95 of successful attempts and end-to-end p50/p95 including retries (nearest rank, with sample sizes).
 - **Repeat stability**: for each extra repeat id, paired items, joint decision flips and probability differences.
 - **Errors**: every false negative, false positive, single-flag error and inference failure, with aid, snapshot, group, labels, probabilities and attempt id.
@@ -130,7 +141,7 @@ Re-check these against current documentation before a real run, and update `glea
 | Model | `model` in the response (may differ from an alias) | `model` in the response |
 | Usage | `usage.input_tokens` (billed), `usage.output_tokens` (free) | `usage.input_tokens` including cached tokens |
 
-Things not covered by the documentation and worth checking with a first authenticated smoke test: error body formats, request id headers, and whether rate-limit responses include `Retry-After`.
+Things not covered by the documentation and worth checking with a first authenticated smoke test: error body formats, request id headers, and whether rate-limit responses include `Retry-After` and in which form.
 
 ## Synthetic walkthrough
 
@@ -148,4 +159,4 @@ python -m gleaner eval-run --run-id demo --manifest "$WORK/manifest.json" --ques
 python -m gleaner eval-status
 ```
 
-The synthetic snapshots have no annotations, so the report shows every label as unknown; the walkthrough only shows the records and the flow.
+The synthetic snapshots have no annotations, so a report would score nothing and count every item as unannotated; the walkthrough only shows the records and the flow.

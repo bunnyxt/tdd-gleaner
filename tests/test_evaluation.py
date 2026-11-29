@@ -11,7 +11,7 @@ from gleaner.annotations import export_annotations, import_annotations
 from gleaner.bundle import export_bundle
 from gleaner.cli import main
 from gleaner.dataset import build_manifest, load_manifest, manifest_bytes, validate_manifest, write_manifest
-from gleaner.evalstore import Budget, Runner, ensure_run, load_credentials, open_eval_store, provider_settings
+from gleaner.evalstore import Budget, Runner, code_revision, ensure_run, parse_retry_after, load_credentials, open_eval_store, provider_settings
 from gleaner.evaluate import build_report, decisions, freeze_thresholds, frozen, render_markdown, select_thresholds, wilson
 from gleaner.providers import FLAGS, PROVIDERS, HttpResult
 from gleaner.store import StoreError, init_store, open_store
@@ -72,7 +72,8 @@ def make_item(order, aid, split, group, uv, wk, family=None, text_evidence="suff
         return item
     text = json.dumps({"title": f"t{aid}", "desc": "", "tags": []}, ensure_ascii=False, separators=(",", ":"))
     item.update({
-        "status": "ok", "snapshot_id": f"snap-{aid}-1", "input_schema_version": "v1", "input": text,
+        # A missing label stands for a revision written under older rules (see the dataset module).
+        "status": "ok" if uv is not None and wk is not None else "needs_relabel", "snapshot_id": f"snap-{aid}-1", "input_schema_version": "v1", "input": text,
         "input_sha256": sha256_bytes(text.encode()), "annotation_revision": 1, "rules_version": "r1",
         "uses_voicebank": uv, "is_vocal_work": wk, "text_evidence": text_evidence,
     })
@@ -229,16 +230,93 @@ class RunnerTests(EvalCase):
         self.assertEqual(len(decisions(self.store, "run-1", "rep-1")["jev"]), 2)
         self.assertEqual(len(decisions(self.store, "run-1")["jev"]), 4)
 
-    def test_one_retry_at_most_including_across_resumes(self):
+    def test_transient_failures_retry_once_per_command_and_again_on_resume(self):
         t = self.transports(jev_default=lambda text: HttpResult(500, b"oops"))
         report = self.runner(self.run, t).execute(["jev"], limit=1)
         self.assertEqual(report.statuses["jev"], {"server_error": 2})
+        self.assertEqual(report.stopped, {})
         attempts = self.store.attempts("run-1")
         self.assertEqual([a["attempt_no"] for a in attempts], [1, 2])
         self.assertEqual(attempts[1]["retry_of"], attempts[0]["id"])
+        # A server error is not final: running the same run again retries it.
+        t["jev"].default = lambda text: ok_for("jev", 0.9, 0.9)
+        again = self.runner(self.run, t).execute(["jev"], limit=1)
+        self.assertEqual((again.sent, again.skipped_failed, again.statuses["jev"]), (1, 0, {"ok": 1}))
+        self.assertEqual([a["attempt_no"] for a in self.store.attempts("run-1")], [1, 2, 3])
+        third = self.runner(self.run, t).execute(["jev"], limit=1)
+        self.assertEqual((third.sent, third.reused), (0, 1))
+
+    def test_terminal_failures_are_final_across_resumes(self):
+        t = self.transports(jev_default=lambda text: HttpResult(200, b"garbage"))
+        self.runner(self.run, t).execute(["jev"], limit=1)
         again = self.runner(self.run, t).execute(["jev"], limit=1)
         self.assertEqual((again.sent, again.skipped_failed), (0, 1))
+        self.assertEqual(len(t["jev"].calls), 1)
+
+    def test_rate_limit_stops_provider_after_the_retry_and_resume_retries(self):
+        slept = []
+        t = self.transports(jev_default=lambda text: HttpResult(429, b"slow down", {"retry-after": "7"}))
+        runner = self.runner(self.run, t)
+        runner.sleep = slept.append
+        report = runner.execute(["jev", "openai"])
         self.assertEqual(len(t["jev"].calls), 2)
+        self.assertEqual(len(t["openai"].calls), 4)
+        self.assertEqual(report.stopped, {"jev": "rate_limited"})
+        self.assertEqual(report.stop_reason, "rate_limited")
+        detail = report.stop_details["jev"]
+        self.assertEqual((detail["status"], detail["http_status"], detail["retry_after_seconds"]), ("rate_limited", 429, 7.0))
+        self.assertIn(7.0, slept)  # the retry waited for Retry-After
+        stored = [a for a in self.store.attempts("run-1") if a["provider"] == "jev"]
+        self.assertEqual(json.loads(stored[0]["response_headers"])["retry-after"], "7")
+        # Rate-limited items are not final: the same run id retries them later.
+        t["jev"].default = lambda text: ok_for("jev", 0.9, 0.9)
+        again = self.runner(self.run, t).execute(["jev", "openai"])
+        self.assertEqual((again.sent, again.reused, again.skipped_failed, again.stopped), (4, 4, 0, {}))
+        self.assertEqual(len(decisions(self.store, "run-1")["jev"]), 4)
+        # The budget counts every call made, including the rate-limited ones.
+        self.assertEqual(Budget(0, 0, 0.0).spent(self.store)["per_provider"], {"jev": 6, "openai": 4})
+
+    def test_long_retry_after_stops_without_retrying(self):
+        t = self.transports(jev_default=lambda text: HttpResult(429, b"", {"retry-after": "3600"}))
+        report = self.runner(self.run, t).execute(["jev"])
+        self.assertEqual(len(t["jev"].calls), 1)
+        self.assertEqual(report.stopped, {"jev": "rate_limited"})
+        self.assertEqual(report.stop_details["jev"]["retry_after_seconds"], 3600.0)
+
+    def test_consecutive_transient_failures_stop_the_provider(self):
+        t = self.transports(jev_default=lambda text: HttpResult(503, b"unavailable"))
+        report = self.runner(self.run, t).execute(["jev", "openai"])
+        self.assertEqual(len(t["jev"].calls), 3)  # item 1 twice, item 2 once
+        self.assertEqual(report.stopped, {"jev": "transient_failures"})
+        self.assertEqual(len(t["openai"].calls), 4)
+        # A success resets the count, and the threshold is configurable.
+        run2 = self.make_run(self.manifest, self.sha, run_id="run-2")
+        t2 = self.transports()
+        t2["jev"].add(self.texts[0], HttpResult(None, error="timeout"))
+        t2["jev"].add(self.texts[1], HttpResult(None, error="timeout"))
+        t2["jev"].add(self.texts[2], HttpResult(None, error="timeout"))
+        report = self.runner(run2, t2, max_consecutive_transient=2).execute(["jev"])
+        self.assertEqual((report.stopped, report.statuses["jev"]), ({}, {"timeout": 3, "ok": 4}))
+
+    def test_provider_level_errors_are_retried_on_resume(self):
+        t = self.transports(jev_default=lambda text: HttpResult(400, b'{"error":"unknown field"}'))
+        report = self.runner(self.run, t).execute(["jev"])
+        self.assertEqual((report.stopped, len(t["jev"].calls)), ({"jev": "config_error"}, 1))
+        t["jev"].default = lambda text: ok_for("jev", 0.9, 0.9)
+        again = self.runner(self.run, t).execute(["jev"])
+        self.assertEqual((again.sent, again.skipped_failed), (4, 0))
+
+    def test_retry_after_parsing(self):
+        self.assertEqual(parse_retry_after(json.dumps({"retry-after": "12"})), 12.0)
+        self.assertEqual(parse_retry_after(json.dumps({"retry-after": "Wed, 21 Oct 2026 07:28:30 GMT", "date": "Wed, 21 Oct 2026 07:28:00 GMT"})), 30.0)
+        self.assertIsNone(parse_retry_after(json.dumps({"retry-after": "Wed, 21 Oct 2026 07:28:30 GMT"})))
+        self.assertIsNone(parse_retry_after(json.dumps({"retry-after": "soon"})))
+        self.assertIsNone(parse_retry_after(None))
+
+    def test_code_revision_can_be_given_explicitly(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"GLEANER_CODE_REVISION": "v0.1.0-release"}):
+            self.assertEqual(code_revision(), "v0.1.0-release")
 
     def test_retry_then_success_and_terminal_errors_are_not_retried(self):
         t = self.transports()
@@ -259,13 +337,13 @@ class RunnerTests(EvalCase):
         self.assertEqual(len(t["jev"].calls), 4)
 
     def test_call_budget_counts_failures_and_stops_before_sending(self):
-        t = self.transports(jev_default=lambda text: HttpResult(429, b""))
-        report = self.runner(self.run, t, Budget(3, 500, 1.0)).execute(["jev"])
-        self.assertEqual(len(t["jev"].calls), 3)
+        t = self.transports(jev_default=lambda text: HttpResult(500, b""))
+        report = self.runner(self.run, t, Budget(2, 500, 1.0)).execute(["jev"])
+        self.assertEqual(len(t["jev"].calls), 2)
         self.assertEqual(report.stopped, {"jev": "budget:max_calls"})
         # The budget spans runs in the same directory.
         run2 = self.make_run(self.manifest, self.sha, run_id="run-2")
-        report = self.runner(run2, self.transports(), Budget(3, 500, 1.0)).execute(["openai"])
+        report = self.runner(run2, self.transports(), Budget(2, 500, 1.0)).execute(["openai"])
         self.assertEqual((report.sent, report.stopped), (0, {"openai": "budget:max_calls"}))
 
     def test_per_provider_and_cost_caps(self):
@@ -356,9 +434,9 @@ class ManifestTests(unittest.TestCase):
                 reader = csv.DictReader(handle)
                 header, rows = reader.fieldnames, list(reader)
             for row in rows:
-                unknown = row["aid"] == "101"
-                row.update({"uses_voicebank": "true", "is_vocal_work": "null" if unknown else "true", "text_evidence": "sufficient",
-                            "rationale": "r", "null_reason": "unclear" if unknown else "", "annotator": "a"})
+                no = row["aid"] == "101"
+                row.update({"uses_voicebank": "true", "is_vocal_work": "false" if no else "true", "text_evidence": "sufficient",
+                            "rationale": "", "annotator": "a"})
             with open(self.root / "a.csv", "w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=header)
                 writer.writeheader()
@@ -382,7 +460,7 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(all(by_aid[a]["split"] == "dev" for a in (101, 102, 103)))
         self.assertEqual(by_aid[104]["split"], by_aid[105]["split"])
         self.assertEqual(by_aid[110]["status"], "no_snapshot")
-        self.assertEqual(by_aid[101]["is_vocal_work"], None)
+        self.assertEqual((by_aid[101]["status"], by_aid[101]["is_vocal_work"]), ("ok", False))
         self.assertEqual(by_aid[101]["annotation_revision"], 1)
         self.assertEqual((by_aid[101]["group"], by_aid[102]["group"]), ("hot", "boundary"))
         # Unforced families follow the seeded hash, so the assignment is reproducible from the seed.
@@ -400,6 +478,15 @@ class ManifestTests(unittest.TestCase):
             self.build(["aid,family,split", "101,f,dev", "102,f,acceptance"])
         with self.assertRaisesRegex(StoreError, "revision 5 not found"):
             self.build(["aid,annotation_revision", "101,5"])
+        # An aid that is not a candidate in the bundle is a typo, not an acquisition failure.
+        with self.assertRaisesRegex(StoreError, "aid 999999999 is not a candidate"):
+            self.build(["aid", "101", "999999999"])
+
+    def test_only_complete_binary_revisions_are_labels(self):
+        from gleaner.dataset import _complete
+        self.assertTrue(_complete({"uses_voicebank": True, "is_vocal_work": False, "text_evidence": "insufficient"}))
+        self.assertFalse(_complete({"uses_voicebank": True, "is_vocal_work": None, "text_evidence": "sufficient"}))
+        self.assertFalse(_complete({"uses_voicebank": True, "is_vocal_work": True, "text_evidence": "uncertain"}))
 
     def test_written_manifest_is_never_overwritten_and_tampering_is_detected(self):
         m = self.build(["aid", "101", "102"])
@@ -432,7 +519,7 @@ class EvaluationTests(EvalCase):
       2 hot  T/T  p=.9/.2  -> FN (popular miss; voicebank right, work wrong)
       3 hot  F/T  p=.9/.9  -> FP (voicebank wrong)
       4 ord  F/F  p=.1/.1  -> TN
-      5 ord  T/null        -> no joint label; voicebank TP
+      5 ord  T/missing     -> legacy revision needing relabelling; not scored
       6 hot  T/T  inference fails (invalid) -> not a negative
       7 bnd  F/T  p=.2/.9  -> TN, text evidence insufficient
     Acceptance items 8-9 would push thresholds if they were used for selection.
@@ -478,18 +565,18 @@ class EvaluationTests(EvalCase):
         report = build_report(self.store, "run-1", "dev", self.thresholds)
         d = report["denominators"]
         self.assertEqual((d["selected"], d["acquisition_failed"], d["with_snapshot"]), (8, 1, 7))
-        self.assertEqual(d["human_unknown"], {"uses_voicebank": 0, "is_vocal_work": 1, "joint": 1})
+        self.assertEqual((d["annotated"], d["unannotated"], d["needs_relabel"]), (6, 0, 1))
         p = report["providers"]["jev"]
         self.assertEqual(p["inference"]["ok"], 6)
         self.assertEqual(p["inference"]["by_status"], {"ok": 6, "invalid_response": 1})
         self.assertEqual(p["content"]["joint"]["confusion"], {"tp": 1, "fp": 1, "fn": 1, "tn": 2, "n": 5})
-        self.assertEqual(p["content"]["joint"]["human_unknown"], 1)
-        self.assertEqual(p["content"]["joint"]["inference_failed_with_known_label"], 1)
-        self.assertEqual(p["content"]["uses_voicebank"]["confusion"], {"tp": 3, "fp": 1, "fn": 0, "tn": 2, "n": 6})
+        self.assertEqual(p["content"]["joint"]["not_annotated"], 1)
+        self.assertEqual(p["content"]["joint"]["inference_failed_annotated"], 1)
+        self.assertEqual(p["content"]["uses_voicebank"]["confusion"], {"tp": 2, "fp": 1, "fn": 0, "tn": 2, "n": 5})
         self.assertEqual(p["content"]["is_vocal_work"]["confusion"], {"tp": 3, "fp": 0, "fn": 1, "tn": 1, "n": 5})
         self.assertEqual(p["content"]["is_vocal_work"]["false_positive_rate"]["value"], 0.0)
         pop = p["popular"]
-        self.assertEqual((pop["known_positives"], pop["missed"], pop["inference_failed"]), (3, 1, 1))
+        self.assertEqual((pop["annotated_positives"], pop["missed"], pop["inference_failed"]), (3, 1, 1))
         self.assertEqual((pop["recall"]["count"], pop["recall"]["denominator"]), (1, 2))
         self.assertEqual((pop["process_recall"]["count"], pop["process_recall"]["denominator"]), (1, 3))
         self.assertEqual(p["content"]["joint"]["false_positive_rate"]["denominator"], 3)

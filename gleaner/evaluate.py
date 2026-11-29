@@ -9,8 +9,10 @@ Decision rule (per provider): a video is predicted *included* when
 
 Rules that keep the numbers honest:
 
-* A human ``null`` label is unknown, never negative. The joint label exists
-  only when both flags are known.
+* Human labels are binary. Only items annotated under the current label model
+  (manifest status ``ok``) are scored; unannotated items and items pinned to an
+  older revision that still lacks a label (``needs_relabel``) are counted
+  separately, never as negatives.
 * Inference failures are not negatives. Content metrics use successful
   inferences only; a separate *process* view counts failures as not included.
 * Thresholds are selected on the ``dev`` split only. Reports on the
@@ -95,8 +97,11 @@ def decisions(store: EvalStore, run_id: str, repeat_id: str = DEFAULT_REPEAT) ->
 
 
 def _truth(item: dict) -> Dict[str, Optional[bool]]:
-    uv, wk = item.get("uses_voicebank"), item.get("is_vocal_work")
-    return {"uses_voicebank": uv, "is_vocal_work": wk, "joint": (uv and wk) if uv is not None and wk is not None else None}
+    """Human labels of a scored item, or all None for an item without a usable annotation."""
+    if item.get("status") != "ok":
+        return {"uses_voicebank": None, "is_vocal_work": None, "joint": None}
+    uv, wk = bool(item["uses_voicebank"]), bool(item["is_vocal_work"])
+    return {"uses_voicebank": uv, "is_vocal_work": wk, "joint": uv and wk}
 
 
 def _predict(probs: Dict[str, float], thresholds: Dict[str, float]) -> Dict[str, bool]:
@@ -143,8 +148,8 @@ def _content_block(rows: List[dict]) -> dict:
         cm = _confusion(pairs)
         block[key] = {
             "confusion": cm, **_rates(cm),
-            "human_unknown": sum(1 for r in rows if r["truth"][key] is None),
-            "inference_failed_with_known_label": sum(1 for r in rows if r["truth"][key] is not None and r["pred"] is None),
+            "not_annotated": sum(1 for r in rows if r["truth"][key] is None),
+            "inference_failed_annotated": sum(1 for r in rows if r["truth"][key] is not None and r["pred"] is None),
         }
     return block
 
@@ -155,12 +160,12 @@ def _popular_block(rows: List[dict]) -> dict:
     missed = [r for r in inferred if not r["pred"]["joint"]]
     failed = [r for r in positives if r["pred"] is None]
     return {
-        "known_positives": len(positives),
+        "annotated_positives": len(positives),
         "missed": len(missed),
         "recall": ratio(len(inferred) - len(missed), len(inferred)),
         "inference_failed": len(failed),
         "process_recall": ratio(len(inferred) - len(missed), len(positives)),
-        "human_unknown": sum(1 for r in rows if r["truth"]["joint"] is None),
+        "not_annotated": sum(1 for r in rows if r["truth"]["joint"] is None),
     }
 
 
@@ -368,9 +373,9 @@ def build_report(store: EvalStore, run_id: str, split: str, thresholds_config: d
         "selected": len(selected),
         "acquisition_failed": sum(1 for i in selected if not i.get("snapshot_id")),
         "with_snapshot": len(items),
+        "annotated": sum(1 for i in items if i["status"] == "ok"),
         "unannotated": sum(1 for i in items if i["status"] == "unannotated"),
-        "human_known": {k: sum(1 for i in items if _truth(i)[k] is not None) for k in ("uses_voicebank", "is_vocal_work", "joint")},
-        "human_unknown": {k: sum(1 for i in items if _truth(i)[k] is None) for k in ("uses_voicebank", "is_vocal_work", "joint")},
+        "needs_relabel": sum(1 for i in items if i["status"] == "needs_relabel"),
     }
     providers = {}
     for name in sorted(run["providers"]):
@@ -386,9 +391,8 @@ def build_report(store: EvalStore, run_id: str, split: str, thresholds_config: d
         for g in group_names:
             g_rows = [r for r in rows if r["item"]["group"] == g]
             groups[f"group:{g}"] = {"items": len(g_rows), "joint": _content_block(g_rows)["joint"]}
-        for evidence in ("insufficient", "uncertain"):
-            e_rows = [r for r in rows if r["item"].get("text_evidence") == evidence]
-            groups[f"text_evidence:{evidence}"] = {"items": len(e_rows), "joint": _content_block(e_rows)["joint"]}
+        e_rows = [r for r in rows if r["item"]["status"] == "ok" and r["item"].get("text_evidence") == "insufficient"]
+        groups["text_evidence:insufficient"] = {"items": len(e_rows), "joint": _content_block(e_rows)["joint"]}
         if split == "all":
             for s in ("dev", "acceptance"):
                 s_rows = [r for r in rows if r["item"]["split"] == s]
@@ -448,13 +452,13 @@ def render_markdown(report: dict) -> str:
         f"- Questions `{run['question_set_id']}` `{run['questions_sha256'][:16]}`, code `{run['code_revision']}`",
         f"- Thresholds `{report['thresholds']['sha256'][:16]}`" + (f", frozen as `{report['thresholds']['frozen']['name']}`" if report["thresholds"]["frozen"] else ", not frozen"),
         f"- Report `{report['report_sha256'][:16]}`", "",
-        "Intervals are 95% Wilson intervals. Human `null` labels are unknown, not negative.", "",
+        "Intervals are 95% Wilson intervals. Only annotated items are scored; items without a usable annotation are counted, not treated as negatives.", "",
         "## Denominators", "",
     ]
     d = report["denominators"]
     lines += [
-        f"- Selected {d['selected']}, acquisition failed {d['acquisition_failed']}, with snapshot {d['with_snapshot']}, unannotated {d['unannotated']}",
-        "- Human known / unknown: " + ", ".join(f"{k} {d['human_known'][k]}/{d['human_unknown'][k]}" for k in ("uses_voicebank", "is_vocal_work", "joint")),
+        f"- Selected {d['selected']}, acquisition failed {d['acquisition_failed']}, with snapshot {d['with_snapshot']}",
+        f"- Annotated {d['annotated']}, unannotated {d['unannotated']}" + (f", needs relabelling under the current rules {d['needs_relabel']}" if d["needs_relabel"] else ""),
         "",
     ]
     for name, p in report["providers"].items():
@@ -465,13 +469,13 @@ def render_markdown(report: dict) -> str:
         t = p["thresholds"]
         lines += [f"Model `{p['model_requested']}`, returned {', '.join(p['usage']['returned_models']) or 'none'}; thresholds voicebank {t['uses_voicebank']}, work {t['is_vocal_work']}.", "",
                   f"Inference ok {p['inference']['ok']}, failed {p['inference']['failed']} {json.dumps(p['inference']['by_status'], sort_keys=True)}", "",
-                  "| Label | TP | FP | FN | TN | Recall | False-positive rate | Precision | Unknown | Failed |", "|---|---|---|---|---|---|---|---|---|---|"]
+                  "| Label | TP | FP | FN | TN | Recall | False-positive rate | Precision | Not annotated | Failed |", "|---|---|---|---|---|---|---|---|---|---|"]
         for key in ("uses_voicebank", "is_vocal_work", "joint"):
             c = p["content"][key]
             cm = c["confusion"]
-            lines.append(f"| {key} | {cm['tp']} | {cm['fp']} | {cm['fn']} | {cm['tn']} | {_fmt_ratio(c['recall'])} | {_fmt_ratio(c['false_positive_rate'])} | {_fmt_ratio(c['precision'])} | {c['human_unknown']} | {c['inference_failed_with_known_label']} |")
+            lines.append(f"| {key} | {cm['tp']} | {cm['fp']} | {cm['fn']} | {cm['tn']} | {_fmt_ratio(c['recall'])} | {_fmt_ratio(c['false_positive_rate'])} | {_fmt_ratio(c['precision'])} | {c['not_annotated']} | {c['inference_failed_annotated']} |")
         pop = p["popular"]
-        lines += ["", f"Popular ({', '.join(report['popular_groups']) or 'none'}): known positives {pop['known_positives']}, missed {pop['missed']}, recall {_fmt_ratio(pop['recall'])}; "
+        lines += ["", f"Popular ({', '.join(report['popular_groups']) or 'none'}): annotated positives {pop['annotated_positives']}, missed {pop['missed']}, recall {_fmt_ratio(pop['recall'])}; "
                   f"inference failed {pop['inference_failed']}, process recall (failures count as not included) {_fmt_ratio(pop['process_recall'])}.", "",
                   "| Group | Items | TP | FP | FN | TN | Recall | False-positive rate |", "|---|---|---|---|---|---|---|---|"]
         for g, block in p["groups"].items():
