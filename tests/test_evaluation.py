@@ -482,6 +482,31 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(StoreError, "aid 999999999 is not a candidate"):
             self.build(["aid", "101", "999999999"])
 
+    def test_several_bundles_are_combined_and_must_not_overlap(self):
+        clock = Clock()
+        data2 = self.root / "data2"
+        init_store(data2)
+        with open_store(data2) as store:
+            (self.root / "c2.csv").write_text("aid,source,sample_group\n201,src,boundary\n")
+            import_candidates(store, self.root / "c2.csv", None, clock=clock)
+            from gleaner.acquire import Fetcher, candidates_without_snapshot
+            t = BiliTransport()
+            t.add("view", 201, bili_ok(view_body(201, title="t201")))
+            t.add("tags", 201, bili_ok(tags_body(["x"])))
+            Fetcher(store, t, max_requests=10, delay=0, clock=clock, sleep=lambda s: None).fetch(candidates_without_snapshot(store), retry=False)
+            export_bundle(store, self.root / "bundle2", clock=clock)
+        sel = self.root / "sel2.csv"
+        sel.write_text("aid,split\n101,dev\n201,\n")
+        m = build_manifest([self.root / "bundle", self.root / "bundle2"], sel, "ds-2", "s", 0.5, ["hot"], clock=lambda: "x")
+        self.assertEqual([i["aid"] for i in m["items"]], [101, 201])
+        self.assertEqual([i["status"] for i in m["items"]], ["ok", "unannotated"])
+        self.assertEqual(len(m["source_bundles"]), 2)
+        self.assertNotIn("source_bundle", m)
+        single = self.build(["aid", "101"])
+        self.assertIn("source_bundle", single)
+        with self.assertRaisesRegex(StoreError, "bundles must not overlap"):
+            build_manifest([self.root / "bundle", self.root / "bundle"], sel, "ds-2", "s", 0.5, ["hot"], clock=lambda: "x")
+
     def test_only_complete_binary_revisions_are_labels(self):
         from gleaner.dataset import _complete
         self.assertTrue(_complete({"uses_voicebank": True, "is_vocal_work": False, "text_evidence": "insufficient"}))

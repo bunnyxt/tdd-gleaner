@@ -45,7 +45,8 @@ def _key_values(values, cast=str):
 
 def add_parsers(sub) -> None:
     p = sub.add_parser("dataset-manifest", help="build a hashed dataset manifest from a bundle and a selection CSV")
-    p.add_argument("--bundle", type=Path, required=True)
+    p.add_argument("--bundle", type=Path, action="append", required=True,
+                   help="verified bundle directory; repeat to combine bundles that share no aid")
     p.add_argument("--selection", type=Path, required=True, help="CSV with aid and optional family, split, group, snapshot_id, annotation_revision")
     p.add_argument("--dataset-version", required=True)
     p.add_argument("--seed", required=True, help="seed for the family split")
