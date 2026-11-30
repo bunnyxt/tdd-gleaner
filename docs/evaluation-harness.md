@@ -26,6 +26,8 @@ The evaluation directory is given with `--eval-dir` or `GLEANER_EVAL_DIR`. There
 
 `dataset-manifest` reads a verified bundle and a selection CSV, and writes one JSON file that pins everything a run and a report depend on. An existing manifest file is never overwritten.
 
+`--bundle` can be repeated to combine bundles from separate stores, for example a pilot batch and a later batch. Every bundle is verified, and an aid or snapshot found in more than one bundle is an error. With one bundle the manifest records `source_bundle`. With several it records `source_bundles`, in the order given.
+
 | Selection column | Required | Meaning |
 | --- | --- | --- |
 | `aid` | yes | Video to include. Each aid may appear once. |
@@ -37,7 +39,7 @@ The evaluation directory is given with `--eval-dir` or `GLEANER_EVAL_DIR`. There
 
 Unforced families are assigned with algorithm `family-sha256-v1`: the first 64 bits of `sha256(seed + ":" + family)`, read as a fraction of 2^64, go to `acceptance` when below `--acceptance-fraction`, otherwise to `dev`. A family with members forced into both splits is an error.
 
-Each item records the snapshot, its exact model input and hash, the annotation revision and its rules version, both binary labels, text evidence (`sufficient` or `insufficient`), group, family and split. Every selected aid must be a candidate in the bundle; an unknown aid is an error. A candidate without a snapshot stays in the manifest with status `no_snapshot`, so acquisition failures remain visible in the denominators. Items with a snapshot have status `ok` (annotated) or `unannotated`. A revision written before labels became binary may still lack a label or hold `text_evidence: uncertain`; such an item is pinned as `needs_relabel` and is not scored until it is annotated again under the current rules. The manifest also records the source bundle's hashes, the selection file hash, the seed, the popular groups, and `items_sha256`; loading a manifest whose items do not match that hash fails. Runs refer to the manifest by the SHA-256 of the file.
+Each item records the snapshot, its exact model input and hash, the annotation revision and its rules version, both binary labels, text evidence (`sufficient` or `insufficient`), group, family and split. Every selected aid must be a candidate in one of the bundles; an unknown aid is an error. A candidate without a snapshot stays in the manifest with status `no_snapshot`, so acquisition failures remain visible in the denominators. Items with a snapshot have status `ok` (annotated) or `unannotated`. A revision written before labels became binary may still lack a label or hold `text_evidence: uncertain`; such an item is pinned as `needs_relabel` and is not scored until it is annotated again under the current rules. The manifest also records the source bundles' hashes, the selection file hash, the seed, the popular groups, and `items_sha256`; loading a manifest whose items do not match that hash fails. Runs refer to the manifest by the SHA-256 of the file.
 
 ## Questions
 

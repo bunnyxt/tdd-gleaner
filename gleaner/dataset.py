@@ -1,6 +1,6 @@
 """Dataset manifests: a fixed, hashed selection of snapshots and annotation revisions.
 
-A manifest is built from a verified bundle and a selection CSV. It pins, for
+A manifest is built from one or more verified bundles and a selection CSV. It pins, for
 every selected aid, the snapshot, its exact model input, one annotation
 revision, the sampling group, the family, and the split. Everything later
 (model runs and reports) refers to the manifest by its SHA-256, so the same
@@ -81,8 +81,36 @@ def _complete(ann: dict) -> bool:
     return ann["uses_voicebank"] in (0, 1) and ann["is_vocal_work"] in (0, 1) and ann["text_evidence"] in TEXT_EVIDENCE
 
 
+def _load_bundles(bundles: List[Path]) -> tuple:
+    """Verify and read one or more bundles; an aid or snapshot found in two bundles is an error."""
+    sources, snapshots, annotations, latest, discoveries = [], {}, {}, {}, {}
+    owner: Dict[int, Path] = {}
+    for bundle in bundles:
+        problems = verify_bundle(bundle)
+        if problems:
+            raise StoreError(f"{bundle}: bundle verification failed:\n  " + "\n  ".join(problems))
+        manifest_raw = (bundle / "manifest.json").read_bytes()
+        sources.append({
+            "manifest_sha256": sha256_bytes(manifest_raw),
+            "dataset_sha256": json.loads(manifest_raw).get("dataset_sha256"),
+        })
+        for c in _read_jsonl(bundle / "candidates.jsonl"):
+            if c["aid"] in owner:
+                raise StoreError(f"aid {c['aid']} is a candidate in both {owner[c['aid']]} and {bundle}; bundles must not overlap")
+            owner[c["aid"]] = bundle
+            discoveries[c["aid"]] = c["discoveries"]
+        for s in _read_jsonl(bundle / "snapshots.jsonl"):
+            if s["snapshot_id"] in snapshots:
+                raise StoreError(f"snapshot {s['snapshot_id']} appears in more than one bundle")
+            snapshots[s["snapshot_id"]] = s
+        for a in _read_jsonl(bundle / "annotations.jsonl"):
+            annotations.setdefault(a["snapshot_id"], {})[a["revision"]] = a
+        latest.update({d["aid"]: d for d in _read_jsonl(bundle / "dataset.jsonl")})
+    return sources, snapshots, annotations, latest, discoveries
+
+
 def build_manifest(
-    bundle: Path,
+    bundle,
     selection_csv: Path,
     dataset_version: str,
     seed: str,
@@ -90,21 +118,18 @@ def build_manifest(
     popular_groups: List[str],
     clock: Clock = utc_now,
 ) -> dict:
-    """Build a manifest dictionary. Raises StoreError on any inconsistency."""
-    problems = verify_bundle(bundle)
-    if problems:
-        raise StoreError("bundle verification failed:\n  " + "\n  ".join(problems))
+    """Build a manifest dictionary. Raises StoreError on any inconsistency.
+
+    ``bundle`` is one bundle directory or a list of them. Several bundles are
+    read together, for example a pilot batch and a later batch kept in separate
+    stores; they must not share an aid or a snapshot.
+    """
+    bundles = [Path(bundle)] if isinstance(bundle, (str, Path)) else [Path(b) for b in bundle]
+    if not bundles:
+        raise StoreError("at least one bundle is required")
     if not 0.0 <= acceptance_fraction <= 1.0:
         raise StoreError("acceptance fraction must be between 0 and 1")
-    bundle_manifest_bytes = (bundle / "manifest.json").read_bytes()
-    bundle_manifest = json.loads(bundle_manifest_bytes)
-
-    snapshots = {s["snapshot_id"]: s for s in _read_jsonl(bundle / "snapshots.jsonl")}
-    annotations: Dict[str, Dict[int, dict]] = {}
-    for a in _read_jsonl(bundle / "annotations.jsonl"):
-        annotations.setdefault(a["snapshot_id"], {})[a["revision"]] = a
-    latest = {d["aid"]: d for d in _read_jsonl(bundle / "dataset.jsonl")}
-    discoveries = {c["aid"]: c["discoveries"] for c in _read_jsonl(bundle / "candidates.jsonl")}
+    sources, snapshots, annotations, latest, discoveries = _load_bundles(bundles)
 
     rows = _read_selection(selection_csv)
     seen_aids: Dict[int, int] = {}
@@ -181,10 +206,6 @@ def build_manifest(
         "format": MANIFEST_FORMAT,
         "dataset_version": dataset_version,
         "created_at": clock(),
-        "source_bundle": {
-            "manifest_sha256": sha256_bytes(bundle_manifest_bytes),
-            "dataset_sha256": bundle_manifest.get("dataset_sha256"),
-        },
         "split_algorithm": SPLIT_ALGORITHM,
         "seed": seed,
         "acceptance_fraction": acceptance_fraction,
@@ -193,6 +214,11 @@ def build_manifest(
         "items": items,
         "items_sha256": sha256_bytes(canonical_json(items).encode("utf-8")),
     }
+    # One bundle keeps the original field; several are listed in the order given.
+    if len(sources) == 1:
+        manifest["source_bundle"] = sources[0]
+    else:
+        manifest["source_bundles"] = sources
     validate_manifest(manifest)
     return manifest
 
