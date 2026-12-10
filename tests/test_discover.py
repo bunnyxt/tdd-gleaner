@@ -1,0 +1,188 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from gleaner.discover import LIMIT, run
+from gleaner.util import sha256_file
+
+
+def response(data):
+    return 200, json.dumps(data).encode()
+
+
+def listing(page, items, total, search=False, size=2):
+    rows = [dict(aid=aid, pubdate=date) for aid, date in items]
+    if search:
+        data = dict(page=page, pagesize=size, numResults=total,
+                    numPages=(total + size - 1) // size, result=rows)
+    else:
+        data = dict(page=dict(num=page, size=size, total=total), archives=rows)
+    return response(dict(code=0, data=data))
+
+
+def issue(n, legacy=False):
+    return dict(ranknum=n, version=1.0 if legacy else 1.2,
+                pubdate=["example"] if legacy else "example",
+                main_rank=[dict(avid="av9007199254740993", rank="A")],
+                second_rank=[], pick_up=[], ed=[], op=[], thanks_list=[dict(avid="av2")],
+                **{"Vocaloid_pick_up" if legacy else "oth_pickup": [dict(avid="av10")]})
+
+
+UP = {"uploaders": [{"mid": "99", "recent_count": 4}]}
+KW = {"keywords": ["Example"]}
+FIRST = listing(1, [(10, 105), (11, 100)], 3)
+LAST = listing(2, [(12, 99)], 3)
+EMPTY = listing(1, [], 0)
+
+
+class DiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "state"
+        self.sleep = Mock()
+
+    def fetch(self, config, replies, end=110, **kwargs):
+        self.http = Mock(side_effect=replies)
+        return run(config, self.root, 100, end, transport=self.http, sleep=self.sleep, **kwargs)
+
+    def test_window_and_override_union(self):
+        config = dict(UP, **KW, issues=[1, 2], user_agents=["one", "two"])
+        d, m = self.fetch(config, [response(issue(1, True)), response(issue(2)),
+                                   listing(1, [(10, 105)], 1, True), FIRST, LAST])
+        self.assertEqual((m["stop"], m["requests"], m["occurrences"], m["candidates"]),
+                         ("complete", 5, 7, 3))
+        rows = {row["aid"]: row for row in map(json.loads, (d / "candidates.jsonl").read_text().splitlines())}
+        self.assertEqual(rows["9007199254740993"]["origins"][0]["rank"], "A")
+        self.assertTrue(rows["10"]["force_include"])
+        self.assertIsNone(rows["10"]["origins"][0]["rank"])
+        self.assertEqual(len(rows["10"]["origins"]), 4)
+        self.assertEqual(json.loads((d / "normal.jsonl").read_text())["aid"], 11)
+        self.assertEqual(len((d / "force_include.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(m["attempts"][1]["headers"]["User-Agent"], "two")
+        self.assertEqual(self.sleep.call_count, 4)
+        for line in (d / "CHECKSUMS.sha256").read_text().splitlines():
+            digest, name = line.split("  ")
+            self.assertEqual(sha256_file(d / name), digest)
+
+    def test_source_agents_are_independent_and_stop_on_limit(self):
+        config = dict(UP, **KW, issues=[1], user_agents=["fallback"],
+                      source_user_agents={"keyword": ["search"], "uploader": ["up-a", "up-b"]})
+        _, m = self.fetch(config, [response(issue(1)), listing(1, [], 0, True),
+                                   FIRST, (412, b"limit")], ua_index=1)
+        self.assertEqual(m["stop"], "rate_limit")
+        self.assertEqual([r["headers"]["User-Agent"] for r in m["attempts"]],
+                         ["fallback", "search", "up-b", "up-a"])
+        self.assertEqual(self.http.call_count, 4)
+        for bad in [{"uplaoder": ["typo"]}, {"keyword": []}, {"uploader": ["x" * 513]}]:
+            with self.assertRaises(ValueError):
+                self.fetch(dict(config, source_user_agents=bad), [])
+            self.http.assert_not_called()
+
+    def test_rate_limit_and_recovery(self):
+        for error in [(412, b""), (429, b""), response({"code": -352}),
+                      response({"code": -412}), response({"code": 0, "data": {"v_voucher": "x"}}),
+                      TimeoutError(), (200, b"<html>"), (200, b"x" * (LIMIT + 1))]:
+            d, m = self.fetch(UP, [FIRST, error], state_path=self.state)
+            self.assertEqual((m["failures"], m["requests"], m["candidates"]), (1, 2, 2))
+            self.assertNotIn("through", self.state.read_text())
+            self.assertTrue((d / "raw/1.bin").exists())
+            with self.assertRaisesRegex(ValueError, "halted"):
+                self.fetch(UP, [], state_path=self.state)
+            state = json.loads(self.state.read_text())
+            del state["halt"]
+            self.state.write_text(json.dumps(state))
+        _, m = self.fetch(UP, [FIRST, LAST], state_path=self.state)
+        self.assertEqual(m["completed"], 1)
+        self.assertIn('"through":110', self.state.read_text())
+
+    def test_tiers_overlap_and_issue_once(self):
+        config = dict(issues=[1], keywords=["Example"], overlap_seconds=5,
+                      uploaders=[dict(mid=i, recent_count=i) for i in (4, 1)] +
+                                [dict(mid=9, recent_count=0)])
+        empty = listing(1, [], 0, True)
+        self.fetch(config, [response(issue(1)), empty, EMPTY, EMPTY, EMPTY], state_path=self.state)
+        for days, replies in [(1, [empty, EMPTY]), (7, [EMPTY, empty, EMPTY]),
+                              (30, [EMPTY, empty, EMPTY, EMPTY])]:
+            _, m = self.fetch(config, replies,
+                              end=110 + days * 86400, state_path=self.state)
+            self.assertEqual(m["completed"], len(replies))
+            self.assertEqual(m["attempts"][0]["start"], 105)
+        self.assertEqual(self.fetch(config, [], end=110 + 30 * 86400, state_path=self.state)[1]["due"], 0)
+
+    def test_budget_and_malformed(self):
+        for options, reason in [({"pages": 1}, "page_budget"), ({"budget": 1}, "request_budget")]:
+            _, m = self.fetch(UP, [FIRST], state_path=self.state, **options)
+            self.assertEqual(m["stop"], reason)
+            self.assertNotIn("through", self.state.read_text())
+        for reply in [listing(2, [], 0), listing(1, [], 2), listing(1, [(True, 100)], 1)]:
+            self.assertEqual(self.fetch(UP, [reply])[1]["failures"], 1)
+        for data in [issue(2), dict(issue(1), extra=[]), dict(issue(1), main_rank=[{}]),
+                     dict(issue(1), pubdate=[]), dict(issue(1), version=9)]:
+            self.assertEqual(self.fetch({"issues": [1]}, [response(data)])[1]["failures"], 1)
+
+    def test_search_pages_and_boundaries(self):
+        first = listing(1, [(10, 105), (11, 100)], 3, True)
+        last = listing(2, [(11, 100)], 3, True)
+        _, m = self.fetch(KW, [first, last])
+        self.assertEqual((m["occurrences"], m["candidates"]), (3, 2))
+        self.assertIn("pubtime_end_s=109", m["attempts"][1]["url"])
+        _, m = self.fetch(KW, [listing(1, [(11, 110)], 1, True)])
+        self.assertEqual((m["failures"], m["candidates"]), (1, 0))
+        _, m = self.fetch(UP, [listing(1, [(11, 110), (12, 100)], 2)])
+        self.assertEqual((m["failures"], m["candidates"]), (0, 1))
+
+    def test_sparse_archives_continue_and_keep_publisher(self):
+        first = listing(1, [(11, 105)], 3)
+        d, m = self.fetch(UP, [first, LAST])
+        self.assertEqual(m["stop"], "complete")
+        self.assertTrue(m["attempts"][0]["short_page"])
+        self.assertEqual(m["requests"], 2)
+
+    def test_worker_no_fallback_and_private_invocation(self):
+        import base64
+        from io import BytesIO
+        from gleaner.discovery_worker import DiscoveryWorker
+
+        with self.assertRaisesRegex(ValueError, "worker"):
+            run(KW, self.root, 100, 110)
+        client = Mock()
+        worker = DiscoveryWorker({"id": "fixture", "function": "private-name"}, client)
+        for config, route, reply in [(KW, "keyword", listing(1, [(10, 105)], 1, True)), (UP, "uploader", EMPTY)]:
+            payload = dict(statusCode=200, isBase64Encoded=True, body=base64.b64encode(reply[1]).decode())
+            client.invoke.return_value = dict(StatusCode=200, Payload=BytesIO(json.dumps(payload).encode()))
+            config = dict(config, source_user_agents={route: ["Example/1.0"]})
+            d, m = run(config, self.root, 100, 110, transport=worker)
+            self.assertEqual(m["stop"], "complete")
+            self.assertEqual(m["attempts"][0]["via"], "fixture")
+            self.assertNotIn("private-name", (d / "manifest.json").read_text())
+            event = json.loads(client.invoke.call_args.kwargs["Payload"])
+            self.assertEqual(event["route"], route)
+            self.assertEqual(event["headers"]["User-Agent"], "Example/1.0")
+            self.assertEqual(event["headers"]["User-Agent"], m["attempts"][0]["headers"]["User-Agent"])
+            if route == "uploader":
+                self.assertEqual(event["queryStringParameters"]["keywords"], "")
+        client.invoke.side_effect = RuntimeError("private-name")
+        d, m = run(UP, self.root, 100, 110, transport=worker)
+        self.assertEqual(m["failures"], 1)
+        self.assertNotIn("private-name", (d / "manifest.json").read_text())
+
+    def test_stop_before_next_target_and_keep_prior_checkpoint(self):
+        config = dict(UP, **KW)
+        d, m = self.fetch(config, [listing(1, [(10, 105)], 1, True), (429, b"limit")],
+                          state_path=self.state)
+        self.assertEqual(m["stop"], "rate_limit")
+        self.assertEqual((m["completed"], m["pending"], m["candidates"]), (1, 1, 1))
+        self.assertEqual(json.loads(self.state.read_text())["halt"], d.name)
+        self.assertEqual(self.state.read_text().count("through"), 1)
+
+    def test_interrupt_archives_without_advancing(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.fetch(UP, [FIRST, KeyboardInterrupt()], state_path=self.state)
+        self.assertFalse(self.state.exists())
+        package = next(self.root.iterdir())
+        m = json.loads((package / "manifest.json").read_text())
+        self.assertEqual((m["stop"], m["candidates"]), ("interrupted", 2))
