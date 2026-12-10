@@ -8,6 +8,10 @@ The following values illustrate the file format. Replace them before use.
 {
   "worker": {"id": "sample", "region": "example-region", "function": "sample-function"},
   "user_agents": ["ExampleClient/1.0"],
+  "source_user_agents": {
+    "keyword": ["ExampleSearch/1.0"],
+    "uploader": ["ExampleUploads/1.0"]
+  },
   "keywords": ["Example singer"],
   "uploaders": [{"mid": "900000001", "recent_count": 5}],
   "issues": [123],
@@ -39,8 +43,11 @@ never sets this flag. Test the handler with `node --test tests/discovery-worker.
 A worker is mandatory for both listing sources. There is no direct fallback.
 Ranking issues use direct anonymous HTTPS and need no AWS dependencies.
 Requests are serial, with a minimum two-second pause between attempts in a run.
-If configured, user agents rotate by request starting at `--ua-index`. A
-single entry pins the agent. No request is retried.
+An optional `source_user_agents` entry for `keyword`, `uploader` or `evocalrank`
+overrides the shared `user_agents` list for that source. Each configured pool
+rotates independently starting at `--ua-index`. A single entry pins the agent
+for a controlled comparison. The manifest records the selected agent. A
+rejection stops the run without trying another agent or worker.
 
 ## Window and recurring commands
 

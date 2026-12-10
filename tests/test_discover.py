@@ -68,6 +68,20 @@ class DiscoveryTest(unittest.TestCase):
             digest, name = line.split("  ")
             self.assertEqual(sha256_file(d / name), digest)
 
+    def test_source_agents_are_independent_and_stop_on_limit(self):
+        config = dict(UP, **KW, issues=[1], user_agents=["fallback"],
+                      source_user_agents={"keyword": ["search"], "uploader": ["up-a", "up-b"]})
+        _, m = self.fetch(config, [response(issue(1)), listing(1, [], 0, True),
+                                   FIRST, (412, b"limit")], ua_index=1)
+        self.assertEqual(m["stop"], "rate_limit")
+        self.assertEqual([r["headers"]["User-Agent"] for r in m["attempts"]],
+                         ["fallback", "search", "up-b", "up-a"])
+        self.assertEqual(self.http.call_count, 4)
+        for bad in [{"uplaoder": ["typo"]}, {"keyword": []}, {"uploader": ["x" * 513]}]:
+            with self.assertRaises(ValueError):
+                self.fetch(dict(config, source_user_agents=bad), [])
+            self.http.assert_not_called()
+
     def test_rate_limit_and_recovery(self):
         for error in [(412, b""), (429, b""), response({"code": -352}),
                       response({"code": -412}), response({"code": 0, "data": {"v_voucher": "x"}}),
@@ -140,12 +154,15 @@ class DiscoveryTest(unittest.TestCase):
         for config, route, reply in [(KW, "keyword", listing(1, [(10, 105)], 1, True)), (UP, "uploader", EMPTY)]:
             payload = dict(statusCode=200, isBase64Encoded=True, body=base64.b64encode(reply[1]).decode())
             client.invoke.return_value = dict(StatusCode=200, Payload=BytesIO(json.dumps(payload).encode()))
+            config = dict(config, source_user_agents={route: ["Example/1.0"]})
             d, m = run(config, self.root, 100, 110, transport=worker)
             self.assertEqual(m["stop"], "complete")
             self.assertEqual(m["attempts"][0]["via"], "fixture")
             self.assertNotIn("private-name", (d / "manifest.json").read_text())
             event = json.loads(client.invoke.call_args.kwargs["Payload"])
             self.assertEqual(event["route"], route)
+            self.assertEqual(event["headers"]["User-Agent"], "Example/1.0")
+            self.assertEqual(event["headers"]["User-Agent"], m["attempts"][0]["headers"]["User-Agent"])
             if route == "uploader":
                 self.assertEqual(event["queryStringParameters"]["keywords"], "")
         client.invoke.side_effect = RuntimeError("private-name")

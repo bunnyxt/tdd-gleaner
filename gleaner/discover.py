@@ -5,6 +5,7 @@ import csv
 import json
 import time
 import uuid
+from collections import Counter
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -146,6 +147,19 @@ def fetch_page(directory, attempts, target, page, lower, end, agent, transport, 
     return done
 
 
+def agent_pools(config):
+    overrides = config.get("source_user_agents", {})
+    if not isinstance(overrides, dict) or set(overrides) - {"keyword", "uploader", "evocalrank"}:
+        raise ValueError("invalid source_user_agents")
+    pools = {"default": config.get("user_agents", ["Gleaner/0.1"]), **overrides}
+    for source, agents in pools.items():
+        if not isinstance(agents, list) or not agents or not all(
+                isinstance(a, str) and a.strip() and len(a) <= 512
+                and a.isascii() and a.isprintable() for a in agents):
+            raise ValueError(f"invalid user agents for {source}")
+    return pools
+
+
 def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
         delay=3, ua_index=0, transport=None, sleep=time.sleep):
     number(start, 1)
@@ -153,10 +167,9 @@ def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
     number(budget, 1)
     number(pages, 1)
     number(delay, 2)
-    agents = config.get("user_agents", ["Gleaner/0.1"])
-    if not isinstance(agents, list) or not agents or not all(
-            isinstance(a, str) and a.strip() and a.isascii() and a.isprintable() for a in agents):
-        raise ValueError("invalid user agents")
+    pools = agent_pools(config)
+    used = Counter()
+    sources = {"issue": "evocalrank", "mid": "uploader", "keyword": "keyword"}
     state = {}
     if state_path and not state_path.parent.is_dir():
         raise ValueError("create the private state directory first")
@@ -187,13 +200,17 @@ def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
     try:
         for _, target, lower in jobs:
             key = canonical_json(target)
+            source = sources[next(iter(target))]
+            pool = source if source in pools else "default"
+            agents = pools[pool]
             for page in range(1, pages + 1):
                 if len(attempts) >= budget:
                     manifest["stop"] = "request_budget"
                     break
                 if attempts:
                     sleep(delay)
-                agent = agents[(ua_index + len(attempts)) % len(agents)]
+                agent = agents[(ua_index + used[pool]) % len(agents)]
+                used[pool] += 1
                 state.setdefault(key, {})["attempt"] = end
                 request = (transport or get) if "issue" in target else worker
                 done = fetch_page(directory, attempts, target, page, lower, end,
