@@ -1,0 +1,133 @@
+"""Anonymous candidate sources. No video details, labels or tracking decisions."""
+
+import re
+from urllib.parse import urlencode
+
+from .util import parse_aid
+
+API = "https://api.bilibili.com/x/"
+RANK = "https://www.evocalrank.com/"
+SECTIONS = {
+    "main_rank", "second_rank", "super_hit", "pick_up", "oth_pickup",
+    "Vocaloid_pick_up", "history-1-year", "history-10-year", "ed", "op",
+}
+
+
+def address(target, page, start, end):
+    if "issue" in target:
+        return RANK + f"data/rank_data/{target['issue']}.json", RANK
+    if "mid" in target:
+        params = dict(mid=target["mid"], ps=30, pn=page, keywords="", orderby="senddate")
+        return API + "series/recArchivesByKeywords?" + urlencode(params), "https://space.bilibili.com/"
+    params = dict(search_type="video", keyword=target["keyword"], order="pubdate",
+                  page=page, page_size=30, pubtime_begin_s=start, pubtime_end_s=end - 1)
+    return API + "web-interface/search/type?" + urlencode(params), "https://search.bilibili.com/"
+
+
+def number(value, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError("invalid count or timestamp")
+    return value
+
+
+def ranking(data, issue, record):
+    if number(data["ranknum"], 1) != issue:
+        raise ValueError("issue mismatch")
+    if str(data["version"]) not in ("1.0", "1.2"):
+        raise ValueError("unknown version")
+    date = data["pubdate"]
+    if isinstance(date, list) and len(date) == 1:
+        date = date[0]
+    if not isinstance(date, str) or not date.strip():
+        raise ValueError("invalid issue date")
+    record["issue_metadata"] = {k: v for k, v in data.items()
+                                if k in ("version", "pubdate", "generate_timestamp")
+                                or k.startswith("collect_")}
+    errors = record["errors"]
+    unknown = [k for k, v in data.items() if isinstance(v, list)
+               and k not in SECTIONS | {"thanks_list", "pubdate"}]
+    if unknown:
+        errors.append("unknown sections")
+        record["unknown_sections"] = unknown
+    rows = []
+    required = {"main_rank", "second_rank", "pick_up", "ed", "op",
+                "Vocaloid_pick_up" if str(data["version"]) == "1.0" else "oth_pickup"}
+    for section in sorted((SECTIONS & data.keys()) | required):
+        items = data.get(section)
+        if not isinstance(items, list):
+            errors.append("invalid section " + section)
+            continue
+        for pos, item in enumerate(items, 1):
+            try:
+                avid = item["avid"]
+                if not re.fullmatch(r"av[0-9]+", avid, re.I):
+                    raise ValueError
+                aid = str(parse_aid(avid[2:]))
+            except (TypeError, ValueError, KeyError):
+                errors.append(f"invalid avid at {section}/{pos}")
+                continue
+            rows.append((aid, dict(source="evocalrank", issue=issue, section=section,
+                                   position=pos, rank=item.get("rank"), avid=avid,
+                                   pubdate_raw=item.get("pubdate"))))
+    if not rows:
+        errors.append("empty issue")
+    return rows, True
+
+
+def listing(data, target, page, start, end, record):
+    """Check the source's own pagination before advancing a publication window."""
+    search = "keyword" in target
+    if search:
+        current, size, total = data["page"], data["pagesize"], data["numResults"]
+        items = data.get("result", [] if total == 0 else None)
+    else:
+        meta = data["page"]
+        current, size, total = meta["num"], meta["size"], meta["total"]
+        items = data["archives"]
+    number(total)
+    number(size, 1)
+    if number(current, 1) != page or not isinstance(items, list):
+        raise ValueError("unexpected page or items")
+    record.update(total=total, size=size, received=len(items))
+    errors = record["errors"]
+    offset = (page - 1) * size
+    expected = min(size, max(0, total - offset))
+    if not search and 0 < len(items) < expected:
+        # Archive responses can contain fewer entries than the reported size.
+        # Never treat a sparse page as proof of exhaustion.
+        record["short_page"] = True
+    elif len(items) != expected or (page > 1 and not items):
+        errors.append("inconsistent page length")
+    rows, dates = [], []
+    for pos, item in enumerate(items, 1):
+        try:
+            aid = str(parse_aid(item["aid"]))
+            published = number(item["pubdate"], 1)
+            if search and item.get("type", "video") != "video":
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            errors.append(f"invalid item at {pos}")
+            continue
+        dates.append(published)
+        if start <= published < end:
+            origin = dict(target, source="keyword" if search else "uploader",
+                          page=page, position=pos, published_at=published)
+            if item.get("upMid") or item.get("mid"):
+                origin["publisher_mid"] = str(item.get("upMid") or item.get("mid"))
+            rows.append((aid, origin))
+        else:
+            record["filtered"] += 1
+    if dates:
+        record.update(oldest=min(dates), newest=max(dates))
+    done = offset + size >= total
+    if search:
+        # A capped result set or ignored time filter cannot certify a backfill.
+        if record["filtered"]:
+            errors.append("search outside requested window")
+        if done and total >= 1000:
+            errors.append("possible search cap; split window")
+        if not done and page >= number(data.get("numPages", 0)):
+            errors.append("truncated search")
+    elif dates and max(dates) < start:
+        done = True
+    return rows, done
