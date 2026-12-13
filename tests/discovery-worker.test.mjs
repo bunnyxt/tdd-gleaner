@@ -1,33 +1,56 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { handler } from "../workers/discovery/index.mjs";
 
-const up = { route: "uploader", headers: { "User-Agent": "Example", Cookie: "ignored" },
-  queryStringParameters: { mid: "99", pn: "1", ps: "30", keywords: "", orderby: "senddate" } };
-const search = { ...up, route: "keyword", queryStringParameters: {
+const token = randomBytes(32).toString("hex");
+process.env.DISCOVERY_WORKER_TOKEN = token;
+const headers = { "user-agent": "Example", authorization: "Bearer " + token, cookie: "ignored" };
+const up = { version: "2.0", rawPath: "/", requestContext: { http: { method: "GET" } },
+  headers, rawQueryString: "mid=99&pn=1&ps=30&keywords=&orderby=senddate" };
+const search = { ...up, rawQueryString: new URLSearchParams({
   search_type: "video", order: "pubdate", page_size: "30", page: "1",
-  keyword: "Example & sample", pubtime_begin_s: "100", pubtime_end_s: "105" } };
+  keyword: "Example + & Ω", pubtime_begin_s: "100", pubtime_end_s: "105" }).toString() };
 
-test("rejects extra parameters, missing user agents and unknown routes locally", async t => {
+test("rejects missing or incorrect credentials before contacting the upstream", async t => {
   const request = t.mock.method(globalThis, "fetch", () => { throw Error(); });
-  for (const event of [{}, { ...up, route: "https://example.invalid/" },
-    { ...up, headers: {} }, { ...up, queryStringParameters: { ...up.queryStringParameters, url: "x" } },
-    { ...search, queryStringParameters: { ...search.queryStringParameters, page: "-1" } }]) {
-    assert.equal((await handler(event)).statusCode, 400);
+  for (const authorization of [undefined, "Bearer " + "Z".repeat(64), token]) {
+    assert.equal((await handler({ ...up, headers: { ...headers, authorization } })).statusCode, 403);
+  }
+  delete process.env.DISCOVERY_WORKER_TOKEN;
+  try {
+    assert.equal((await handler(up)).statusCode, 403);
+  } finally {
+    process.env.DISCOVERY_WORKER_TOKEN = token;
   }
   assert.equal(request.mock.callCount(), 0);
 });
 
-test("preserves status and bytes and never forwards caller credentials", async t => {
+test("allows only GET on the root with one valid query and a user agent", async t => {
+  const request = t.mock.method(globalThis, "fetch", () => { throw Error(); });
+  for (const changes of [{ rawPath: "/other" }, { body: "{}" },
+    { requestContext: { http: { method: "POST" } } }, { headers: { authorization: headers.authorization } },
+    { rawQueryString: up.rawQueryString + "&url=x" }, { rawQueryString: up.rawQueryString + "&mid=88" },
+    { rawQueryString: search.rawQueryString.replace("page=1", "page=-1") }]) {
+    assert.equal((await handler({ ...up, ...changes })).statusCode, 400);
+  }
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test("keeps empty uploader parameters, status and bytes, and never forwards credentials", async t => {
   const request = t.mock.method(globalThis, "fetch", async () => new Response("sample", { status: 412 }));
   const result = await handler(up);
   assert.equal(result.statusCode, 412);
+  assert.equal(result.isBase64Encoded, true);
   assert.equal(Buffer.from(result.body, "base64").toString(), "sample");
   const [url, options] = request.mock.calls[0].arguments;
   assert.equal(url.pathname, "/x/series/recArchivesByKeywords");
+  assert.equal(url.searchParams.get("keywords"), "");
   assert.equal(options.redirect, "manual");
-  assert.equal(options.headers.Cookie, undefined);
-  assert.equal(options.headers["User-Agent"], "Example");
+  const forwarded = new Headers(options.headers);
+  assert.equal(forwarded.get("cookie"), null);
+  assert.equal(forwarded.get("authorization"), null);
+  assert.equal(forwarded.get("user-agent"), "Example");
 });
 
 test("preserves a rejection even when the response body is unavailable", async t => {
@@ -37,12 +60,12 @@ test("preserves a rejection even when the response body is unavailable", async t
   assert.equal((await handler(search)).statusCode, 429);
 });
 
-test("probe returns only counts and a digest", async t => {
-  const request = t.mock.method(globalThis, "fetch", async () => Response.json({
-    code: 0, data: { result: [{ aid: 123, pubdate: 101 }], page: 1, numResults: 1 },
-  }));
-  const result = await handler({ ...search, probe: true });
-  assert.equal(result.valid, 1);
-  assert.equal(result.body, undefined);
-  assert.equal(request.mock.calls[0].arguments[0].searchParams.get("keyword"), "Example & sample");
+test("maps encoded keywords to the search endpoint and preserves business codes", async t => {
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ code: -352 }));
+  const result = await handler(search);
+  assert.equal(result.statusCode, 200);
+  assert.equal(JSON.parse(Buffer.from(result.body, "base64")).code, -352);
+  const [url] = request.mock.calls[0].arguments;
+  assert.equal(url.pathname, "/x/web-interface/search/type");
+  assert.equal(url.searchParams.get("keyword"), "Example + & Ω");
 });

@@ -15,6 +15,3 @@ gleaner = "gleaner.cli:main"
 
 [tool.setuptools]
 packages = ["gleaner"]
-
-[project.optional-dependencies]
-discovery = ["boto3>=1.26"]

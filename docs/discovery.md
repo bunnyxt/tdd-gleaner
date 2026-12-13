@@ -14,7 +14,7 @@ examples. For another keyword, create another file with a new ID and word.
 {
   "fetcher_id": "search-a",
   "keyword": "Example singer",
-  "worker": {"id": "sample", "region": "example-region", "function": "sample-function"},
+  "worker": {"id": "sample", "url": "https://worker.invalid/"},
   "user_agents": ["ExampleSearch/1.0"],
   "overlap_seconds": 86400
 }
@@ -25,7 +25,7 @@ examples. For another keyword, create another file with a new ID and word.
   "fetcher_id": "uploads",
   "uploaders": [{"mid": "900000001", "recent_count": 5}],
   "interval_days": [1, 7, 30],
-  "worker": {"id": "sample", "region": "example-region", "function": "sample-function"},
+  "worker": {"id": "sample", "url": "https://worker.invalid/"},
   "user_agents": ["ExampleUploads/1.0"]
 }
 ```
@@ -47,11 +47,11 @@ select the three intervals in order. The client never guesses the latest issue.
 Use Python 3.9+ on a POSIX host with an IANA time zone database. Install each
 fetcher in its own virtual environment from the desired release. For example,
 run the following separately with a distinct `ENV_DIR` and chosen `RELEASE_DIR`
-for each listing fetcher. Omit the discovery extra for rankings.
+for each fetcher. The client uses only the Python standard library.
 
 ```sh
 python3 -m venv "$ENV_DIR"
-"$ENV_DIR/bin/python" -m pip install "${RELEASE_DIR}[discovery]"
+"$ENV_DIR/bin/python" -m pip install "$RELEASE_DIR"
 ```
 
 Use one external scheduler entry per ID, with its own interpreter, config,
@@ -76,14 +76,32 @@ locking across releases. Independent hosts with separate roots are unsupported.
 
 ## Transport and upstream limits
 
-For listings use the standard AWS credential chain with only synchronous
-invocation access to the intended function. Keep credentials out of config.
-Use a private Node.js 24 Lambda with [the handler](../workers/discovery/index.mjs)
-at the package root, entry point `index.handler`, and an 18 second timeout.
-Do not expose a public function URL. The handler builds only two fixed HTTPS
-requests, ignores caller credentials, does not follow redirects, and returns
-status and a base64 body. Setting `probe: true` returns diagnostics only.
-Test the handler with `node --test tests/discovery-worker.test.mjs`.
+For listings, configure a trusted HTTPS worker root URL and a non-secret ID.
+Each request is a GET with the original listing query parameters and selected
+User-Agent. The client reads the HTTP status and response bytes directly.
+It does not need AWS credentials, an SDK or a request signature.
+
+The [Node.js 24 handler](../workers/discovery/index.mjs) supports Lambda
+[Function URL events](https://docs.aws.amazon.com/lambda/latest/dg/urls-invocation.html).
+Use entry point `index.handler` and an 18 second timeout. Provision a random
+32-byte secret encoded as 64 lowercase hex digits in `DISCOVERY_WORKER_TOKEN`
+in both the handler and listing fetcher environments. Keep it out of config
+files, URLs, logs and command arguments. The client sends it in the
+`Authorization` header as a bearer token. The handler rejects missing or
+incorrect tokens before forwarding. Do not expose or log raw invocation events.
+
+A Function URL with [auth type NONE](https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html)
+is publicly reachable. Token validation inside the function protects upstream
+access, but even rejected invocations can incur charges. Review exposure and
+request limits before enabling a URL. Deploy and verify the rejecting handler
+first. Disable the URL before rolling back to an incompatible handler.
+
+Only GET at the root is supported. Valid search and uploader query shapes
+map to two fixed HTTPS endpoints. The handler accepts no target URL and
+forwards only the caller's User-Agent, adding fixed headers for each endpoint.
+Neither side follows redirects. The token and cookies never go upstream.
+The handler returns bounded bytes using the Function URL base64 response flag.
+Test with `node --test tests/discovery-worker.test.mjs`.
 
 Listing requests require the worker and have no direct fallback. Ranking
 issues use direct anonymous HTTPS. Each instance cycles through its own

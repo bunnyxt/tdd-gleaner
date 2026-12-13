@@ -8,32 +8,13 @@ import uuid
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from .bilibili import rate_limit_reason
 from .discovery_runtime import identity, request_slot, runtime
 from .discovery_sources import address, listing, number, ranking
-from .discovery_worker import DiscoveryWorker, WorkerError
+from .discovery_worker import LIMIT, DiscoveryWorker, WorkerError, get
 from .util import canonical_json, parse_aid, sha256_bytes, sha256_file, utc_now
-
-LIMIT = 4 * 1024 * 1024
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
-def get(url, headers):
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    try:
-        response = opener.open(Request(url, headers=headers), timeout=20)
-    except HTTPError as error:
-        response = error
-    with response:
-        return response.code, response.read(LIMIT + 1)
 
 
 def decode(status, body, record):

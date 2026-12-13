@@ -1,49 +1,61 @@
-"""IAM-authenticated discovery transport. Only public query parameters leave the client."""
+"""Bounded HTTPS transport for ranking files and listing workers."""
 
-import base64
-import json
+import os
 import re
-from urllib.parse import parse_qsl
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .discovery_sources import API
-from .util import canonical_json
+
+LIMIT = 4 * 1024 * 1024
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def get(url, headers):
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        response = opener.open(Request(url, headers=headers), timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        try:
+            return response.code, response.read(LIMIT + 1)
+        except (OSError, HTTPException):
+            if response.code in (412, 429):
+                return response.code, b""
+            raise
 
 
 class DiscoveryWorker:
-    def __init__(self, config, client=None):
+    def __init__(self, config):
+        if not isinstance(config, dict) or set(config) != {"id", "url"}:
+            raise ValueError("expected worker id and url")
         self.id = config["id"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.id):
+        if not isinstance(self.id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.id):
             raise ValueError("invalid public worker id")
-        self.function = config["function"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.function):
-            raise ValueError("expected a function name")
-        if client is None:
-            import boto3
-            from botocore.config import Config
-
-            client = boto3.client("lambda", region_name=config["region"], config=Config(
-                connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 1}))
-        self.client = client
+        url = config["url"]
+        if not isinstance(url, str) or not re.fullmatch(r"https://[a-zA-Z0-9.-]+/?", url):
+            raise ValueError("expected an HTTPS worker root URL")
+        self.url = url.rstrip("/") + "/"
+        self.token = os.environ.get("DISCOVERY_WORKER_TOKEN", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.token):
+            raise ValueError("missing or invalid DISCOVERY_WORKER_TOKEN")
 
     def __call__(self, url, headers):
         endpoint, query = url.split("?", 1)
-        route = {API + "web-interface/search/type": "keyword",
-                 API + "series/recArchivesByKeywords": "uploader"}[endpoint]
-        payload = dict(route=route, headers={"User-Agent": headers["User-Agent"]},
-                       queryStringParameters=dict(parse_qsl(query, keep_blank_values=True)))
+        if endpoint not in (API + "web-interface/search/type", API + "series/recArchivesByKeywords"):
+            raise ValueError("unsupported listing endpoint")
+        # Keep the original query, including empty parameters and encoded keywords.
+        # Add the secret only to the outbound request, never to the run record.
+        outgoing = {"User-Agent": headers["User-Agent"], "Authorization": "Bearer " + self.token}
         try:
-            reply = self.client.invoke(FunctionName=self.function, InvocationType="RequestResponse",
-                                       Payload=canonical_json(payload).encode())
-            with reply["Payload"] as stream:
-                if reply.get("FunctionError") or reply["StatusCode"] != 200:
-                    raise ValueError
-                result = json.loads(stream.read())
-            status = result["statusCode"]
-            if type(status) is not int or (status == 200 and result.get("isBase64Encoded") is not True):
-                raise ValueError
-            return status, base64.b64decode(result["body"], validate=True)
-        except Exception as exc:
-            # SDK errors can contain private configuration or signed request details.
+            return get(self.url + "?" + query, outgoing)
+        except (OSError, HTTPException, ValueError) as exc:
             raise WorkerError(type(exc).__name__) from None
 
 

@@ -3,7 +3,7 @@ import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gleaner.discover import LIMIT, run
 from gleaner.util import sha256_file
@@ -151,33 +151,61 @@ class DiscoveryTest(unittest.TestCase):
         self.assertTrue(m["attempts"][0]["short_page"])
         self.assertEqual(m["requests"], 2)
 
-    def test_worker_no_fallback_and_private_invocation(self):
-        import base64
+    @patch.dict("os.environ", {"DISCOVERY_WORKER_TOKEN": "a" * 64})
+    @patch("gleaner.discovery_worker.build_opener")
+    def test_worker_get_and_no_fallback(self, build):
         from io import BytesIO
-        from gleaner.discovery_worker import DiscoveryWorker
+        from urllib.parse import parse_qs, urlsplit
+        from urllib.error import HTTPError
 
         with self.assertRaisesRegex(ValueError, "worker"):
             run(KW, self.root, 100, 110)
-        client = Mock()
-        worker = DiscoveryWorker({"id": "fixture", "function": "private-name"}, client)
-        for config, route, reply in [(KW, "keyword", listing(1, [(10, 105)], 1, True)), (UP, "uploader", EMPTY)]:
-            payload = dict(statusCode=200, isBase64Encoded=True, body=base64.b64encode(reply[1]).decode())
-            client.invoke.return_value = dict(StatusCode=200, Payload=BytesIO(json.dumps(payload).encode()))
-            config = dict(config, user_agents=["Example/1.0"])
-            d, m = run(config, self.root, 100, 110, transport=worker, sleep=self.sleep)
+        worker = {"id": "fixture", "url": "https://worker.invalid"}
+        send = build.return_value.open
+        search = dict(KW, keyword="Example + & Ω", fetcher_id="encoded")
+        for config, reply in [(search, listing(1, [(10, 105)], 1, True)), (UP, EMPTY)]:
+            body = BytesIO(reply[1])
+            body.code = 200
+            send.return_value = body
+            config = dict(config, worker=worker, user_agents=["Example/1.0"])
+            d, m = run(config, self.root, 100, 110, sleep=self.sleep)
             self.assertEqual(m["stop"], "complete")
             self.assertEqual(m["attempts"][0]["via"], "fixture")
-            self.assertNotIn("private-name", (d / "manifest.json").read_text())
-            event = json.loads(client.invoke.call_args.kwargs["Payload"])
-            self.assertEqual(event["route"], route)
-            self.assertEqual(event["headers"]["User-Agent"], "Example/1.0")
-            self.assertEqual(event["headers"]["User-Agent"], m["attempts"][0]["headers"]["User-Agent"])
-            if route == "uploader":
-                self.assertEqual(event["queryStringParameters"]["keywords"], "")
-        client.invoke.side_effect = RuntimeError("private-name")
-        d, m = run(UP, self.root, 100, 110, transport=worker, sleep=self.sleep)
+            manifest = (d / "manifest.json").read_text()
+            self.assertNotIn("worker.invalid", manifest)
+            self.assertNotIn("a" * 64, manifest)
+            req = send.call_args.args[0]
+            self.assertEqual(req.get_method(), "GET")
+            self.assertEqual(req.get_header("User-agent"), "Example/1.0")
+            self.assertEqual(req.get_header("Authorization"), "Bearer " + "a" * 64)
+            url = urlsplit(req.full_url)
+            self.assertEqual((url.hostname, url.path), ("worker.invalid", "/"))
+            self.assertEqual(url.query, urlsplit(m["attempts"][0]["url"]).query)
+            query = parse_qs(url.query, keep_blank_values=True)
+            if "keyword" in config:
+                self.assertEqual(query["keyword"], [config["keyword"]])
+            else:
+                self.assertEqual(query["keywords"], [""])
+        send.side_effect = OSError("worker.invalid")
+        d, m = run(config, self.root, 100, 110, sleep=self.sleep)
         self.assertEqual(m["failures"], 1)
-        self.assertNotIn("private-name", (d / "manifest.json").read_text())
+        self.assertNotIn("worker.invalid", (d / "manifest.json").read_text())
+        send.side_effect = HTTPError(worker["url"], 412, "rejected", {}, BytesIO(b"limited"))
+        d, m = run(config, self.root, 100, 110, sleep=self.sleep)
+        self.assertEqual((m["stop"], send.call_count), ("rate_limit", 4))
+        self.assertEqual((d / "raw/1.bin").read_bytes(), b"limited")
+        self.assertTrue(self.pause.exists())
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_worker_requires_secure_endpoint_and_token(self):
+        from gleaner.discovery_worker import DiscoveryWorker
+
+        for url in ["http://worker.invalid", "https://user@worker.invalid",
+                    "https://worker.invalid/?token=value", "https://worker.invalid/path"]:
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                DiscoveryWorker({"id": "fixture", "url": url})
+        with self.assertRaisesRegex(ValueError, "TOKEN"):
+            DiscoveryWorker({"id": "fixture", "url": "https://worker.invalid/"})
 
     def test_stop_before_next_target_and_keep_prior_checkpoint(self):
         config = dict(UP, uploaders=[dict(mid=i, recent_count=4) for i in (1, 2)])
