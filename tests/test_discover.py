@@ -1,4 +1,5 @@
 import json
+import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,8 +31,10 @@ def issue(n, legacy=False):
                 **{"Vocaloid_pick_up" if legacy else "oth_pickup": [dict(avid="av10")]})
 
 
-UP = {"uploaders": [{"mid": "99", "recent_count": 4}]}
-KW = {"keywords": ["Example"]}
+UP = {"fetcher_id": "up", "uploaders": [{"mid": "99", "recent_count": 4}]}
+KW = {"fetcher_id": "search-a", "keyword": "Example"}
+KW_B = {"fetcher_id": "search-b", "keyword": "Another example"}
+RANK = {"fetcher_id": "rank", "issues": [1]}
 FIRST = listing(1, [(10, 105), (11, 100)], 3)
 LAST = listing(2, [(12, 99)], 3)
 EMPTY = listing(1, [], 0)
@@ -42,87 +45,93 @@ class DiscoveryTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.state = self.root / "state"
+        self.state = self.root / "up" / "state.json"
+        self.pause = self.root / ".bilibili" / "pause"
         self.sleep = Mock()
 
     def fetch(self, config, replies, end=110, **kwargs):
         self.http = Mock(side_effect=replies)
         return run(config, self.root, 100, end, transport=self.http, sleep=self.sleep, **kwargs)
 
-    def test_window_and_override_union(self):
-        config = dict(UP, **KW, issues=[1, 2], user_agents=["one", "two"])
-        d, m = self.fetch(config, [response(issue(1, True)), response(issue(2)),
-                                   listing(1, [(10, 105)], 1, True), FIRST, LAST])
+    def test_window_and_override_per_fetcher(self):
+        config = dict(RANK, issues=[1, 2], user_agents=["one", "two"])
+        d, m = self.fetch(config, [response(issue(1, True)), response(issue(2))])
         self.assertEqual((m["stop"], m["requests"], m["occurrences"], m["candidates"]),
-                         ("complete", 5, 7, 3))
+                         ("complete", 2, 4, 2))
         rows = {row["aid"]: row for row in map(json.loads, (d / "candidates.jsonl").read_text().splitlines())}
         self.assertEqual(rows["9007199254740993"]["origins"][0]["rank"], "A")
         self.assertTrue(rows["10"]["force_include"])
         self.assertIsNone(rows["10"]["origins"][0]["rank"])
-        self.assertEqual(len(rows["10"]["origins"]), 4)
-        self.assertEqual(json.loads((d / "normal.jsonl").read_text())["aid"], 11)
+        self.assertEqual(len(rows["10"]["origins"]), 2)
+        self.assertEqual((d / "normal.jsonl").read_text(), "")
         self.assertEqual(len((d / "force_include.jsonl").read_text().splitlines()), 2)
         self.assertEqual(m["attempts"][1]["headers"]["User-Agent"], "two")
-        self.assertEqual(self.sleep.call_count, 4)
         for line in (d / "CHECKSUMS.sha256").read_text().splitlines():
             digest, name = line.split("  ")
             self.assertEqual(sha256_file(d / name), digest)
+        d, m = self.fetch(KW, [listing(1, [(10, 105)], 1, True)])
+        self.assertEqual(m["fetcher_id"], "search-a")
+        self.assertFalse(json.loads((d / "candidates.jsonl").read_text())["force_include"])
+        row = json.loads((d / "normal.jsonl").read_text())
+        self.assertEqual((row["aid"], row["metadata"]["fetcher_id"]), (10, "search-a"))
 
-    def test_source_agents_are_independent_and_stop_on_limit(self):
-        config = dict(UP, **KW, issues=[1], user_agents=["fallback"],
-                      source_user_agents={"keyword": ["search"], "uploader": ["up-a", "up-b"]})
-        _, m = self.fetch(config, [response(issue(1)), listing(1, [], 0, True),
-                                   FIRST, (412, b"limit")], ua_index=1)
+    def test_agents_are_independent_and_stop_on_limit(self):
+        config = dict(UP, user_agents=["up-a", "up-b"])
+        _, m = self.fetch(config, [FIRST, (412, b"limit")], ua_index=1)
         self.assertEqual(m["stop"], "rate_limit")
-        self.assertEqual([r["headers"]["User-Agent"] for r in m["attempts"]],
-                         ["fallback", "search", "up-b", "up-a"])
-        self.assertEqual(self.http.call_count, 4)
-        for bad in [{"uplaoder": ["typo"]}, {"keyword": []}, {"uploader": ["x" * 513]}]:
+        self.assertEqual([r["headers"]["User-Agent"] for r in m["attempts"]], ["up-b", "up-a"])
+        self.assertEqual(self.http.call_count, 2)
+        for bad in [[], ["x" * 513], [" "]]:
             with self.assertRaises(ValueError):
-                self.fetch(dict(config, source_user_agents=bad), [])
+                self.fetch(dict(config, user_agents=bad), [])
             self.http.assert_not_called()
 
     def test_rate_limit_and_recovery(self):
         for error in [(412, b""), (429, b""), response({"code": -352}),
                       response({"code": -412}), response({"code": 0, "data": {"v_voucher": "x"}}),
                       TimeoutError(), (200, b"<html>"), (200, b"x" * (LIMIT + 1))]:
-            d, m = self.fetch(UP, [FIRST, error], state_path=self.state)
+            d, m = self.fetch(UP, [FIRST, error], incremental=True)
             self.assertEqual((m["failures"], m["requests"], m["candidates"]), (1, 2, 2))
             self.assertNotIn("through", self.state.read_text())
             self.assertTrue((d / "raw/1.bin").exists())
             with self.assertRaisesRegex(ValueError, "halted"):
-                self.fetch(UP, [], state_path=self.state)
+                self.fetch(UP, [], incremental=True)
+            if m["stop"] == "rate_limit":
+                self.assertEqual(self.pause.read_text().strip(), "up/" + d.name)
+                self.pause.unlink()
+            else:
+                self.assertFalse(self.pause.exists())
             state = json.loads(self.state.read_text())
             del state["halt"]
             self.state.write_text(json.dumps(state))
-        _, m = self.fetch(UP, [FIRST, LAST], state_path=self.state)
+        _, m = self.fetch(UP, [FIRST, LAST], incremental=True)
         self.assertEqual(m["completed"], 1)
         self.assertIn('"through":110', self.state.read_text())
 
     def test_tiers_overlap_and_issue_once(self):
-        config = dict(issues=[1], keywords=["Example"], overlap_seconds=5,
+        self.fetch(RANK, [response(issue(1))], incremental=True)
+        self.assertEqual(self.fetch(RANK, [], end=200, incremental=True)[1]["due"], 0)
+        config = dict(UP, overlap_seconds=5,
                       uploaders=[dict(mid=i, recent_count=i) for i in (4, 1)] +
                                 [dict(mid=9, recent_count=0)])
-        empty = listing(1, [], 0, True)
-        self.fetch(config, [response(issue(1)), empty, EMPTY, EMPTY, EMPTY], state_path=self.state)
-        for days, replies in [(1, [empty, EMPTY]), (7, [EMPTY, empty, EMPTY]),
-                              (30, [EMPTY, empty, EMPTY, EMPTY])]:
+        self.fetch(config, [EMPTY, EMPTY, EMPTY], incremental=True)
+        for days, replies in [(1, [EMPTY]), (7, [EMPTY, EMPTY]), (30, [EMPTY, EMPTY, EMPTY])]:
             _, m = self.fetch(config, replies,
-                              end=110 + days * 86400, state_path=self.state)
+                              end=110 + days * 86400, incremental=True)
             self.assertEqual(m["completed"], len(replies))
             self.assertEqual(m["attempts"][0]["start"], 105)
-        self.assertEqual(self.fetch(config, [], end=110 + 30 * 86400, state_path=self.state)[1]["due"], 0)
+        self.assertEqual(self.fetch(config, [], end=110 + 30 * 86400, incremental=True)[1]["due"], 0)
 
     def test_budget_and_malformed(self):
         for options, reason in [({"pages": 1}, "page_budget"), ({"budget": 1}, "request_budget")]:
-            _, m = self.fetch(UP, [FIRST], state_path=self.state, **options)
+            _, m = self.fetch(UP, [FIRST], incremental=True, **options)
             self.assertEqual(m["stop"], reason)
             self.assertNotIn("through", self.state.read_text())
         for reply in [listing(2, [], 0), listing(1, [], 2), listing(1, [(True, 100)], 1)]:
             self.assertEqual(self.fetch(UP, [reply])[1]["failures"], 1)
         for data in [issue(2), dict(issue(1), extra=[]), dict(issue(1), main_rank=[{}]),
                      dict(issue(1), pubdate=[]), dict(issue(1), version=9)]:
-            self.assertEqual(self.fetch({"issues": [1]}, [response(data)])[1]["failures"], 1)
+            self.assertEqual(self.fetch(RANK, [response(data)])[1]["failures"], 1)
 
     def test_search_pages_and_boundaries(self):
         first = listing(1, [(10, 105), (11, 100)], 3, True)
@@ -154,8 +163,8 @@ class DiscoveryTest(unittest.TestCase):
         for config, route, reply in [(KW, "keyword", listing(1, [(10, 105)], 1, True)), (UP, "uploader", EMPTY)]:
             payload = dict(statusCode=200, isBase64Encoded=True, body=base64.b64encode(reply[1]).decode())
             client.invoke.return_value = dict(StatusCode=200, Payload=BytesIO(json.dumps(payload).encode()))
-            config = dict(config, source_user_agents={route: ["Example/1.0"]})
-            d, m = run(config, self.root, 100, 110, transport=worker)
+            config = dict(config, user_agents=["Example/1.0"])
+            d, m = run(config, self.root, 100, 110, transport=worker, sleep=self.sleep)
             self.assertEqual(m["stop"], "complete")
             self.assertEqual(m["attempts"][0]["via"], "fixture")
             self.assertNotIn("private-name", (d / "manifest.json").read_text())
@@ -166,14 +175,14 @@ class DiscoveryTest(unittest.TestCase):
             if route == "uploader":
                 self.assertEqual(event["queryStringParameters"]["keywords"], "")
         client.invoke.side_effect = RuntimeError("private-name")
-        d, m = run(UP, self.root, 100, 110, transport=worker)
+        d, m = run(UP, self.root, 100, 110, transport=worker, sleep=self.sleep)
         self.assertEqual(m["failures"], 1)
         self.assertNotIn("private-name", (d / "manifest.json").read_text())
 
     def test_stop_before_next_target_and_keep_prior_checkpoint(self):
-        config = dict(UP, **KW)
-        d, m = self.fetch(config, [listing(1, [(10, 105)], 1, True), (429, b"limit")],
-                          state_path=self.state)
+        config = dict(UP, uploaders=[dict(mid=i, recent_count=4) for i in (1, 2)])
+        d, m = self.fetch(config, [listing(1, [(10, 105)], 1), (429, b"limit")],
+                          incremental=True)
         self.assertEqual(m["stop"], "rate_limit")
         self.assertEqual((m["completed"], m["pending"], m["candidates"]), (1, 1, 1))
         self.assertEqual(json.loads(self.state.read_text())["halt"], d.name)
@@ -181,8 +190,72 @@ class DiscoveryTest(unittest.TestCase):
 
     def test_interrupt_archives_without_advancing(self):
         with self.assertRaises(KeyboardInterrupt):
-            self.fetch(UP, [FIRST, KeyboardInterrupt()], state_path=self.state)
+            self.fetch(UP, [FIRST, KeyboardInterrupt()], incremental=True)
         self.assertFalse(self.state.exists())
-        package = next(self.root.iterdir())
+        self.assertTrue(self.pause.exists())
+        package = next(p for p in self.state.parent.iterdir() if p.is_dir())
         m = json.loads((package / "manifest.json").read_text())
         self.assertEqual((m["stop"], m["candidates"]), ("interrupted", 2))
+
+    def test_rejects_mixed_configs_and_rebinding(self):
+        self.fetch(KW, [listing(1, [], 0, True)])
+        for invalid in [dict(KW, issues=[1]), dict(UP, keyword="Example"),
+                        dict(KW, keyword=["A", "B"]), dict(KW, keywords=["B"]),
+                        dict(UP, fetcher_id="../bad"), dict(KW, keyword="changed"),
+                        dict(RANK, fetcher_id=KW["fetcher_id"])]:
+            with self.assertRaises(ValueError):
+                self.fetch(invalid, [])
+            self.http.assert_not_called()
+
+    def test_independent_schedules_budgets_and_errors(self):
+        empty = listing(1, [], 0, True)
+        first = listing(1, [(10, 105), (11, 100)], 3, True)
+        a, m = self.fetch(KW, [first], incremental=True, budget=1)
+        self.assertEqual(m["stop"], "request_budget")
+        b, m = self.fetch(KW_B, [empty], incremental=True)
+        self.assertEqual(m["completed"], 1)
+        self.assertNotIn("through", (a.parent / "state.json").read_text())
+        _, m = self.fetch(KW, [TimeoutError()], incremental=True)
+        self.assertEqual(m["stop"], "source_error")
+        _, m = self.fetch(dict(KW_B, overlap_seconds=2), [empty], end=113, incremental=True)
+        self.assertEqual(m["attempts"][0]["start"], 108)
+        self.assertEqual(self.sleep.call_count, 4)
+        before = (b.parent / "state.json").read_bytes()
+        self.fetch(KW_B, [empty], end=120)
+        self.assertEqual((b.parent / "state.json").read_bytes(), before)
+        (a.parent / "state.json").write_bytes(before)
+        with self.assertRaisesRegex(ValueError, "another fetcher"):
+            self.fetch(KW, [], incremental=True)
+
+    def test_cross_process_pause_in_both_modes(self):
+        ctx = multiprocessing.get_context("spawn")
+        started, release = ctx.Event(), ctx.Event()
+        child = ctx.Process(target=reject_keyword, args=(self.root, started, release))
+        child.start()
+        try:
+            self.assertTrue(started.wait(10))
+            with self.assertRaisesRegex(ValueError, "already running"):
+                self.fetch(KW, [], incremental=True)
+            # Independent upstream while the keyword request is still in flight.
+            self.assertEqual(self.fetch(RANK, [response(issue(1))])[1]["completed"], 1)
+        finally:
+            release.set()
+            child.join(10)
+            if child.is_alive():
+                child.terminate()
+                child.join()
+        self.assertEqual(child.exitcode, 0)
+        for config, recurring in [(KW_B, True), (UP, False), (KW, False)]:
+            _, m = self.fetch(config, [], incremental=recurring)
+            self.assertEqual((m["stop"], m["requests"], m["completed"]), ("upstream_paused", 0, 0))
+            self.http.assert_not_called()
+        self.assertEqual(self.fetch(RANK, [response(issue(1))])[1]["stop"], "complete")
+
+
+def reject_keyword(root, started, release):
+    def reject(url, headers):
+        started.set()
+        if not release.wait(15):
+            raise RuntimeError("parent did not release request")
+        return 412, b"limit"
+    run(KW, root, 100, 110, transport=reject, sleep=lambda _: None)

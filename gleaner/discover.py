@@ -1,11 +1,10 @@
-"""Bounded discovery for publication windows and recurring jobs."""
+"""Run one discovery fetcher for a publication window or an incremental update."""
 
 import argparse
 import csv
 import json
 import time
 import uuid
-from collections import Counter
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -14,6 +13,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from zoneinfo import ZoneInfo
 
 from .bilibili import rate_limit_reason
+from .discovery_runtime import identity, request_slot, runtime
 from .discovery_sources import address, listing, number, ranking
 from .discovery_worker import DiscoveryWorker, WorkerError
 from .util import canonical_json, parse_aid, sha256_bytes, sha256_file, utc_now
@@ -45,6 +45,10 @@ def decode(status, body, record):
     data = json.loads(body)
     if not isinstance(data, dict):
         raise ValueError("expected object")
+    payload = data.get("data")
+    if data.get("v_voucher") or isinstance(payload, dict) and payload.get("v_voucher"):
+        record["verification_required"] = True
+        raise ValueError("verification required")
     code = data.get("code")
     record["code"] = code
     if code is not None and (type(code) is not int or code != 0):
@@ -52,11 +56,9 @@ def decode(status, body, record):
         raise ValueError(f"api_{code}")
     if "issue" in record["target"]:
         return ranking(data, record["target"]["issue"], record)
-    if (code != 0 or not isinstance(data.get("data"), dict)
-            or data["data"].get("v_voucher") or data.get("v_voucher")):
-        record["verification_required"] = True
-        raise ValueError("missing listing or verification required")
-    return listing(data["data"], record["target"], record["page"],
+    if code != 0 or not isinstance(payload, dict):
+        raise ValueError("missing listing")
+    return listing(payload, record["target"], record["page"],
                    record["start"], record["end"], record)
 
 
@@ -69,10 +71,8 @@ def plan(config, state, start, end):
         number(days, 1)
     for issue in config.get("issues", []):
         jobs.append(({"issue": number(issue, 1)}, None))
-    for word in config.get("keywords", []):
-        if not isinstance(word, str) or not word.strip():
-            raise ValueError("invalid keyword")
-        jobs.append(({"keyword": word.strip()}, number(config.get("keyword_hours", 6), 1) * 3600))
+    if "keyword" in config:
+        jobs.append(({"keyword": config["keyword"]}, 0))
     for seed in config.get("uploaders", []):
         count = number(seed["recent_count"])
         days = tiers[0 if count >= 4 else 1 if count else 2]
@@ -84,7 +84,7 @@ def plan(config, state, start, end):
     for target, interval in jobs:
         last = state.get(canonical_json(target), {})
         watermark = number(last.get("through", 0))
-        if watermark and (interval is None or end < watermark + interval):
+        if watermark and (interval is None or end <= watermark or end < watermark + interval):
             continue
         lower = max(start, watermark - overlap) if watermark else start
         due.append((last.get("attempt", 0), target, lower))
@@ -100,7 +100,7 @@ def export(directory, manifest, candidates):
         writer.writerow(["aid"])
         for aid, origins in candidates.items():
             force = any(o["source"] == "evocalrank" for o in origins)
-            metadata = dict(run_id=manifest["run_id"], origins=origins)
+            metadata = dict(fetcher_id=manifest["fetcher_id"], run_id=manifest["run_id"], origins=origins)
             print(canonical_json(dict(metadata, aid=aid, force_include=force)), file=all_rows)
             print(canonical_json(dict(aid=int(aid), metadata=metadata)), file=forced if force else normal)
             writer.writerow([aid])
@@ -147,52 +147,49 @@ def fetch_page(directory, attempts, target, page, lower, end, agent, transport, 
     return done
 
 
-def agent_pools(config):
-    overrides = config.get("source_user_agents", {})
-    if not isinstance(overrides, dict) or set(overrides) - {"keyword", "uploader", "evocalrank"}:
-        raise ValueError("invalid source_user_agents")
-    pools = {"default": config.get("user_agents", ["Gleaner/0.1"]), **overrides}
-    for source, agents in pools.items():
-        if not isinstance(agents, list) or not agents or not all(
-                isinstance(a, str) and a.strip() and len(a) <= 512
-                and a.isascii() and a.isprintable() for a in agents):
-            raise ValueError(f"invalid user agents for {source}")
-    return pools
+def run(config, root, start, end, **options):
+    owner = identity(config)
+    with runtime(root, owner) as home:
+        return _run(config, owner, home, start, end, **options)
 
 
-def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
-        delay=3, ua_index=0, transport=None, sleep=time.sleep):
+def _run(config, owner, home, start, end, *, incremental=False, budget=10,
+         pages=10, delay=3, ua_index=0, transport=None, sleep=time.sleep):
     number(start, 1)
     number(end, start + 1)
     number(budget, 1)
     number(pages, 1)
     number(delay, 2)
-    pools = agent_pools(config)
-    used = Counter()
-    sources = {"issue": "evocalrank", "mid": "uploader", "keyword": "keyword"}
+    agents = config.get("user_agents", ["Gleaner/0.1"])
+    if not isinstance(agents, list) or not agents or not all(
+            isinstance(a, str) and a.strip() and len(a) <= 512
+            and a.isascii() and a.isprintable() for a in agents):
+        raise ValueError("invalid user_agents")
+    gate = home.parent / (".evocalrank" if owner["source"] == "evocalrank" else ".bilibili")
+    state_path = home / "state.json" if incremental else None
     state = {}
-    if state_path and not state_path.parent.is_dir():
-        raise ValueError("create the private state directory first")
     if state_path and state_path.exists():
-        saved = json.loads(state_path.read_text())
+        saved = json.loads(state_path.read_text(encoding="utf8"))
+        if saved.get("identity") != owner:
+            raise ValueError("state belongs to another fetcher")
         if saved.get("halt"):
             raise ValueError("source halted; review the recorded run before clearing halt")
         if saved["start"] != start:
             raise ValueError("keep the initial lower bound fixed for this state")
         state = saved["targets"]
     jobs = plan(config, state, start, end)
-    worker = transport
-    if worker is None and any("issue" not in t for _, t, _ in jobs):
+    request = transport or get
+    if transport is None and jobs and owner["source"] != "evocalrank":
         if not config.get("worker"):
             raise ValueError("a private discovery worker configuration is required")
-        worker = DiscoveryWorker(config["worker"])
+        request = DiscoveryWorker(config["worker"])
     run_id = uuid.uuid4().hex
     stamp = datetime.now(ZoneInfo("America/Los_Angeles")).date()
-    directory = root / f"{stamp}-{run_id}"
+    directory = home / f"{stamp}-{run_id}"
     directory.mkdir(mode=0o700, parents=True)
     (directory / "raw").mkdir()
     attempts, candidates = [], {}
-    manifest = dict(version=1, run_id=run_id, started_at=utc_now(), start=start, end=end,
+    manifest = dict(owner, version=2, run_id=run_id, started_at=utc_now(), start=start, end=end,
                     mode="incremental" if state_path else "window", budget=budget, pages=pages,
                     delay=delay, config_sha256=sha256_bytes(canonical_json(config).encode()),
                     due=len(jobs), completed=0, failures=0, submitted=0, attempts=attempts,
@@ -200,24 +197,25 @@ def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
     try:
         for _, target, lower in jobs:
             key = canonical_json(target)
-            source = sources[next(iter(target))]
-            pool = source if source in pools else "default"
-            agents = pools[pool]
             for page in range(1, pages + 1):
                 if len(attempts) >= budget:
                     manifest["stop"] = "request_budget"
                     break
-                if attempts:
-                    sleep(delay)
-                agent = agents[(ua_index + used[pool]) % len(agents)]
-                used[pool] += 1
-                state.setdefault(key, {})["attempt"] = end
-                request = (transport or get) if "issue" in target else worker
-                done = fetch_page(directory, attempts, target, page, lower, end,
-                                  agent, request, candidates)
-                if attempts[-1]["errors"]:
-                    reason = "rate_limit" if attempts[-1].get("rate_limited") else "source_error"
-                    manifest.update(stop=reason, failures=1)
+                with request_slot(gate, directory, delay, sleep) as pause:
+                    if pause is None:
+                        manifest["stop"] = "upstream_paused"
+                        break
+                    agent = agents[(ua_index + len(attempts)) % len(agents)]
+                    state.setdefault(key, {})["attempt"] = end
+                    done = fetch_page(directory, attempts, target, page, lower, end,
+                                      agent, request, candidates)
+                    record = attempts[-1]
+                    if record.get("rate_limited") or record.get("verification_required"):
+                        manifest.update(stop="rate_limit", failures=1)
+                        break
+                    pause.unlink()
+                if record["errors"]:
+                    manifest.update(stop="source_error", failures=1)
                     break
                 if done:
                     state[key]["through"] = end
@@ -235,10 +233,10 @@ def run(config, root, start, end, *, state_path=None, budget=10, pages=10,
     # Only archived packages advance discovery. Delivery is tracked separately.
     if state_path:
         temp = state_path.with_name(state_path.name + "." + run_id)
-        saved = dict(start=start, targets=state)
+        saved = dict(identity=owner, start=start, targets=state)
         if manifest["failures"]:
             saved["halt"] = directory.name
-        temp.write_text(canonical_json(saved))
+        temp.write_text(canonical_json(saved), encoding="utf8")
         temp.replace(state_path)
     return directory, manifest
 
@@ -250,18 +248,18 @@ def main():
     parser.add_argument("--start", type=int, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--end", type=int)
-    mode.add_argument("--state", type=Path)
+    mode.add_argument("--incremental", action="store_true")
     parser.add_argument("--budget", type=int, default=10)
     parser.add_argument("--pages", type=int, default=10)
     parser.add_argument("--delay", type=int, default=3)
     parser.add_argument("--ua-index", type=int, default=0)
     args = parser.parse_args()
-    for path in (args.root, args.state):
-        if path and any((p / ".git").exists() for p in (path.resolve(), *path.resolve().parents)):
-            parser.error("use private output and state paths outside Git")
+    for path in (args.root, args.config):
+        if any((p / ".git").exists() for p in (path.resolve(), *path.resolve().parents)):
+            parser.error("use private configuration and output paths outside Git")
     directory, result = run(json.loads(args.config.read_text(encoding="utf8")), args.root,
-                            args.start, int(time.time()) if args.state else args.end,
-                            state_path=args.state, budget=args.budget, pages=args.pages,
+                            args.start, int(time.time()) if args.incremental else args.end,
+                            incremental=args.incremental, budget=args.budget, pages=args.pages,
                             delay=args.delay, ua_index=args.ua_index)
     print(directory)
     print(canonical_json({k: v for k, v in result.items() if k != "attempts"}))

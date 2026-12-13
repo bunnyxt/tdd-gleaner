@@ -8,7 +8,7 @@ tdd-gleaner is the video discovery, inclusion, and recheck project for [TianDian
 
 ## Current stage
 
-The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. Fetchers and the inclusion service are not implemented yet.
+The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) runs one independent fetcher per keyword, uploader list or set of ranking issues and writes private candidate files. The inclusion service is still planned.
 
 The first milestone is to manually label 50 pilot samples and compare Jev with OpenAI Decisions using the same titles, descriptions, and tags. Record classification errors, cost, latency, and failures, then expand the evaluation dataset.
 

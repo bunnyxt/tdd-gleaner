@@ -49,23 +49,26 @@ export async function handler(event) {
   const [path, referer] = routes.get(route);
   const url = new URL(path, "https://api.bilibili.com");
   url.search = new URLSearchParams(query).toString();
+  let errorStatus = 502;
   try {
     const response = await fetch(url, {
       redirect: "manual", signal: AbortSignal.timeout(15000),
       headers: { "User-Agent": ua, Referer: referer, Accept: "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" },
     });
+    // A body read failure must not hide a rejection from other fetchers.
+    if (response.status === 412 || response.status === 429) errorStatus = response.status;
     const chunks = [];
     let length = 0;
     for await (const chunk of response.body ?? []) {
       length += chunk.length;
-      if (length > 4 * 1024 * 1024) return { statusCode: 502, body: "" };
+      if (length > 4 * 1024 * 1024) return { statusCode: errorStatus, body: "" };
       chunks.push(chunk);
     }
     const bytes = Buffer.concat(chunks);
     if (probe === true) return summarize(response.status, bytes, route);
     return { statusCode: response.status, body: bytes.toString("base64"), isBase64Encoded: true };
   } catch {
-    return { statusCode: 502, body: "" };
+    return { statusCode: errorStatus, body: "" };
   }
 }

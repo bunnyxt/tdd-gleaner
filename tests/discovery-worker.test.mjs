@@ -30,6 +30,13 @@ test("preserves status and bytes and never forwards caller credentials", async t
   assert.equal(options.headers["User-Agent"], "Example");
 });
 
+test("preserves a rejection even when the response body is unavailable", async t => {
+  t.mock.method(globalThis, "fetch", async () => ({
+    status: 429, body: { async *[Symbol.asyncIterator]() { throw Error(); } },
+  }));
+  assert.equal((await handler(search)).statusCode, 429);
+});
+
 test("probe returns only counts and a digest", async t => {
   const request = t.mock.method(globalThis, "fetch", async () => Response.json({
     code: 0, data: { result: [{ aid: 123, pubdate: 101 }], page: 1, numResults: 1 },
