@@ -74,6 +74,38 @@ ID fail before making requests. Separate IDs do not share checkpoints or
 budgets. Coordination requires the same local filesystem and compatible
 locking across releases. Independent hosts with separate roots are unsupported.
 
+## Rolling 24-hour keyword job
+
+Schedule the following one-shot command for a single keyword. For example,
+running it every six hours gives adjacent windows 18 hours of overlap.
+
+```sh
+"$ENV_A/bin/python" -I -m gleaner.discover "$CONFIG_A" "$ROOT" --recent-day --budget 3 --pages 3 --delay 15
+```
+
+Each run freezes its end time on startup and searches the preceding 86,400
+seconds. Supply `--end` to reproduce the bounds or catch up on a missed day.
+The server receives inclusive bounds. Every row is checked locally against
+`start <= pubdate < end`. Old results never end keyword pagination early.
+Check `before_start` and `at_or_after_end` for rejected dates. This mode
+does not advance a checkpoint or guarantee that search returns every match.
+
+Optionally run with `--recent-day --end "$END" --latest-page` to compare
+the same interval with a single publication-ordered page without server date
+bounds. `search_scope=latest_page` means only page one was requested.
+`more_pages` records whether additional pages were reported. This option
+is a separate sample and never runs automatically after a rejection.
+
+Both variants append a local pending batch to the same per-ID file queue.
+Keep all sealed packages. Each `outbox.jsonl` contains only previously unseen
+aids in the ordinary batch format, even when a later page failed. Repeated
+observations still appear in `candidates.jsonl`. Compare `duplicate_rows`,
+`previously_queued` and `locally_queued` with `submitted` (always zero).
+Only read a batch after its checksum file has been atomically published and
+verified. The small-volume queue scans past batches on startup. Deleting
+packages loses deduplication history. No consumer or delivery receipt is
+implemented. Other run modes do not write to this queue.
+
 ## Transport and upstream limits
 
 For listings, configure a trusted HTTPS worker root URL and a non-secret ID.
@@ -84,9 +116,11 @@ It does not need AWS credentials, an SDK or a request signature.
 The [Node.js 24 handler](../workers/discovery/index.mjs) supports Lambda
 [Function URL events](https://docs.aws.amazon.com/lambda/latest/dg/urls-invocation.html).
 Use entry point `index.handler` and an 18 second timeout. Provision a random
-32-byte secret encoded as 64 lowercase hex digits in `DISCOVERY_WORKER_TOKEN`
-in both the handler and listing fetcher environments. Keep it out of config
-files, URLs, logs and command arguments. The client sends it in the
+32-byte secret encoded as 64 lowercase hex digits in the fetcher's
+`DISCOVERY_WORKER_TOKEN`. Set the handler's `DISCOVERY_WORKER_TOKEN_SHA256`
+to the lowercase hex SHA-256 digest of that ASCII string without a newline.
+Keep the secret out of config files, URLs, logs and command arguments.
+The client sends it in the
 `Authorization` header as a bearer token. The handler rejects missing or
 incorrect tokens before forwarding. Do not expose or log raw invocation events.
 
@@ -122,8 +156,10 @@ request with `upstream_paused`. The other upstream can continue.
 "$ENV_A/bin/python" -I -m gleaner.discover "$CONFIG_A" "$ROOT" --start 1700000000 --end 1700003600 --budget 10 --pages 3
 ```
 
-Windows use Unix seconds and are half-open. Search uses both bounds and
-publication order. Split busy windows until each falls below the result cap.
+Windows use Unix seconds and are half-open. Bounded search uses both bounds
+and publication order. Split busy windows until each falls below the result
+cap. For fixed or incremental searches, out-of-bounds items prevent checkpoint
+advancement after traversal and give a `window_mismatch` stop.
 Archive pages use descending submission order. A sparse page alone does not
 end traversal. Stop at reported exhaustion or when an entire nonempty
 archive page predates the window. Listings can change between requests.

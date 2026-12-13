@@ -72,7 +72,24 @@ def plan(config, state, start, end):
     return sorted(due, key=lambda job: job[0])
 
 
-def export(directory, manifest, candidates):
+def previously_queued(home):
+    """The sealed outboxes are the queue and its deduplication history."""
+    seen = set()
+    for checks in home.glob("*/CHECKSUMS.sha256"):
+        outbox = checks.parent / "outbox.jsonl"
+        digests = [line.split("  ")[0] for line in checks.read_text().splitlines()
+                   if line.endswith("  outbox.jsonl")]
+        if not digests and not outbox.exists():
+            continue  # Other run modes have no outbox.
+        if not outbox.is_file() or digests != [sha256_file(outbox)]:
+            raise ValueError(f"invalid outbox in {checks.parent.name}")
+        with outbox.open(encoding="utf8") as rows:
+            seen.update(str(parse_aid(json.loads(line)["aid"])) for line in rows)
+    return seen
+
+
+def export(directory, manifest, candidates, seen=None):
+    queued = []
     with (directory / "candidates.jsonl").open("w", encoding="utf8") as all_rows, \
             (directory / "normal.jsonl").open("w", encoding="utf8") as normal, \
             (directory / "force_include.jsonl").open("w", encoding="utf8") as forced, \
@@ -83,20 +100,37 @@ def export(directory, manifest, candidates):
             force = any(o["source"] == "evocalrank" for o in origins)
             metadata = dict(fetcher_id=manifest["fetcher_id"], run_id=manifest["run_id"], origins=origins)
             print(canonical_json(dict(metadata, aid=aid, force_include=force)), file=all_rows)
-            print(canonical_json(dict(aid=int(aid), metadata=metadata)), file=forced if force else normal)
+            item = canonical_json(dict(aid=int(aid), metadata=metadata))
+            print(item, file=forced if force else normal)
+            if seen is not None and aid not in seen:
+                queued.append(item)
             writer.writerow([aid])
     manifest.update(candidates=len(candidates), occurrences=sum(map(len, candidates.values())),
                     requests=len(manifest["attempts"]), finished_at=utc_now())
+    if seen is not None:
+        # Publish valid observations even from a partial crawl. Never mark as delivered.
+        with (directory / "outbox.jsonl").open("w", encoding="utf8") as queue:
+            for item in queued:
+                print(item, file=queue)
+        attempts = manifest["attempts"]
+        manifest.update(locally_queued=len(queued), previously_queued=len(candidates) - len(queued),
+                        duplicate_rows=manifest["occurrences"] - len(candidates),
+                        received=sum(r.get("received", 0) for r in attempts),
+                        before_start=sum(r.get("before_start", 0) for r in attempts),
+                        at_or_after_end=sum(r.get("at_or_after_end", 0) for r in attempts))
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf8")
     (directory / "README.md").write_text(
         "# Private discovery run\n\nSee manifest.json for attempts, windows and gaps. "
         "Request numbers are one-based. Raw files contain bounded response bodies. "
         "Candidates retain all origins. The normal and force_include files partition them. "
+        "If present, outbox.jsonl contains only new local queue items. "
         "Nothing has been submitted. Verify here with shasum -a 256 -c CHECKSUMS.sha256.\n")
     paths = sorted(p for p in directory.rglob("*") if p.is_file())
-    with (directory / "CHECKSUMS.sha256").open("w") as checks:
+    temp = directory / "checks.tmp"
+    with temp.open("w") as checks:
         for path in paths:
             print(sha256_file(path), path.relative_to(directory), sep="  ", file=checks)
+    temp.replace(directory / "CHECKSUMS.sha256")
 
 
 def fetch_page(directory, attempts, target, page, lower, end, agent, transport, candidates):
@@ -134,8 +168,22 @@ def run(config, root, start, end, **options):
         return _run(config, owner, home, start, end, **options)
 
 
+def recent_day(config, root, end=None, **options):
+    """One keyword, rolling publication window, per-instance pending batches."""
+    if "keyword" not in config:
+        raise ValueError("recent-day mode requires one keyword")
+    if end is None:
+        end = int(time.time())
+    return run(config, root, end - 86400, end, recent=True, **options)
+
+
 def _run(config, owner, home, start, end, *, incremental=False, budget=10,
-         pages=10, delay=3, ua_index=0, transport=None, sleep=time.sleep):
+         pages=10, delay=3, ua_index=0, transport=None, sleep=time.sleep, recent=False,
+         latest_page=False):
+    if recent and (incremental or owner["source"] != "keyword" or end - start != 86400):
+        raise ValueError("invalid recent-day run")
+    if latest_page and not recent:
+        raise ValueError("latest-page sampling requires a recent-day run")
     number(start, 1)
     number(end, start + 1)
     number(budget, 1)
@@ -159,6 +207,7 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
             raise ValueError("keep the initial lower bound fixed for this state")
         state = saved["targets"]
     jobs = plan(config, state, start, end)
+    seen = previously_queued(home) if recent else None
     request = transport or get
     if transport is None and jobs and owner["source"] != "evocalrank":
         if not config.get("worker"):
@@ -175,8 +224,13 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
                     delay=delay, config_sha256=sha256_bytes(canonical_json(config).encode()),
                     due=len(jobs), completed=0, failures=0, submitted=0, attempts=attempts,
                     stop="interrupted")
+    if recent:
+        manifest["mode"] = "recent_day"
+        manifest["search_scope"] = "latest_page" if latest_page else "bounded"
     try:
         for _, target, lower in jobs:
+            if latest_page:
+                target = dict(target, latest_page=True)
             key = canonical_json(target)
             for page in range(1, pages + 1):
                 if len(attempts) >= budget:
@@ -199,6 +253,10 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
                     manifest.update(stop="source_error", failures=1)
                     break
                 if done:
+                    if not recent and "keyword" in target and any(a["filtered"] for a in attempts):
+                        # Do not certify a backfill or advance a checkpoint on ignored bounds.
+                        manifest.update(stop="window_mismatch", failures=1)
+                        break
                     state[key]["through"] = end
                     manifest["completed"] += 1
                     break
@@ -210,7 +268,7 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
             manifest["stop"] = "complete"
     finally:
         manifest["pending"] = len(jobs) - manifest["completed"]
-        export(directory, manifest, candidates)
+        export(directory, manifest, candidates, seen)
     # Only archived packages advance discovery. Delivery is tracked separately.
     if state_path:
         temp = state_path.with_name(state_path.name + "." + run_id)
@@ -226,22 +284,38 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--start", type=int, required=True)
-    mode = parser.add_mutually_exclusive_group(required=True)
+    window = parser.add_mutually_exclusive_group(required=True)
+    window.add_argument("--start", type=int)
+    window.add_argument("--recent-day", action="store_true",
+                        help="search the preceding 24 hours and locally queue new keyword hits")
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--end", type=int)
     mode.add_argument("--incremental", action="store_true")
+    parser.add_argument("--latest-page", action="store_true",
+                        help="sample only the latest keyword page without server date bounds")
     parser.add_argument("--budget", type=int, default=10)
     parser.add_argument("--pages", type=int, default=10)
     parser.add_argument("--delay", type=int, default=3)
     parser.add_argument("--ua-index", type=int, default=0)
     args = parser.parse_args()
+    if args.recent_day and args.incremental:
+        parser.error("--recent-day cannot use incremental checkpoints")
+    if args.latest_page and not args.recent_day:
+        parser.error("--latest-page requires --recent-day")
+    if args.start is not None and not args.incremental and args.end is None:
+        parser.error("--start requires --end or --incremental")
     for path in (args.root, args.config):
         if any((p / ".git").exists() for p in (path.resolve(), *path.resolve().parents)):
             parser.error("use private configuration and output paths outside Git")
-    directory, result = run(json.loads(args.config.read_text(encoding="utf8")), args.root,
-                            args.start, int(time.time()) if args.incremental else args.end,
-                            incremental=args.incremental, budget=args.budget, pages=args.pages,
-                            delay=args.delay, ua_index=args.ua_index)
+    config = json.loads(args.config.read_text(encoding="utf8"))
+    options = dict(budget=args.budget, pages=args.pages, delay=args.delay, ua_index=args.ua_index)
+    if args.recent_day:
+        directory, result = recent_day(config, args.root, end=args.end,
+                                       latest_page=args.latest_page, **options)
+    else:
+        directory, result = run(config, args.root, args.start,
+                                int(time.time()) if args.incremental else args.end,
+                                incremental=args.incremental, **options)
     print(directory)
     print(canonical_json({k: v for k, v in result.items() if k != "attempts"}))
     return 0 if result["stop"] == "complete" else 1

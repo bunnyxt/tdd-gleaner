@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 const routes = new Map([
   ["keyword", ["/x/web-interface/search/type", "https://search.bilibili.com/"]],
@@ -9,11 +9,13 @@ const positive = value => typeof value === "string" && /^[1-9][0-9]{0,18}$/.test
 function allowed(route, q) {
   if (!q || typeof q !== "object" || Array.isArray(q)) return false;
   if (route === "keyword") {
-    return Object.keys(q).length === 7 && q.search_type === "video" &&
-      q.order === "pubdate" && q.page_size === "30" && positive(q.page) &&
-      typeof q.keyword === "string" && q.keyword.trim() && q.keyword.length <= 100 &&
+    const latest = Object.keys(q).length === 5 && q.page === "1";
+    const bounded = Object.keys(q).length === 7 &&
       positive(q.pubtime_begin_s) && positive(q.pubtime_end_s) &&
       BigInt(q.pubtime_begin_s) <= BigInt(q.pubtime_end_s);
+    return (latest || bounded) && q.search_type === "video" &&
+      q.order === "pubdate" && q.page_size === "30" && positive(q.page) &&
+      typeof q.keyword === "string" && q.keyword.trim() && q.keyword.length <= 100;
   }
   return route === "uploader" && Object.keys(q).length === 5 &&
     positive(q.mid) && positive(q.pn) && q.ps === "30" &&
@@ -21,12 +23,12 @@ function allowed(route, q) {
 }
 
 function authenticated(headers) {
-  const token = process.env.DISCOVERY_WORKER_TOKEN;
+  const digest = process.env.DISCOVERY_WORKER_TOKEN_SHA256;
   const value = headers.authorization ?? headers.Authorization;
-  if (!token || !/^[a-f0-9]{64}$/.test(token) || typeof value !== "string") return false;
-  const expected = Buffer.from("Bearer " + token);
-  const supplied = Buffer.from(value);
-  return expected.length === supplied.length && timingSafeEqual(expected, supplied);
+  if (!/^[a-f0-9]{64}$/.test(digest) || typeof value !== "string" ||
+      !/^Bearer [a-f0-9]{64}$/.test(value)) return false;
+  const supplied = createHash("sha256").update(value.slice(7)).digest();
+  return timingSafeEqual(Buffer.from(digest, "hex"), supplied);
 }
 
 export async function handler(event) {

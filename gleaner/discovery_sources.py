@@ -20,7 +20,9 @@ def address(target, page, start, end):
         params = dict(mid=target["mid"], ps=30, pn=page, keywords="", orderby="senddate")
         return API + "series/recArchivesByKeywords?" + urlencode(params), "https://space.bilibili.com/"
     params = dict(search_type="video", keyword=target["keyword"], order="pubdate",
-                  page=page, page_size=30, pubtime_begin_s=start, pubtime_end_s=end - 1)
+                  page=page, page_size=30)
+    if not target.get("latest_page"):
+        params.update(pubtime_begin_s=start, pubtime_end_s=end - 1)
     return API + "web-interface/search/type?" + urlencode(params), "https://search.bilibili.com/"
 
 
@@ -117,13 +119,16 @@ def listing(data, target, page, start, end, record):
             rows.append((aid, origin))
         else:
             record["filtered"] += 1
+            bucket = "before_start" if published < start else "at_or_after_end"
+            record[bucket] = record.get(bucket, 0) + 1
     if dates:
         record.update(oldest=min(dates), newest=max(dates))
     done = offset + size >= total
+    if search and target.get("latest_page"):
+        record["more_pages"] = not done
+        return rows, True  # A first-page sample never advances a checkpoint.
     if search:
-        # A capped result set or ignored time filter cannot certify a backfill.
-        if record["filtered"]:
-            errors.append("search outside requested window")
+        # Do not end traversal on an old or pinned result. Check every row.
         if done and total >= 1000:
             errors.append("possible search cap; split window")
         if not done and page >= number(data.get("numPages", 0)):

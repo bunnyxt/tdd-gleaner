@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { handler } from "../workers/discovery/index.mjs";
 
 const token = randomBytes(32).toString("hex");
-process.env.DISCOVERY_WORKER_TOKEN = token;
+const digest = createHash("sha256").update(token).digest("hex");
+process.env.DISCOVERY_WORKER_TOKEN_SHA256 = digest;
 const headers = { "user-agent": "Example", authorization: "Bearer " + token, cookie: "ignored" };
 const up = { version: "2.0", rawPath: "/", requestContext: { http: { method: "GET" } },
   headers, rawQueryString: "mid=99&pn=1&ps=30&keywords=&orderby=senddate" };
@@ -14,16 +15,29 @@ const search = { ...up, rawQueryString: new URLSearchParams({
 
 test("rejects missing or incorrect credentials before contacting the upstream", async t => {
   const request = t.mock.method(globalThis, "fetch", () => { throw Error(); });
-  for (const authorization of [undefined, "Bearer " + "Z".repeat(64), token]) {
+  for (const authorization of [undefined, "Bearer " + digest, "Bearer " + "Z".repeat(64), token]) {
     assert.equal((await handler({ ...up, headers: { ...headers, authorization } })).statusCode, 403);
   }
-  delete process.env.DISCOVERY_WORKER_TOKEN;
+  delete process.env.DISCOVERY_WORKER_TOKEN_SHA256;
   try {
     assert.equal((await handler(up)).statusCode, 403);
   } finally {
-    process.env.DISCOVERY_WORKER_TOKEN = token;
+    process.env.DISCOVERY_WORKER_TOKEN_SHA256 = digest;
   }
   assert.equal(request.mock.callCount(), 0);
+});
+
+test("allows only the first page of a date-free publication search", async t => {
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ code: 0 }));
+  const params = new URLSearchParams(search.rawQueryString);
+  params.delete("pubtime_begin_s");
+  const run = () => handler({ ...search, rawQueryString: params.toString() });
+  assert.equal((await run()).statusCode, 400);
+  params.delete("pubtime_end_s");
+  assert.equal((await run()).statusCode, 200);
+  params.set("page", "2");
+  assert.equal((await run()).statusCode, 400);
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test("allows only GET on the root with one valid query and a user agent", async t => {

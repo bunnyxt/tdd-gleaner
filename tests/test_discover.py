@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gleaner.discover import LIMIT, run
+from gleaner.discover import LIMIT, recent_day, run
 from gleaner.util import sha256_file
 
 
@@ -143,6 +143,57 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual((m["failures"], m["candidates"]), (1, 0))
         _, m = self.fetch(UP, [listing(1, [(11, 110), (12, 100)], 2)])
         self.assertEqual((m["failures"], m["candidates"]), (0, 1))
+
+    def day(self, replies, config=KW, **options):
+        self.http = Mock(side_effect=replies)
+        return recent_day(config, self.root, transport=self.http, sleep=self.sleep, **options)
+
+    def test_recent_day_filters_each_row_and_preserves_repeat_origins(self):
+        # A whole page of old results must not hide eligible items on later pages.
+        with patch("gleaner.discover.time.time", return_value=86500.8):
+            d, m = self.day([
+                listing(1, [(1, 98), (2, 99)], 6, True),
+                listing(2, [(3, 100), (4, 86500)], 6, True),
+                listing(3, [(3, 100), (5, 86499)], 6, True),
+            ])
+        self.assertEqual((m["stop"], m["start"], m["end"]), ("complete", 100, 86500))
+        self.assertEqual((m["received"], m["before_start"], m["at_or_after_end"]), (6, 2, 1))
+        self.assertEqual((m["duplicate_rows"], m["locally_queued"], m["submitted"]), (1, 2, 0))
+        queued = list(map(json.loads, (d / "outbox.jsonl").read_text().splitlines()))
+        self.assertEqual([r["aid"] for r in queued], [3, 5])
+        self.assertEqual(len(queued[0]["metadata"]["origins"]), 2)
+        self.assertIn("pubtime_end_s=86499", m["attempts"][0]["url"])
+
+        hits = [listing(1, [(5, 86499), (6, 86500)], 2, True)]
+        d, m = self.day(hits, end=86501)
+        self.assertEqual((m["candidates"], m["previously_queued"], m["locally_queued"]), (2, 1, 1))
+        self.assertEqual(json.loads((d / "outbox.jsonl").read_text())["aid"], 6)
+        self.assertEqual(len((d / "candidates.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(self.day(hits, KW_B, end=86501)[1]["locally_queued"], 2)
+
+    def test_latest_page_is_a_sample_with_same_queue_and_no_checkpoint(self):
+        self.day([listing(1, [(1, 100)], 1, True)], end=86500)
+        d, m = self.day([listing(1, [(1, 100), (2, 99), (3, 105)], 1000, True, size=3)],
+                        end=86500, latest_page=True)
+        self.assertEqual((m["requests"], m["search_scope"], m["stop"]), (1, "latest_page", "complete"))
+        self.assertTrue(m["attempts"][0]["more_pages"])
+        self.assertNotIn("pubtime", m["attempts"][0]["url"])
+        self.assertEqual(json.loads((d / "outbox.jsonl").read_text())["aid"], 3)
+        self.assertFalse((d.parent / "state.json").exists())
+        with self.assertRaises(ValueError):
+            self.day([], UP, end=86500)
+
+    def test_partial_keyword_queue_and_integrity(self):
+        d, m = self.day([listing(1, [(1, 101), (2, 102)], 3, True), (412, b"limit")],
+                        end=86500)
+        self.assertEqual((m["stop"], m["locally_queued"], m["submitted"]), ("rate_limit", 2, 0))
+        for line in (d / "CHECKSUMS.sha256").read_text().splitlines():
+            digest, name = line.split("  ")
+            self.assertEqual(sha256_file(d / name), digest)
+        (d / "outbox.jsonl").write_text("")
+        with self.assertRaisesRegex(ValueError, "invalid outbox"):
+            self.day([], end=86510)
+        self.http.assert_not_called()
 
     def test_sparse_archives_continue_and_keep_publisher(self):
         first = listing(1, [(11, 105)], 3)
