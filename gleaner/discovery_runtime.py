@@ -55,21 +55,3 @@ def runtime(root, owner):
                 raise ValueError("unbound fetcher state")
             binding.write_text(canonical_json(owner), encoding="utf8")
         yield home
-
-
-@contextmanager
-def request_slot(gate, directory, delay, sleep):
-    """Serialize a single request through classification of upstream rejections."""
-    gate.mkdir(mode=0o700, exist_ok=True)
-    with (gate / "request.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        pause = gate / "pause"
-        if pause.exists():
-            yield None
-            return
-        # Waiting under the lock also spaces requests across process restarts.
-        sleep(delay)
-        # A crash leaves the marker for operator review. Never unlink the lock.
-        with pause.open("x", encoding="utf8") as marker:
-            marker.write(f"{directory.parent.name}/{directory.name}\n")
-        yield pause

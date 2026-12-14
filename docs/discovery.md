@@ -14,7 +14,6 @@ examples. For another keyword, create another file with a new ID and word.
 {
   "fetcher_id": "search-a",
   "keyword": "Example singer",
-  "worker": {"id": "sample", "url": "https://worker.invalid/"},
   "user_agents": ["ExampleSearch/1.0"],
   "overlap_seconds": 86400
 }
@@ -25,7 +24,6 @@ examples. For another keyword, create another file with a new ID and word.
   "fetcher_id": "uploads",
   "uploaders": [{"mid": "900000001", "recent_count": 5}],
   "interval_days": [1, 7, 30],
-  "worker": {"id": "sample", "url": "https://worker.invalid/"},
   "user_agents": ["ExampleUploads/1.0"]
 }
 ```
@@ -67,12 +65,9 @@ and isolated Python mode so a checkout cannot shadow the installed release.
 The scheduler controls keyword cadence. To pause, upgrade or roll back a
 single fetcher, disable its schedule and let the current process exit. Keep
 its config and data, point its entry at a compatible release and re-enable it.
-Use the **same private root** outside Git for all invocations, including
-backfills. Each ID owns a subdirectory with its own identity, single-writer
-lock, incremental state and dated run packages. Concurrent runs of the same
-ID fail before making requests. Separate IDs do not share checkpoints or
-budgets. Coordination requires the same local filesystem and compatible
-locking across releases. Independent hosts with separate roots are unsupported.
+Each ID owns a private directory with its identity, single-writer lock,
+incremental state and dated run packages. Use the same directory for every
+invocation of that ID, including backfills. Each ID can run on its own host.
 
 ## Rolling 24-hour keyword job
 
@@ -108,7 +103,8 @@ implemented. Other run modes do not write to this queue.
 
 ## Transport and upstream limits
 
-For listings, configure a trusted HTTPS worker root URL and a non-secret ID.
+For listings, set the trusted HTTPS endpoint in the runtime environment via
+`DISCOVERY_WORKER_URL`. Existing private configs with a `worker` object also work.
 Each request is a GET with the original listing query parameters and selected
 User-Agent. The client reads the HTTP status and response bytes directly.
 It does not need AWS credentials, an SDK or a request signature.
@@ -145,13 +141,9 @@ issues use direct anonymous HTTPS. Each instance cycles through its own
 `user_agents` starting at `--ua-index`. One entry pins the agent.
 No rejection is retried with another agent or worker.
 
-All keyword and uploader processes share `$ROOT/.bilibili`. Rankings use
-`$ROOT/.evocalrank`. A file lock serializes each request to the same upstream,
-including `--delay` seconds before sending (minimum two), response validation
-and recording a pause. A 412, 429, known risk code or verification challenge
-leaves a `pause` file naming the originating package. An interrupted request
-also leaves this marker. Other fetchers for that upstream stop at their next
-request with `upstream_paused`. The other upstream can continue.
+Each fetcher waits `--delay` seconds before each request (minimum two).
+HTTP and API errors are recorded alongside the available results. A rejected
+page leaves its window incomplete. Each fetcher runs on its own schedule.
 
 ## Windows and recovery
 
@@ -178,13 +170,12 @@ packages and replay from the earliest unverified bound. Never copy mixed state.
 
 Exit zero means all due targets completed, including when none were due.
 On a budget stop, inspect pending targets and adjust the window or allowance.
-A source error sets `halt` in the affected incremental state's `state.json`.
-Ordinary errors do not pause other instances. For an upstream pause, disable
-all schedules for that upstream and wait for active runs to exit. Review the
-named package, resolve the cause and observe any required cooldown. Only then
-remove the pause marker and, where present, atomically clear the affected
-instance's halt field, preserving all watermarks. Never remove lock files,
-switch roots to clear a pause or loop on a failed window.
+A source error other than rate limiting sets `halt` in the affected incremental state's `state.json`.
+Review the affected instance's run package. For incremental mode, resolve
+the failure and clear its halt field while the instance is idle, preserving
+its watermarks. Existing sealed packages remain the deduplication history.
+When upgrading, check the run referenced by any previous upstream pause
+marker so the affected instance receives appropriate recovery treatment.
 
 ## Private package
 

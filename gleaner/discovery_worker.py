@@ -31,6 +31,23 @@ def get(url, headers):
             raise
 
 
+def transport_label(transport):
+    return transport.id if isinstance(transport, DiscoveryWorker) else "direct"
+
+
+def discovery_transport(config):
+    """Resolve listing transport at startup, outside candidate discovery."""
+    if "issues" in config:
+        return get
+    settings = config.get("worker")
+    if settings is None:
+        endpoint = os.environ.get("DISCOVERY_WORKER_URL")
+        if not endpoint:
+            raise ValueError("configure a listing worker URL in the runtime environment")
+        settings = {"url": endpoint, "id": "listing"}
+    return DiscoveryWorker(settings)
+
+
 class DiscoveryWorker:
     def __init__(self, config):
         if not isinstance(config, dict) or set(config) != {"id", "url"}:

@@ -94,16 +94,15 @@ class DiscoveryTest(unittest.TestCase):
             self.assertEqual((m["failures"], m["requests"], m["candidates"]), (1, 2, 2))
             self.assertNotIn("through", self.state.read_text())
             self.assertTrue((d / "raw/1.bin").exists())
-            with self.assertRaisesRegex(ValueError, "halted"):
-                self.fetch(UP, [], incremental=True)
-            if m["stop"] == "rate_limit":
-                self.assertEqual(self.pause.read_text().strip(), "up/" + d.name)
-                self.pause.unlink()
-            else:
-                self.assertFalse(self.pause.exists())
+            self.assertFalse(self.pause.exists())
             state = json.loads(self.state.read_text())
-            del state["halt"]
-            self.state.write_text(json.dumps(state))
+            if m["stop"] == "rate_limit":
+                self.assertNotIn("halt", state)
+            else:
+                with self.assertRaisesRegex(ValueError, "halted"):
+                    self.fetch(UP, [], incremental=True)
+                del state["halt"]
+                self.state.write_text(json.dumps(state))
         _, m = self.fetch(UP, [FIRST, LAST], incremental=True)
         self.assertEqual(m["completed"], 1)
         self.assertIn('"through":110', self.state.read_text())
@@ -245,7 +244,16 @@ class DiscoveryTest(unittest.TestCase):
         d, m = run(config, self.root, 100, 110, sleep=self.sleep)
         self.assertEqual((m["stop"], send.call_count), ("rate_limit", 4))
         self.assertEqual((d / "raw/1.bin").read_bytes(), b"limited")
-        self.assertTrue(self.pause.exists())
+        self.assertFalse(self.pause.exists())
+
+    @patch.dict("os.environ", {"DISCOVERY_WORKER_URL": "https://worker.invalid",
+                               "DISCOVERY_WORKER_TOKEN": "a" * 64}, clear=True)
+    @patch("gleaner.discovery_worker.get")
+    def test_keyword_config_only_needs_its_source(self, send):
+        send.return_value = listing(1, [], 0, True)
+        _, result = run(KW, self.root, 100, 110, sleep=self.sleep)
+        self.assertEqual(result["stop"], "complete")
+        self.assertTrue(send.call_args.args[0].startswith("https://worker.invalid/?"))
 
     @patch.dict("os.environ", {}, clear=True)
     def test_worker_requires_secure_endpoint_and_token(self):
@@ -264,14 +272,14 @@ class DiscoveryTest(unittest.TestCase):
                           incremental=True)
         self.assertEqual(m["stop"], "rate_limit")
         self.assertEqual((m["completed"], m["pending"], m["candidates"]), (1, 1, 1))
-        self.assertEqual(json.loads(self.state.read_text())["halt"], d.name)
+        self.assertNotIn("halt", json.loads(self.state.read_text()))
         self.assertEqual(self.state.read_text().count("through"), 1)
 
     def test_interrupt_archives_without_advancing(self):
         with self.assertRaises(KeyboardInterrupt):
             self.fetch(UP, [FIRST, KeyboardInterrupt()], incremental=True)
         self.assertFalse(self.state.exists())
-        self.assertTrue(self.pause.exists())
+        self.assertFalse(self.pause.exists())
         package = next(p for p in self.state.parent.iterdir() if p.is_dir())
         m = json.loads((package / "manifest.json").read_text())
         self.assertEqual((m["stop"], m["candidates"]), ("interrupted", 2))
@@ -306,7 +314,7 @@ class DiscoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "another fetcher"):
             self.fetch(KW, [], incremental=True)
 
-    def test_cross_process_pause_in_both_modes(self):
+    def test_rejection_is_local_to_one_fetcher(self):
         ctx = multiprocessing.get_context("spawn")
         started, release = ctx.Event(), ctx.Event()
         child = ctx.Process(target=reject_keyword, args=(self.root, started, release))
@@ -315,7 +323,8 @@ class DiscoveryTest(unittest.TestCase):
             self.assertTrue(started.wait(10))
             with self.assertRaisesRegex(ValueError, "already running"):
                 self.fetch(KW, [], incremental=True)
-            # Independent upstream while the keyword request is still in flight.
+            # Even a different keyword on the same upstream can run independently.
+            self.assertEqual(self.fetch(KW_B, [listing(1, [], 0, True)])[1]["completed"], 1)
             self.assertEqual(self.fetch(RANK, [response(issue(1))])[1]["completed"], 1)
         finally:
             release.set()
@@ -324,10 +333,10 @@ class DiscoveryTest(unittest.TestCase):
                 child.terminate()
                 child.join()
         self.assertEqual(child.exitcode, 0)
-        for config, recurring in [(KW_B, True), (UP, False), (KW, False)]:
-            _, m = self.fetch(config, [], incremental=recurring)
-            self.assertEqual((m["stop"], m["requests"], m["completed"]), ("upstream_paused", 0, 0))
-            self.http.assert_not_called()
+        for config, recurring in [(KW_B, True), (UP, False)]:
+            reply = EMPTY if config == UP else listing(1, [], 0, True)
+            _, m = self.fetch(config, [reply], incremental=recurring)
+            self.assertEqual((m["stop"], m["requests"], m["completed"]), ("complete", 1, 1))
         self.assertEqual(self.fetch(RANK, [response(issue(1))])[1]["stop"], "complete")
 
 

@@ -11,9 +11,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .bilibili import rate_limit_reason
-from .discovery_runtime import identity, request_slot, runtime
+from .discovery_runtime import identity, runtime
 from .discovery_sources import address, listing, number, ranking
-from .discovery_worker import LIMIT, DiscoveryWorker, WorkerError, get
+from .discovery_worker import LIMIT, WorkerError, discovery_transport, transport_label
 from .util import canonical_json, parse_aid, sha256_bytes, sha256_file, utc_now
 
 
@@ -139,7 +139,7 @@ def fetch_page(directory, attempts, target, page, lower, end, agent, transport, 
                "Accept": "application/json, text/plain, */*",
                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
     record = dict(target=target, page=page, start=lower, end=end, url=url,
-                  headers=headers, via=transport.id if isinstance(transport, DiscoveryWorker) else "direct",
+                  headers=headers, via=transport_label(transport),
                   started_at=utc_now(), filtered=0, errors=[])
     attempts.append(record)
     try:
@@ -194,7 +194,6 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
             isinstance(a, str) and a.strip() and len(a) <= 512
             and a.isascii() and a.isprintable() for a in agents):
         raise ValueError("invalid user_agents")
-    gate = home.parent / (".evocalrank" if owner["source"] == "evocalrank" else ".bilibili")
     state_path = home / "state.json" if incremental else None
     state = {}
     if state_path and state_path.exists():
@@ -208,11 +207,9 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
         state = saved["targets"]
     jobs = plan(config, state, start, end)
     seen = previously_queued(home) if recent else None
-    request = transport or get
-    if transport is None and jobs and owner["source"] != "evocalrank":
-        if not config.get("worker"):
-            raise ValueError("a private discovery worker configuration is required")
-        request = DiscoveryWorker(config["worker"])
+    request = transport
+    if jobs and request is None:
+        request = discovery_transport(config)
     run_id = uuid.uuid4().hex
     stamp = datetime.now(ZoneInfo("America/Los_Angeles")).date()
     directory = home / f"{stamp}-{run_id}"
@@ -236,21 +233,15 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
                 if len(attempts) >= budget:
                     manifest["stop"] = "request_budget"
                     break
-                with request_slot(gate, directory, delay, sleep) as pause:
-                    if pause is None:
-                        manifest["stop"] = "upstream_paused"
-                        break
-                    agent = agents[(ua_index + len(attempts)) % len(agents)]
-                    state.setdefault(key, {})["attempt"] = end
-                    done = fetch_page(directory, attempts, target, page, lower, end,
-                                      agent, request, candidates)
-                    record = attempts[-1]
-                    if record.get("rate_limited") or record.get("verification_required"):
-                        manifest.update(stop="rate_limit", failures=1)
-                        break
-                    pause.unlink()
+                sleep(delay)
+                agent = agents[(ua_index + len(attempts)) % len(agents)]
+                state.setdefault(key, {})["attempt"] = end
+                done = fetch_page(directory, attempts, target, page, lower, end,
+                                  agent, request, candidates)
+                record = attempts[-1]
                 if record["errors"]:
-                    manifest.update(stop="source_error", failures=1)
+                    limited = record.get("rate_limited") or record.get("verification_required")
+                    manifest.update(stop="rate_limit" if limited else "source_error", failures=1)
                     break
                 if done:
                     if not recent and "keyword" in target and any(a["filtered"] for a in attempts):
@@ -273,7 +264,7 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
     if state_path:
         temp = state_path.with_name(state_path.name + "." + run_id)
         saved = dict(identity=owner, start=start, targets=state)
-        if manifest["failures"]:
+        if manifest["failures"] and manifest["stop"] != "rate_limit":
             saved["halt"] = directory.name
         temp.write_text(canonical_json(saved), encoding="utf8")
         temp.replace(state_path)
