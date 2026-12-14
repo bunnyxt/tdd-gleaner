@@ -182,6 +182,41 @@ class DiscoveryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.day([], UP, end=86500)
 
+    def test_transient_retries_preserve_page_identity_and_archive_every_attempt(self):
+        config = dict(KW, user_agents=["ExampleA", "ExampleB"])
+        d, m = self.day([TimeoutError(), (502, b"gateway error"), listing(1, [(1, 101)], 1, True)],
+                        config, end=86500, budget=3)
+        self.assertEqual((m["stop"], m["requests"], m["failed_attempts"], m["locally_queued"]),
+                         ("complete", 3, 2, 1))
+        attempts = m["attempts"]
+        self.assertEqual([a["retry"] for a in attempts], [0, 1, 2])
+        self.assertEqual(len({a["url"] for a in attempts}), 1)
+        self.assertEqual({a["headers"]["User-Agent"] for a in attempts}, {"ExampleA"})
+        self.assertEqual((d / "raw/2.bin").read_bytes(), b"gateway error")
+        self.assertEqual(json.loads((d / "outbox.jsonl").read_text())["metadata"]["origins"][0]["request"], 3)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [3, 6, 9])
+
+    def test_retries_respect_run_budget_and_access_responses(self):
+        for status in (412, 429, 403):
+            _, m = self.day([(status, b"response")], end=86500, retries=20)
+            self.assertEqual(m["requests"], 1)
+        _, m = self.day([(504, b"late")] * 2, end=86500, retries=20, budget=2)
+        self.assertEqual((m["requests"], m["failed_attempts"], m["locally_queued"]), (2, 2, 0))
+
+    @patch.dict("os.environ", {"DISCOVERY_WORKER_URL": "https://worker.invalid",
+                               "DISCOVERY_WORKER_TOKEN": "a" * 64}, clear=True)
+    @patch("gleaner.discovery_worker.build_opener")
+    def test_real_transport_reports_wrapped_timeout_to_scheduler(self, build):
+        import socket
+        from io import BytesIO
+        from urllib.error import URLError
+
+        reply = BytesIO(listing(1, [], 0, True)[1])
+        reply.code = 200
+        build.return_value.open.side_effect = [URLError(socket.timeout()), reply]
+        _, m = recent_day(KW, self.root, end=86500, budget=2, sleep=self.sleep)
+        self.assertEqual((m["stop"], m["requests"], m["failed_attempts"]), ("complete", 2, 1))
+
     def test_partial_keyword_queue_and_integrity(self):
         d, m = self.day([listing(1, [(1, 101), (2, 102)], 3, True), (412, b"limit")],
                         end=86500)

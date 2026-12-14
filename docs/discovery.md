@@ -142,6 +142,12 @@ issues use direct anonymous HTTPS. Each instance cycles through its own
 No rejection is retried with another agent or worker.
 
 Each fetcher waits `--delay` seconds before each request (minimum two).
+Rolling-day jobs retry GET requests after timeouts and HTTP 502 or 504.
+They allow two extra attempts per page by default. Use `--retries` to change
+this count. Each attempt uses the same URL, worker and headers, consumes one
+unit of the run's request budget, and records its outcome. Waits increase
+by one `--delay` interval per retry. Check `failed_attempts` for failures
+that were followed by a successful response.
 HTTP and API errors are recorded alongside the available results. A rejected
 page leaves its window incomplete. Each fetcher runs on its own schedule.
 

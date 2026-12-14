@@ -2,8 +2,9 @@
 
 import os
 import re
+import socket
 from http.client import HTTPException
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .discovery_sources import API
@@ -22,11 +23,15 @@ def get(url, headers):
         response = opener.open(Request(url, headers=headers), timeout=20)
     except HTTPError as error:
         response = error
+    except URLError as error:
+        if isinstance(error.reason, (socket.timeout, TimeoutError)):
+            raise TimeoutError("request timed out") from None
+        raise
     with response:
         try:
             return response.code, response.read(LIMIT + 1)
         except (OSError, HTTPException):
-            if response.code in (412, 429):
+            if response.code >= 400:
                 return response.code, b""
             raise
 
@@ -72,6 +77,8 @@ class DiscoveryWorker:
         outgoing = {"User-Agent": headers["User-Agent"], "Authorization": "Bearer " + self.token}
         try:
             return get(self.url + "?" + query, outgoing)
+        except (socket.timeout, TimeoutError):
+            raise TimeoutError("worker timed out") from None
         except (OSError, HTTPException, ValueError) as exc:
             raise WorkerError(type(exc).__name__) from None
 

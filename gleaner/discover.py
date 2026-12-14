@@ -106,7 +106,9 @@ def export(directory, manifest, candidates, seen=None):
                 queued.append(item)
             writer.writerow([aid])
     manifest.update(candidates=len(candidates), occurrences=sum(map(len, candidates.values())),
-                    requests=len(manifest["attempts"]), finished_at=utc_now())
+                    requests=len(manifest["attempts"]),
+                    failed_attempts=sum(bool(a["errors"]) for a in manifest["attempts"]),
+                    finished_at=utc_now())
     if seen is not None:
         # Publish valid observations even from a partial crawl. Never mark as delivered.
         with (directory / "outbox.jsonl").open("w", encoding="utf8") as queue:
@@ -146,6 +148,8 @@ def fetch_page(directory, attempts, target, page, lower, end, agent, transport, 
         status, body = transport(url, headers)
     except (OSError, HTTPException) as exc:
         record["errors"].append(str(exc) if isinstance(exc, WorkerError) else type(exc).__name__)
+        record["timed_out"] = isinstance(exc, TimeoutError)
+        record["finished_at"] = utc_now()
         return False
     raw = f"raw/{len(attempts)}.bin"
     (directory / raw).write_bytes(body[:LIMIT])
@@ -168,18 +172,18 @@ def run(config, root, start, end, **options):
         return _run(config, owner, home, start, end, **options)
 
 
-def recent_day(config, root, end=None, **options):
+def recent_day(config, root, end=None, retries=2, **options):
     """One keyword, rolling publication window, per-instance pending batches."""
     if "keyword" not in config:
         raise ValueError("recent-day mode requires one keyword")
     if end is None:
         end = int(time.time())
-    return run(config, root, end - 86400, end, recent=True, **options)
+    return run(config, root, end - 86400, end, recent=True, retries=retries, **options)
 
 
 def _run(config, owner, home, start, end, *, incremental=False, budget=10,
          pages=10, delay=3, ua_index=0, transport=None, sleep=time.sleep, recent=False,
-         latest_page=False):
+         latest_page=False, retries=0):
     if recent and (incremental or owner["source"] != "keyword" or end - start != 86400):
         raise ValueError("invalid recent-day run")
     if latest_page and not recent:
@@ -189,6 +193,7 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
     number(budget, 1)
     number(pages, 1)
     number(delay, 2)
+    number(retries)
     agents = config.get("user_agents", ["Gleaner/0.1"])
     if not isinstance(agents, list) or not agents or not all(
             isinstance(a, str) and a.strip() and len(a) <= 512
@@ -218,7 +223,7 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
     attempts, candidates = [], {}
     manifest = dict(owner, version=2, run_id=run_id, started_at=utc_now(), start=start, end=end,
                     mode="incremental" if state_path else "window", budget=budget, pages=pages,
-                    delay=delay, config_sha256=sha256_bytes(canonical_json(config).encode()),
+                    delay=delay, retries=retries, config_sha256=sha256_bytes(canonical_json(config).encode()),
                     due=len(jobs), completed=0, failures=0, submitted=0, attempts=attempts,
                     stop="interrupted")
     if recent:
@@ -233,12 +238,16 @@ def _run(config, owner, home, start, end, *, incremental=False, budget=10,
                 if len(attempts) >= budget:
                     manifest["stop"] = "request_budget"
                     break
-                sleep(delay)
                 agent = agents[(ua_index + len(attempts)) % len(agents)]
                 state.setdefault(key, {})["attempt"] = end
-                done = fetch_page(directory, attempts, target, page, lower, end,
-                                  agent, request, candidates)
-                record = attempts[-1]
+                for retry in range(min(retries + 1, budget - len(attempts))):
+                    sleep(delay * (1 + retry))
+                    done = fetch_page(directory, attempts, target, page, lower, end,
+                                      agent, request, candidates)
+                    record = attempts[-1]
+                    record["retry"] = retry
+                    if not record.get("timed_out") and record.get("status") not in (502, 504):
+                        break
                 if record["errors"]:
                     limited = record.get("rate_limited") or record.get("verification_required")
                     manifest.update(stop="rate_limit" if limited else "source_error", failures=1)
@@ -288,6 +297,7 @@ def main():
     parser.add_argument("--pages", type=int, default=10)
     parser.add_argument("--delay", type=int, default=3)
     parser.add_argument("--ua-index", type=int, default=0)
+    parser.add_argument("--retries", type=int, help="extra attempts for a timeout or gateway error")
     args = parser.parse_args()
     if args.recent_day and args.incremental:
         parser.error("--recent-day cannot use incremental checkpoints")
@@ -300,6 +310,8 @@ def main():
             parser.error("use private configuration and output paths outside Git")
     config = json.loads(args.config.read_text(encoding="utf8"))
     options = dict(budget=args.budget, pages=args.pages, delay=args.delay, ua_index=args.ua_index)
+    if args.retries is not None:
+        options["retries"] = args.retries
     if args.recent_day:
         directory, result = recent_day(config, args.root, end=args.end,
                                        latest_page=args.latest_page, **options)
