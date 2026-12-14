@@ -130,8 +130,11 @@ access, but even rejected invocations can incur charges. Review exposure and
 request limits before enabling a URL. Deploy and verify the rejecting handler
 first. Disable the URL before rolling back to an incompatible handler.
 
-Only GET at the root is supported. Valid search and uploader query shapes
-map to two fixed HTTPS endpoints. The handler accepts no target URL and
+GET at the root supports the existing search and uploader query shapes. A
+client can also use GET at `/search-wbi` with the same video search parameters
+to observe the WBI endpoint's response to an anonymous, unsigned request.
+Record authorization requirements and upstream rejections with the sample.
+Each query maps to a fixed HTTPS endpoint. The handler accepts no target URL and
 forwards only the caller's User-Agent, adding fixed headers for each endpoint.
 Neither side follows redirects. The token and cookies never go upstream.
 The handler returns bounded bytes using the Function URL base64 response flag.

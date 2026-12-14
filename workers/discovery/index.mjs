@@ -34,7 +34,8 @@ function authenticated(headers) {
 export async function handler(event) {
   const headers = event?.headers ?? {};
   if (!authenticated(headers)) return { statusCode: 403, body: "" };
-  if (event.requestContext?.http?.method !== "GET" || event.rawPath !== "/" ||
+  const wbi = event.rawPath === "/search-wbi";
+  if (event.requestContext?.http?.method !== "GET" || (!wbi && event.rawPath !== "/") ||
       event.body || typeof event.rawQueryString !== "string") {
     return { statusCode: 400, body: "" };
   }
@@ -43,12 +44,12 @@ export async function handler(event) {
   const query = Object.fromEntries(params);
   const route = params.has("keyword") ? "keyword" : "uploader";
   const ua = headers["user-agent"] ?? headers["User-Agent"];
-  if (params.size !== Object.keys(query).length || !allowed(route, query) ||
+  if ((wbi && route !== "keyword") || params.size !== Object.keys(query).length || !allowed(route, query) ||
       typeof ua !== "string" || !/^[ -~]{1,512}$/.test(ua)) {
     return { statusCode: 400, body: "" };
   }
   const [path, referer] = routes.get(route);
-  const url = new URL(path, "https://api.bilibili.com");
+  const url = new URL(wbi ? "/x/web-interface/wbi/search/type" : path, "https://api.bilibili.com");
   url.search = params.toString();
   let errorStatus = 502;
   try {

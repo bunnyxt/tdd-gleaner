@@ -83,3 +83,11 @@ test("maps encoded keywords to the search endpoint and preserves business codes"
   assert.equal(url.pathname, "/x/web-interface/search/type");
   assert.equal(url.searchParams.get("keyword"), "Example + & Ω");
 });
+
+test("the alternate search path takes only keyword queries and preserves refusal status", async t => {
+  const request = t.mock.method(globalThis, "fetch", async () => new Response("limited", { status: 429 }));
+  assert.equal((await handler({ ...up, rawPath: "/search-wbi" })).statusCode, 400);
+  assert.equal((await handler({ ...search, rawPath: "/search-wbi" })).statusCode, 429);
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(request.mock.calls[0].arguments[0].pathname, "/x/web-interface/wbi/search/type");
+});
