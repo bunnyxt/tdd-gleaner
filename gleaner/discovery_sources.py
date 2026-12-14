@@ -23,7 +23,8 @@ def address(target, page, start, end):
                   page=page, page_size=30)
     if not target.get("latest_page"):
         params.update(pubtime_begin_s=start, pubtime_end_s=end - 1)
-    return API + "web-interface/search/type?" + urlencode(params), "https://search.bilibili.com/"
+    path = "web-interface/wbi/search/type" if target.get("search_api") == "wbi" else "web-interface/search/type"
+    return API + path + "?" + urlencode(params), "https://search.bilibili.com/"
 
 
 def number(value, minimum=0):

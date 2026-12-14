@@ -70,13 +70,17 @@ class DiscoveryWorker:
 
     def __call__(self, url, headers):
         endpoint, query = url.split("?", 1)
-        if endpoint not in (API + "web-interface/search/type", API + "series/recArchivesByKeywords"):
+        if endpoint == API + "web-interface/wbi/search/type":
+            route = "search-wbi"
+        elif endpoint in (API + "web-interface/search/type", API + "series/recArchivesByKeywords"):
+            route = ""
+        else:
             raise ValueError("unsupported listing endpoint")
         # Keep the original query, including empty parameters and encoded keywords.
         # Add the secret only to the outbound request, never to the run record.
         outgoing = {"User-Agent": headers["User-Agent"], "Authorization": "Bearer " + self.token}
         try:
-            return get(self.url + "?" + query, outgoing)
+            return get(self.url + route + "?" + query, outgoing)
         except (socket.timeout, TimeoutError):
             raise TimeoutError("worker timed out") from None
         except (OSError, HTTPException, ValueError) as exc:

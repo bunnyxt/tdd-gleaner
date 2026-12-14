@@ -182,6 +182,22 @@ class DiscoveryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.day([], UP, end=86500)
 
+    @patch.dict("os.environ", {"DISCOVERY_WORKER_URL":"https://worker.invalid", "DISCOVERY_WORKER_TOKEN":"a"*64})
+    @patch("gleaner.discovery_worker.get")
+    def test_two_endpoints_observe_the_same_window_independently(self, send):
+        hit = listing(1, [(10, 101)], 1, True)
+        send.side_effect = [(502,b"bad")] * 3 + [hit, hit]
+        for arm, path in [("wbi","/search-wbi?"), ("legacy","/?")]:
+            config = dict(KW, fetcher_id=arm, search_api=arm)
+            directory, m = recent_day(config, self.root, end=86500, retries=3, budget=4, sleep=self.sleep)
+            self.assertTrue(send.call_args.args[0].startswith("https://worker.invalid"+path))
+            self.assertEqual(m["requests"], 4 if arm == "wbi" else 1)
+            self.assertEqual(m["locally_queued"], 1)
+            self.assertEqual("/wbi/" in m["attempts"][-1]["url"], arm == "wbi")
+            self.assertEqual(json.loads((directory/"outbox.jsonl").read_text())["aid"], 10)
+        with self.assertRaisesRegex(ValueError, "bound"):
+            recent_day(dict(KW, fetcher_id="wbi"), self.root, end=86500, sleep=self.sleep)
+
     def test_transient_retries_preserve_page_identity_and_archive_every_attempt(self):
         config = dict(KW, user_agents=["ExampleA", "ExampleB"])
         d, m = self.day([TimeoutError(), (502, b"gateway error"), listing(1, [(1, 101)], 1, True)],

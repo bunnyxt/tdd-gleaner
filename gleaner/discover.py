@@ -53,7 +53,10 @@ def plan(config, state, start, end):
     for issue in config.get("issues", []):
         jobs.append(({"issue": number(issue, 1)}, None))
     if "keyword" in config:
-        jobs.append(({"keyword": config["keyword"]}, 0))
+        search = {"keyword": config["keyword"]}
+        if config.get("search_api") == "wbi":
+            search["search_api"] = "wbi"
+        jobs.append((search, 0))
     for seed in config.get("uploaders", []):
         count = number(seed["recent_count"])
         days = tiers[0 if count >= 4 else 1 if count else 2]

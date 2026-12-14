@@ -23,6 +23,8 @@ def identity(config):
         allowed.update(("worker", "overlap_seconds"))
     if key == "uploaders":
         allowed.add("interval_days")
+    if key == "keyword":
+        allowed.add("search_api")
     if config.keys() - allowed:
         raise ValueError("unexpected fetcher configuration fields")
     result = dict(fetcher_id=name, source=SOURCES[key])
@@ -32,6 +34,11 @@ def identity(config):
                 or len(word.encode("utf-16-le")) > 200):
             raise ValueError("expected a single nonempty keyword of at most 100 UTF-16 units")
         result["keyword"] = word
+        api = config.get("search_api", "legacy")
+        if api not in ("legacy", "wbi"):
+            raise ValueError("unknown search API")
+        if api == "wbi":
+            result["search_api"] = api
     elif not isinstance(config[key], list) or not config[key]:
         raise ValueError("expected a nonempty target list")
     return result

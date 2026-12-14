@@ -130,6 +130,9 @@ GET at the root supports the existing search and uploader query shapes. A
 client can also use GET at `/search-wbi` with the same video search parameters
 to observe the WBI endpoint's response to an anonymous, unsigned request.
 Record authorization requirements and upstream rejections with the sample.
+Set `"search_api": "wbi"` in a separate keyword fetcher's config to select this
+route. The default is `"legacy"`. Bind each API to its own instance ID to keep
+first observations and outboxes independent.
 Each query maps to a fixed HTTPS endpoint. The handler accepts no target URL and
 forwards only the caller's User-Agent, adding fixed headers for each endpoint.
 Neither side follows redirects. The token and cookies never go upstream.
