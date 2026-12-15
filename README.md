@@ -22,6 +22,10 @@ For scheduled, multi-window keyword searches, install the optional fetcher depen
 with `python -m pip install '.[fetcher]'`. See the [file-only trial guide](docs/discovery.md#scheduled-keyword-trials)
 for `tdd-gl fetcher`, independent instance state, and schedule history.
 
+The [shared API clients](docs/services.md) provide single-page Bilibili requests
+and direct ranking reads. The existing discovery and evaluation commands still
+use their original transports.
+
 ## Experiment store
 
 The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl` commands import candidate aids, acquire titles, descriptions, and tags into immutable input snapshots, export and import human annotations as CSV, and write verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
