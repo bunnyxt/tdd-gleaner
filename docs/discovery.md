@@ -74,6 +74,35 @@ no start is pending for one minute and then missing. A manual run leaves that
 slot unfilled. Status reports instance exports separately from distinct aids
 across all instances. History never controls whether an instance exports an aid.
 
+### Recent uploads from a list of authors
+
+Register a single instance with its own YAML file, for example
+`fetchers/example-authors.yaml`. Use the same commands and worker settings.
+
+```yaml
+template: recent-uploader
+enabled: true
+schedule: "*/10 * * * *"
+params:
+  mids: ["10001", "10002"]
+  lookback_hours: 24
+  pages: 4
+  retries: 3
+  delay_seconds: 3
+```
+
+Each invocation visits every listed author. Use distinct positive decimal IDs.
+Here the lookback is a single duration, and the page budget is per author.
+The template checks publication dates and explicit publisher IDs. It keeps
+partial results and moves on to the next author if one lookup fails. The
+manifest contains a window per author, including page counts and errors in
+the associated attempts. The first complete sample for each author is marked
+`baseline: true`, including an empty sample. A partial sample before then
+has a null baseline. Subsequent observations carry `baseline: false`.
+Use `published_at` to distinguish a new upload from an older video that just
+became visible. Deduplication is by aid within this instance. A newly added
+author establishes its own baseline without resetting other authors.
+
 ## Instance configuration for the standalone discovery command
 
 Use one private JSON file per fetcher outside Git. These are separate synthetic

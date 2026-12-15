@@ -111,12 +111,21 @@ def listing(data, target, page, start, end, record):
         except (TypeError, KeyError, ValueError):
             errors.append(f"invalid item at {pos}")
             continue
+        publisher = item.get("upMid") or item.get("mid")
+        if not search:
+            owner = item.get("owner")
+            owner_mid = owner.get("mid") if isinstance(owner, dict) else None
+            identifiers = (item.get("upMid"), item.get("mid"), owner_mid)
+            if any(value is not None and str(value) != str(target["mid"]) for value in identifiers):
+                errors.append(f"unexpected publisher at {pos}")
+                continue
+            publisher = publisher or owner_mid
         dates.append(published)
         if start <= published < end:
             origin = dict(target, source="keyword" if search else "uploader",
                           page=page, position=pos, published_at=published)
-            if item.get("upMid") or item.get("mid"):
-                origin["publisher_mid"] = str(item.get("upMid") or item.get("mid"))
+            if publisher:
+                origin["publisher_mid"] = str(publisher)
             rows.append((aid, origin))
         else:
             record["filtered"] += 1
@@ -124,6 +133,8 @@ def listing(data, target, page, start, end, record):
             record[bucket] = record.get(bucket, 0) + 1
     if dates:
         record.update(oldest=min(dates), newest=max(dates))
+        if not search:
+            record["descending"] = all(a >= b for a, b in zip(dates, dates[1:]))
     done = offset + size >= total
     if search and target.get("latest_page"):
         record["more_pages"] = not done

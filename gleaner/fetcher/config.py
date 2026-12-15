@@ -6,8 +6,9 @@ from pathlib import Path
 
 from ..util import sha256_bytes
 from .recent_keyword import RecentKeyword
+from .recent_uploader import RecentUploader
 
-TEMPLATES = {"recent-keyword": RecentKeyword}
+TEMPLATES = {"recent-keyword": RecentKeyword, "recent-uploader": RecentUploader}
 
 
 @dataclass(frozen=True)

@@ -5,9 +5,10 @@ import time
 from pathlib import Path
 
 from ..discover import fetch_page
+from .exports import ExportedAids
 
 
-class RecentKeyword:
+class RecentKeyword(ExportedAids):
     def __init__(self, params):
         allowed = {"keyword", "lookback_hours", "retries", "delay_seconds"}
         if not isinstance(params, dict) or params.keys() - allowed:
@@ -36,22 +37,7 @@ class RecentKeyword:
         db.execute("INSERT OR IGNORE INTO recent_keyword VALUES (1, ?)", (self.keyword,))
         if db.execute("SELECT keyword FROM recent_keyword WHERE id = 1").fetchone()[0] != self.keyword:
             raise ValueError("instance already bound to another keyword")
-        db.execute("""CREATE TABLE IF NOT EXISTS recent_exports (
-            aid TEXT PRIMARY KEY NOT NULL,
-            run_id TEXT NOT NULL
-        )""")
-
-    def select_new(self, db: sqlite3.Connection, candidates: dict) -> dict:
-        lookup = "SELECT 1 FROM recent_exports WHERE aid = ?"
-        return {aid: origins for aid, origins in candidates.items()
-                if db.execute(lookup, (aid,)).fetchone() is None}
-
-    def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
-        """The runner controls the transaction and may replay a sealed file."""
-        db.executemany(
-            "INSERT INTO recent_exports (aid, run_id) VALUES (?, ?) ON CONFLICT(aid) DO NOTHING",
-            ((aid, run_id) for aid in new),
-        )
+        super().initialize(db)
 
     def fetch(self, directory: Path, end: int, transport, user_agents: list, sleep=time.sleep):
         """Sample every configured window against a common, exclusive cutoff."""
