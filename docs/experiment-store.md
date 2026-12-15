@@ -1,8 +1,8 @@
 # Experiment store
 
-The `gleaner` command keeps the evaluation data reproducible: it records candidate videos, acquires their title, description, and tags, freezes model inputs as immutable snapshots, and round-trips human annotations. It is an offline research tool, not the inclusion service.
+The `tdd-gl` experiment store commands record candidate videos, acquire their title, description, and tags, freeze model inputs as immutable snapshots, and round-trip human annotations for reproducible offline research.
 
-It needs Python 3.9 or later and has no third-party dependencies.
+The store needs Python 3.9 or later and has no third-party dependencies.
 
 ## Data directory
 
@@ -20,20 +20,20 @@ Only one command can use a data directory at a time. Discoveries, acquisitions, 
 ## Workflow
 
 ```bash
-gleaner --data-dir DIR init
-gleaner --data-dir DIR import-candidates candidates.csv [--source NAME]
-gleaner --data-dir DIR fetch --max-requests 20 [--retry] [--aid AID ...]
-gleaner --data-dir DIR refresh --aid AID --max-requests 2
-gleaner --data-dir DIR status [--max-attempts N]
-gleaner --data-dir DIR export-annotations labels.csv
-gleaner --data-dir DIR import-annotations labels.csv --rules-version RULES [--annotator NAME]
-gleaner --data-dir DIR verify
-gleaner --data-dir DIR export-bundle BUNDLE_DIR
-gleaner verify-bundle BUNDLE_DIR
-gleaner --data-dir NEW_DIR restore-bundle BUNDLE_DIR
+tdd-gl --data-dir DIR init
+tdd-gl --data-dir DIR import-candidates candidates.csv [--source NAME]
+tdd-gl --data-dir DIR fetch --max-requests 20 [--retry] [--aid AID ...]
+tdd-gl --data-dir DIR refresh --aid AID --max-requests 2
+tdd-gl --data-dir DIR status [--max-attempts N]
+tdd-gl --data-dir DIR export-annotations labels.csv
+tdd-gl --data-dir DIR import-annotations labels.csv --rules-version RULES [--annotator NAME]
+tdd-gl --data-dir DIR verify
+tdd-gl --data-dir DIR export-bundle BUNDLE_DIR
+tdd-gl verify-bundle BUNDLE_DIR
+tdd-gl --data-dir NEW_DIR restore-bundle BUNDLE_DIR
 ```
 
-Run it as `python -m gleaner` from a checkout, or install the package to get the `gleaner` command.
+Install the package to use `tdd-gl`, or run `python -m gleaner` from a checkout.
 
 ### Candidates
 

@@ -12,15 +12,20 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 第一个里程碑是人工试标 50 条样本，并用相同的标题、简介和标签比较 Jev 与 OpenAI Decisions，记录分类错误、费用、延迟和失败情况，随后扩充评测数据集。
 
-## 实验资料库
+## 命令行
+
+在项目目录运行 `python -m pip install .` 安装 `tdd-gleaner`，然后用 `tdd-gl --help` 查看命令。
+为兼容已有脚本，仍保留 `gleaner` 和 `tdd-gleaner` 两个命令。开发时也可以用 `python -m gleaner`。
 
 要定时搜索多个投稿时间窗，请用 `python -m pip install '.[fetcher]'` 安装可选依赖。
-参阅[文件试跑指南](docs/discovery.md#scheduled-keyword-trials)，了解 `tdd-gleaner fetcher`、实例独立状态和调度记录。
+参阅[文件试跑指南](docs/discovery.md#scheduled-keyword-trials)，了解 `tdd-gl fetcher`、实例独立状态和调度记录。
 
-`gleaner` 命令（Python 3.9+，仅用标准库）导入候选 aid，获取标题、简介和标签并生成不可变的输入快照，以 CSV 导出和导入人工标注，并生成可校验的数据包。实验资料保存在显式指定、位于版本控制之外的数据目录中。
+## 实验资料库
+
+实验资料库仅依赖 Python 3.9+ 标准库。用 `tdd-gl` 可以导入候选 aid，获取标题、简介和标签并生成不可变的输入快照，以 CSV 导出和导入人工标注，并生成可校验的数据包。实验资料保存在显式指定、位于版本控制之外的数据目录中。
 
 ```bash
-python -m gleaner --data-dir /path/outside/the/repo init
+tdd-gl --data-dir /path/outside/the/repo init
 python -m unittest discover -s tests -t .
 ```
 
@@ -28,7 +33,7 @@ python -m unittest discover -s tests -t .
 
 ## 评测工具
 
-同一命令可生成带哈希、开发集与验收集划分固定的数据集清单；把每个快照发给 Jev 和 OpenAI Decisions，一次请求同时问两个问题；保存每次尝试的请求、响应、用量、耗时和错误；达到预设的调用次数或费用上限即停止；并在本地计算阈值和报告。见[评测工具说明（英文）](docs/evaluation-harness.md)。
+`tdd-gl` 可生成带哈希、开发集与验收集划分固定的数据集清单。它把每个快照发给 Jev 和 OpenAI Decisions，一次请求同时问两个问题，保存每次尝试的请求、响应、用量、耗时和错误，达到预设的调用次数或费用上限即停止，并在本地计算阈值和报告。见[评测工具说明（英文）](docs/evaluation-harness.md)。
 
 ## 文档
 

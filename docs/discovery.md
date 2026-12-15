@@ -29,11 +29,11 @@ Optionally set `GLEANER_USER_AGENTS` to a JSON array of header values.
 Configuration checks and history queries require no worker access.
 
 ```sh
-tdd-gleaner fetcher validate
-tdd-gleaner fetcher list
-tdd-gleaner fetcher run example-song
-tdd-gleaner fetcher apply --hours 12 --timezone UTC
-tdd-gleaner fetcher trial
+tdd-gl fetcher validate
+tdd-gl fetcher list
+tdd-gl fetcher run example-song
+tdd-gl fetcher apply --hours 12 --timezone UTC
+tdd-gl fetcher trial
 ```
 
 `run` performs a real one-off search that uses the same export state as the
@@ -62,10 +62,10 @@ directories are unpublished. The next run recovers committed batches whose
 publication or indexing was interrupted. No HTTP delivery is performed.
 
 ```sh
-tdd-gleaner fetcher status --since 24h
-tdd-gleaner fetcher history example-song --issues
-tdd-gleaner fetcher show RUN_ID
-tdd-gleaner fetcher trace 10001
+tdd-gl fetcher status --since 24h
+tdd-gl fetcher history example-song --issues
+tdd-gl fetcher show RUN_ID
+tdd-gl fetcher trace 10001
 ```
 
 The shared `schedule-history.sqlite` indexes planned and actual runs. JSON

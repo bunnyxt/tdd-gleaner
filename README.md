@@ -12,16 +12,22 @@ The project is in its evaluation phase. It currently contains criteria, an evalu
 
 The first milestone is to manually label 50 pilot samples and compare Jev with OpenAI Decisions using the same titles, descriptions, and tags. Record classification errors, cost, latency, and failures, then expand the evaluation dataset.
 
-## Experiment store
+## Command line
+
+Install `tdd-gleaner` from a checkout with `python -m pip install .` and run
+`tdd-gl --help`. The `gleaner` and `tdd-gleaner` commands remain available for
+compatibility. During development, you can also run `python -m gleaner`.
 
 For scheduled, multi-window keyword searches, install the optional fetcher dependencies
 with `python -m pip install '.[fetcher]'`. See the [file-only trial guide](docs/discovery.md#scheduled-keyword-trials)
-for `tdd-gleaner fetcher`, independent instance state, and schedule history.
+for `tdd-gl fetcher`, independent instance state, and schedule history.
 
-The `gleaner` command (Python 3.9+, standard library only) imports candidate aids, acquires title, description, and tags into immutable input snapshots, exports and imports human annotations as CSV, and writes verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
+## Experiment store
+
+The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl` commands import candidate aids, acquire titles, descriptions, and tags into immutable input snapshots, export and import human annotations as CSV, and write verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
 
 ```bash
-python -m gleaner --data-dir /path/outside/the/repo init
+tdd-gl --data-dir /path/outside/the/repo init
 python -m unittest discover -s tests -t .
 ```
 
@@ -29,7 +35,7 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 
 ## Evaluation harness
 
-The same command builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
+`tdd-gl` builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
 
 ## Documentation
 

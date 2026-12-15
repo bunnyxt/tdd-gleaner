@@ -24,8 +24,8 @@ def interval(value):
     return int(match[1]) * {"m": 60, "h": 3600, "d": 86400}[match[2]]
 
 
-def parser():
-    cli = argparse.ArgumentParser(prog="tdd-gleaner fetcher")
+def parser(prog):
+    cli = argparse.ArgumentParser(prog=f"{prog} fetcher")
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
                      help="private directory containing fetchers/ (or GLEANER_FETCHER_ROOT)")
     commands = cli.add_subparsers(dest="command", required=True)
@@ -84,8 +84,8 @@ def execute(root, args):
     return rows
 
 
-def main(argv=None):
-    args = parser().parse_args(argv)
+def main(argv=None, *, prog="tdd-gl"):
+    args = parser(prog).parse_args(argv)
     previous_mask = os.umask(0o077)
     try:
         if not args.root:

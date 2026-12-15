@@ -622,6 +622,17 @@ class BundleTests(StoreTestCase):
             export_bundle(self.store, out)
 
 
+class CommandNameTests(unittest.TestCase):
+    def test_help_uses_the_invoked_command(self):
+        for name in ("tdd-gl", "gleaner", "tdd-gleaner"):
+            for args in ([], ["fetcher"], ["fetcher", "run"]):
+                with self.subTest(name=name, args=args), unittest.mock.patch("sys.argv", [name]):
+                    with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_:
+                        main([*args, "--help"])
+                    self.assertEqual(exit_.exception.code, 0)
+                    self.assertEqual(out.getvalue().splitlines()[0].split()[1:2 + len(args)], [name, *args])
+
+
 class SyntheticExampleTests(unittest.TestCase):
     """Runs the documented CLI walkthrough against the synthetic fixtures."""
 

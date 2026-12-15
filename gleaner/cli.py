@@ -1,4 +1,4 @@
-"""Command-line interface: ``python -m gleaner --data-dir DIR <command>``."""
+"""Command-line interface for tdd-gl and its compatibility entry points."""
 
 import argparse
 import json
@@ -39,11 +39,11 @@ def _transport(args):
     return bilibili.http_transport(config, timeout=args.timeout)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(prog: str = "tdd-gl") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=Path(sys.argv[0]).name if Path(sys.argv[0]).name == "tdd-gleaner" else "gleaner",
+        prog=prog,
         description="Experiment store and annotation tools.",
-        epilog="For scheduled discovery commands, see tdd-gleaner fetcher --help.",
+        epilog="For scheduled discovery commands, see %(prog)s fetcher --help.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--data-dir", help="experiment data directory (or set GLEANER_DATA_DIR); required")
@@ -143,10 +143,12 @@ def run(args) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    name = Path(sys.argv[0]).stem
+    prog = name if name in ("gleaner", "tdd-gleaner") else "tdd-gl"
     if argv[:1] == ["fetcher"]:
         from .fetcher.cli import main as fetcher_main
-        return fetcher_main(argv[1:])
-    args = build_parser().parse_args(argv)
+        return fetcher_main(argv[1:], prog=prog)
+    args = build_parser(prog).parse_args(argv)
     try:
         return run(args)
     except (StoreError, ValueError) as exc:

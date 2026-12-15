@@ -7,17 +7,17 @@ The evaluation commands turn a data bundle from the [experiment store](experimen
 ## Workflow
 
 ```bash
-gleaner dataset-manifest --bundle BUNDLE --selection selection.csv \
+tdd-gl dataset-manifest --bundle BUNDLE --selection selection.csv \
     --dataset-version NAME --seed SEED --acceptance-fraction 0.6 \
     --popular-group popular --out manifest.json
-gleaner eval-run --eval-dir EVAL --run-id RUN --manifest manifest.json \
+tdd-gl eval-run --eval-dir EVAL --run-id RUN --manifest manifest.json \
     --questions questions.json --provider jev --provider openai \
     --max-calls 1000 --max-calls-per-provider 500 --max-cost-usd 1 [--split dev]
-gleaner eval-status --eval-dir EVAL
-gleaner eval-select --eval-dir EVAL --run-id RUN --max-false-positive-rate 0.1 --out SELECTION_DIR
-gleaner eval-freeze --eval-dir EVAL --name NAME --thresholds SELECTION_DIR/thresholds.json
-gleaner eval-report --eval-dir EVAL --run-id RUN --split dev --thresholds SELECTION_DIR/thresholds.json --out REPORT_DIR
-gleaner eval-report --eval-dir EVAL --run-id RUN --split acceptance --frozen NAME --out REPORT_DIR
+tdd-gl eval-status --eval-dir EVAL
+tdd-gl eval-select --eval-dir EVAL --run-id RUN --max-false-positive-rate 0.1 --out SELECTION_DIR
+tdd-gl eval-freeze --eval-dir EVAL --name NAME --thresholds SELECTION_DIR/thresholds.json
+tdd-gl eval-report --eval-dir EVAL --run-id RUN --split dev --thresholds SELECTION_DIR/thresholds.json --out REPORT_DIR
+tdd-gl eval-report --eval-dir EVAL --run-id RUN --split acceptance --frozen NAME --out REPORT_DIR
 ```
 
 The evaluation directory is given with `--eval-dir` or `GLEANER_EVAL_DIR`. There is no default, and the commands refuse to write the evaluation directory, manifests, selections or reports inside a Git work tree unless `--allow-git-dir` is given.
