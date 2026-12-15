@@ -12,6 +12,7 @@ from gleaner.fetcher.runner import run_instance
 from gleaner.fetcher.schedule import make_plan, trial
 from gleaner.util import sha256_file
 from tests.test_recent_keyword import END, PARAMS, page
+from tests.test_recent_uploader import archive, post
 
 
 class RunnerTest(unittest.TestCase):
@@ -65,6 +66,20 @@ class RunnerTest(unittest.TestCase):
                              sleep=lambda _: None)
         self.assertEqual((failure["status"], failure["candidates"]), ("failed", None))
         self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
+
+    def test_uploader_page_limit_is_partial_without_a_failed_request(self):
+        instance = Instance("authors", "recent-uploader", True, "*/10 * * * *",
+                            dict(mids=[1, 2], pages=1), "digest")
+        replies = [archive(post(1), post(2), total=3), archive(post(4))]
+        result = run_instance(self.root, instance, transport=Mock(side_effect=replies),
+                              sleep=lambda _: None)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual((result["requests"], result["failed_attempts"]), (2, 0))
+        self.assertEqual(result["locally_queued"], 3)
+        self.assertEqual(result["error"], "uploader page limit reached")
+        self.assertEqual(result["windows"][0]["error"], result["error"])
+        self.assertIsNone(result["windows"][0]["baseline"])
+        self.assertTrue(result["windows"][1]["baseline"])
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_file_registration_and_finite_cron_plan(self):

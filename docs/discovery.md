@@ -96,7 +96,9 @@ Here the lookback is a single duration, and the page budget is per author.
 The template checks publication dates and explicit publisher IDs. It keeps
 partial results and moves on to the next author if one lookup fails. The
 manifest contains a window per author, including page counts and errors in
-the associated attempts. The first complete sample for each author is marked
+the associated attempts. Reaching the page budget before covering the
+lookback leaves the window partial and records a window error. Successful
+requests still count as successful. The first complete sample for each author is marked
 `baseline: true`, including an empty sample. A partial sample before then
 has a null baseline. Subsequent observations carry `baseline: false`.
 Use `published_at` to distinguish a new upload from an older video that just

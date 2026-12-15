@@ -69,6 +69,7 @@ def collect(instance, manifest, staging, transport, agents, sleep, db):
     elif states == {"failed"}:
         status = "failed"
     errors = [error for attempt in attempts for error in attempt["errors"]]
+    errors.extend(w["error"] for w in windows if w.get("error"))
     manifest.update(status=status, attempts=attempts, windows=windows, requests=len(attempts),
                     failed_attempts=sum(bool(a["errors"]) for a in attempts),
                     error=errors[-1] if errors and status != "complete" else None)

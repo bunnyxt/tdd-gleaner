@@ -55,6 +55,7 @@ class RecentUploader(ExportedAids):
         hits = {}
         first = len(attempts)
         status = "partial"
+        window_error = None
         for page in range(1, self.pages + 1):
             agent = user_agents[len(attempts) % len(user_agents)]
             for retry in range(self.retries + 1):
@@ -86,7 +87,7 @@ class RecentUploader(ExportedAids):
                 self.completed.add(mid)
                 break
         else:
-            record["errors"].append("uploader page limit reached")
+            window_error = "uploader page limit reached"
 
         baseline = mid not in self.known_mids
         if baseline and status != "complete":
@@ -94,6 +95,8 @@ class RecentUploader(ExportedAids):
         window = dict(mid=mid, start=start, end=end, lookback_hours=self.lookback_hours,
                       status=status, baseline=baseline, pages=page, attempts=len(attempts) - first,
                       unique_count=len(hits) if status != "failed" else None)
+        if window_error:
+            window["error"] = window_error
         return hits, window
 
     def fetch(self, directory: Path, end: int, transport, user_agents: list, sleep=time.sleep):
