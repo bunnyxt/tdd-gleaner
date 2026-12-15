@@ -1,0 +1,119 @@
+"""Run a single instance and publish an immutable, file-only candidate batch."""
+
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ..discovery_runtime import AlreadyRunning, runtime
+from ..discovery_worker import discovery_transport
+from ..util import canonical_json, sha256_file
+from .history import History
+
+
+def write_rows(path, manifest, rows):
+    with path.open("w", encoding="utf-8") as stream:
+        for aid, origins in rows.items():
+            metadata = dict(fetcher_id=manifest["fetcher_id"], run_id=manifest["run_id"],
+                            origins=origins)
+            print(canonical_json(dict(aid=int(aid), metadata=metadata)), file=stream)
+
+
+def seal(directory, manifest, candidates, new):
+    write_rows(directory / "candidates.jsonl", manifest, candidates)
+    write_rows(directory / "outbox.jsonl", manifest, new)
+    observed = manifest["status"] in ("complete", "partial")
+    manifest.update(finished_at=int(time.time()), candidates=len(candidates) if observed else None,
+                    locally_queued=len(new), submitted=0)
+    (directory / "manifest.json").write_text(canonical_json(manifest) + "\n", encoding="utf-8")
+    (directory / "README.md").write_text(
+        "# Discovery sample\n\nThe manifest lists each query and raw response. "
+        "Candidates retain all observations. The outbox contains only newly exported items "
+        "for this instance. No items were submitted. Verify with "
+        "`shasum -a 256 -c CHECKSUMS.sha256`.\n", encoding="utf-8")
+    files = sorted(p for p in directory.rglob("*") if p.is_file())
+    with (directory / "CHECKSUMS.sha256").open("w", encoding="utf-8") as checks:
+        for path in files:
+            print(sha256_file(path), path.relative_to(directory), sep="  ", file=checks)
+
+
+def publish_pending(db, home, history):
+    # Committed template state and the pointer to the sealed batch are atomic.
+    # A crash after commit can only replay publication of the same directory.
+    for (relative,) in db.execute("SELECT directory FROM pending_exports").fetchall():
+        directory = home / relative
+        staging = directory.with_name("." + directory.name)
+        if not directory.exists():
+            staging.rename(directory)
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        history.finish(manifest, directory)
+        with db:
+            db.execute("DELETE FROM pending_exports WHERE directory=?", (relative,))
+
+
+def collect(instance, manifest, staging, transport, agents, sleep, db):
+    template = instance.build()
+    with db:
+        template.initialize(db)
+    if transport is None:
+        transport = discovery_transport({})
+    candidates, attempts, windows = template.fetch(
+        staging, manifest["started_at"], transport, agents, sleep=sleep)
+    states = {window["status"] for window in windows}
+    status = "partial"
+    if states == {"complete"}:
+        status = "complete"
+    elif states == {"failed"}:
+        status = "failed"
+    errors = [error for attempt in attempts for error in attempt["errors"]]
+    manifest.update(status=status, attempts=attempts, windows=windows, requests=len(attempts),
+                    failed_attempts=sum(bool(a["errors"]) for a in attempts),
+                    error=errors[-1] if errors and status != "complete" else None)
+    new = template.select_new(db, candidates)
+    seal(staging, manifest, candidates, new)
+    return template, new
+
+
+def run_instance(root: Path, instance, scheduled=None, *, transport=None, agents=None,
+                 sleep=time.sleep):
+    if not instance.enabled:
+        raise ValueError("instance is disabled")
+    history = History(root)
+    started = int(time.time())
+    run_id = uuid.uuid4().hex
+    history.start(instance.name, run_id, started, scheduled)
+    owner = dict(fetcher_id=instance.name, template=instance.template)
+    home = root / "data" / instance.name
+    date = datetime.fromtimestamp(started, timezone.utc).date().isoformat()
+    directory = home / "runs" / date / run_id
+    staging = directory.with_name("." + run_id)
+    (staging / "raw").mkdir(parents=True, mode=0o700)
+    manifest = dict(owner, run_id=run_id, scheduled_at=scheduled, started_at=started,
+                    config_sha256=instance.digest, params=instance.params,
+                    requests=0, failed_attempts=0, windows=[], attempts=[], error=None)
+    try:
+        with runtime(root / "data", owner), closing(sqlite3.connect(home / "state.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS pending_exports (directory TEXT PRIMARY KEY)")
+            publish_pending(db, home, history)
+            template, new = collect(instance, manifest, staging, transport,
+                                    agents or ["Gleaner/0.1"], sleep, db)
+            with db:
+                template.on_exported(db, run_id, new)
+                db.execute("INSERT INTO pending_exports VALUES (?)",
+                           (str(directory.relative_to(home)),))
+            publish_pending(db, home, history)
+            return manifest
+    except AlreadyRunning:
+        manifest.update(status="skipped", error="instance already running")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # Do not replace a sealed batch if only publication or indexing failed.
+        if directory.exists() or (staging / "CHECKSUMS.sha256").exists():
+            raise
+        manifest.update(status="failed", error=str(exc))
+    seal(staging, manifest, {}, {})
+    staging.rename(directory)
+    history.finish(manifest, directory)
+    return manifest

@@ -1,0 +1,88 @@
+import json
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from gleaner.discovery_runtime import runtime
+from gleaner.fetcher.config import Instance, instances
+from gleaner.fetcher.history import History
+from gleaner.fetcher.runner import run_instance
+from gleaner.fetcher.schedule import make_plan, trial
+from gleaner.util import sha256_file
+from tests.test_recent_keyword import END, PARAMS, page
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.instance = Instance("example", "recent-keyword", True, "*/5 * * * *", PARAMS, "digest")
+        clock = patch("time.time", return_value=END)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def run_sample(self):
+        transport = Mock(side_effect=[page((1, 12)), (412, b"unavailable"), page((1, 12), (2, 18))])
+        return run_instance(self.root, self.instance, transport=transport, sleep=lambda _: None)
+
+    def test_partial_batch_is_sealed_and_replay_does_not_duplicate(self):
+        first = self.run_sample()
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual((first["locally_queued"], first["submitted"]), (2, 0))
+        history = History(self.root)
+        directory = self.root / history.show(first["run_id"])["directory"]
+        for row in (directory / "CHECKSUMS.sha256").read_text().splitlines():
+            digest, path = row.split("  ")
+            self.assertEqual(sha256_file(directory / path), digest)
+        item = json.loads((directory / "outbox.jsonl").read_text().splitlines()[0])
+        self.assertEqual(item["metadata"]["fetcher_id"], self.instance.name)
+        self.assertEqual(len(item["metadata"]["origins"]), 2)
+        self.assertEqual(self.run_sample()["locally_queued"], 0)
+        self.assertEqual(len(history.trace(1)), 2)
+
+    def test_recover_after_state_commit_before_publication(self):
+        with patch.object(Path, "rename", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_sample()
+        self.assertEqual(self.run_sample()["locally_queued"], 0)
+        self.assertEqual(sorted(hit["locally_queued"] for hit in History(self.root).trace(1)),
+                         [False, True])
+
+    def test_overlapping_process_has_an_independent_skipped_record(self):
+        with runtime(self.root / "data", dict(fetcher_id="example", template="recent-keyword")):
+            skipped = self.run_sample()
+            self.assertEqual(skipped["status"], "skipped")
+            self.assertIsNone(skipped["candidates"])
+        self.assertEqual(self.run_sample()["locally_queued"], 2)
+
+    def test_no_response_is_distinct_from_an_empty_sample(self):
+        failure = run_instance(self.root, self.instance, transport=Mock(return_value=(412, b"")),
+                               sleep=lambda _: None)
+        empty = run_instance(self.root, self.instance, transport=Mock(return_value=page()),
+                             sleep=lambda _: None)
+        self.assertEqual((failure["status"], failure["candidates"]), ("failed", None))
+        self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
+
+    @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
+    def test_file_registration_and_finite_cron_plan(self):
+        folder = self.root / "fetchers"
+        folder.mkdir()
+        config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
+        (folder / "alpha.yaml").write_text(json.dumps(config))
+        (folder / "beta.yml").write_text(json.dumps(dict(config, schedule="1 * * * *")))
+        (folder / "idle.yaml").write_text(json.dumps(dict(config, enabled=False)))
+        plan = make_plan(instances(self.root), 3600, 1, "UTC")
+        self.assertEqual(len(plan["slots"]), 13)
+        self.assertEqual(plan["slots"][:2], [("alpha", 3600), ("beta", 3660)])
+        self.assertEqual(plan["slots"][-1], ("alpha", 6900))
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        with patch("subprocess.Popen") as spawn:
+            trial(self.root)
+            spawn.assert_not_called()
+        self.assertEqual(History(self.root).status(None, 3600, END)["totals"]["missing"], 13)
+        (folder / "alpha.yml").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            instances(self.root)

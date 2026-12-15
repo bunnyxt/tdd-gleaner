@@ -14,6 +14,9 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 ## 实验资料库
 
+要定时搜索多个投稿时间窗，请用 `python -m pip install '.[fetcher]'` 安装可选依赖。
+参阅[文件试跑指南](docs/discovery.md#scheduled-keyword-trials)，了解 `tdd-gleaner fetcher`、实例独立状态和调度记录。
+
 `gleaner` 命令（Python 3.9+，仅用标准库）导入候选 aid，获取标题、简介和标签并生成不可变的输入快照，以 CSV 导出和导入人工标注，并生成可校验的数据包。实验资料保存在显式指定、位于版本控制之外的数据目录中。
 
 ```bash

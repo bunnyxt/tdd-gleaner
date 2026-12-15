@@ -5,7 +5,76 @@ a set of known uploaders, or explicit evocalrank issues. The same Python
 package implements all three types. Each invocation runs one fetcher and exits.
 It writes private files only. Classification and submission are separate work.
 
-## Instance configuration
+## Scheduled keyword trials
+
+Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
+`GLEANER_FETCHER_ROOT` to a private directory outside version control. Under
+that directory, create `fetchers/example-song.yaml`. Each YAML filename stem
+registers one unique ID (lowercase letters, digits and hyphens). A new keyword
+needs its own ID. A schedule or window change can reuse the same state.
+
+```yaml
+template: recent-keyword
+enabled: true
+schedule: "*/10 * * * *"
+params:
+  keyword: "Example song"
+  lookback_hours: [24, 12, 1]
+  retries: 3
+  delay_seconds: 3
+```
+
+Use the [listing worker configuration](#transport-and-upstream-limits).
+Optionally set `GLEANER_USER_AGENTS` to a JSON array of header values.
+Configuration checks and history queries require no worker access.
+
+```sh
+tdd-gleaner fetcher validate
+tdd-gleaner fetcher list
+tdd-gleaner fetcher run example-song
+tdd-gleaner fetcher apply --hours 12 --timezone UTC
+tdd-gleaner fetcher trial
+```
+
+`run` performs a real one-off search that uses the same export state as the
+scheduled instance. Skip it for a cold start. `apply` expands enabled five-field
+cron expressions into a finite local plan starting next minute, end exclusive.
+It leaves host cron untouched. Keep the installed `trial` command running for
+the duration. It launches each due instance in a separate process. Rerunning
+it resumes the same plan, leaving expired slots visible as missing. Keep YAML
+files fixed during a trial. The plan pins their content hashes. A second
+invocation of an already running instance records a skip.
+
+Each run samples **one WBI page per lookback** in list order against one
+cutoff. Publication times are filtered locally to each half-open window.
+An aid found in several windows retains every origin. The manifest shows
+each window's unique count, contribution beyond preceding windows, whether
+more pages were reported, and any failed attempts. A complete sample can
+have additional pages. A failed window leaves other windows usable. Only
+timeouts and gateway errors (502/504) are retried, up to `retries` extra times.
+
+The template owns its keyword binding and deduplication in
+`data/<id>/state.sqlite`. Published packages live under
+`data/<id>/runs/<UTC-date>/<run-id>/`. Read all observations from
+`candidates.jsonl` and new items from `outbox.jsonl`. Each line has an integer
+`aid` and `metadata` containing the instance, run and origins. Hidden staging
+directories are unpublished. The next run recovers committed batches whose
+publication or indexing was interrupted. No HTTP delivery is performed.
+
+```sh
+tdd-gleaner fetcher status --since 24h
+tdd-gleaner fetcher history example-song --issues
+tdd-gleaner fetcher show RUN_ID
+tdd-gleaner fetcher trace 10001
+```
+
+The shared `schedule-history.sqlite` indexes planned and actual runs. JSON
+timestamps for schedule and run times are Unix seconds. A planned slot with
+no start is pending for one minute and then missing. A manual run leaves that
+slot unfilled. Status reports instance exports separately from distinct aids
+across all instances. History never controls whether an instance exports an aid.
+
+## Instance configuration for the standalone discovery command
 
 Use one private JSON file per fetcher outside Git. These are separate synthetic
 examples. For another keyword, create another file with a new ID and word.

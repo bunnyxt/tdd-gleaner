@@ -40,7 +40,11 @@ def _transport(args):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="gleaner", description="Experiment store and annotation tools.")
+    parser = argparse.ArgumentParser(
+        prog=Path(sys.argv[0]).name if Path(sys.argv[0]).name == "tdd-gleaner" else "gleaner",
+        description="Experiment store and annotation tools.",
+        epilog="For scheduled discovery commands, see tdd-gleaner fetcher --help.",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--data-dir", help="experiment data directory (or set GLEANER_DATA_DIR); required")
     parser.add_argument("--allow-git-dir", action="store_true", help="allow data directories and exports inside a Git work tree")
@@ -138,6 +142,10 @@ def run(args) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["fetcher"]:
+        from .fetcher.cli import main as fetcher_main
+        return fetcher_main(argv[1:])
     args = build_parser().parse_args(argv)
     try:
         return run(args)

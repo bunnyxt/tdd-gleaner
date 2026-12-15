@@ -14,6 +14,10 @@ The first milestone is to manually label 50 pilot samples and compare Jev with O
 
 ## Experiment store
 
+For scheduled, multi-window keyword searches, install the optional fetcher dependencies
+with `python -m pip install '.[fetcher]'`. See the [file-only trial guide](docs/discovery.md#scheduled-keyword-trials)
+for `tdd-gleaner fetcher`, independent instance state, and schedule history.
+
 The `gleaner` command (Python 3.9+, standard library only) imports candidate aids, acquires title, description, and tags into immutable input snapshots, exports and imports human annotations as CSV, and writes verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
 
 ```bash
