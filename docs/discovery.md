@@ -93,6 +93,10 @@ params:
 
 Each invocation visits every listed author. Use distinct positive decimal IDs.
 Here the lookback is a single duration, and the page budget is per author.
+When a page contains fewer posts than expected and crosses the cutoff,
+the template checks the following page. Two consecutive short pages can
+establish the cutoff when both are in descending order and the second has
+multiple older posts with no reversal across the page boundary.
 The template checks publication dates and explicit publisher IDs. It keeps
 partial results and moves on to the next author if one lookup fails. The
 manifest contains a window per author, including page counts and errors in

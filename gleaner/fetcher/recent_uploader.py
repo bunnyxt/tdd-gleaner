@@ -56,6 +56,7 @@ class RecentUploader(ExportedAids):
         first = len(attempts)
         status = "partial"
         window_error = None
+        sparse_tail = None
         for page in range(1, self.pages + 1):
             agent = user_agents[len(attempts) % len(user_agents)]
             for retry in range(self.retries + 1):
@@ -77,11 +78,20 @@ class RecentUploader(ExportedAids):
                 if page * record["size"] >= record["total"]:
                     record["errors"].append("incomplete final archive page")
                     break
-                done = False
+                # A short page that crosses the cutoff needs confirmation.
+                # Require multiple older rows in order across the page boundary.
+                done = (sparse_tail is not None and record["received"] > 1
+                        and record["descending"] and record["newest"] <= sparse_tail)
+                if record["descending"] and record["oldest"] < start <= record["newest"]:
+                    sparse_tail = record["oldest"]
+                else:
+                    sparse_tail = None
             elif record.get("descending") and record["oldest"] < start:
                 # A full page ordered by upload time has crossed the window.
                 # Sparse or pinned, out-of-order pages cannot establish this.
                 done = True
+            else:
+                sparse_tail = None
             if done:
                 status = "complete"
                 self.completed.add(mid)

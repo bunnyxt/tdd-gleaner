@@ -82,6 +82,24 @@ class RecentUploaderTest(unittest.TestCase):
             self.assertEqual(query["mid"], [attempt["target"]["mid"]])
             self.assertEqual(query["pn"], [str(attempt["page"])])
 
+    def test_sparse_window_crossing_needs_confirmation_on_the_next_page(self):
+        def sparse(page, *items):
+            meta = dict(num=page, size=4, total=16)
+            return 200, json.dumps(dict(code=0, data=dict(page=meta, archives=items))).encode()
+
+        hits, attempts, windows = self.sample([1, 2, 3], [
+            sparse(1, post(1), post(2, 3601)),
+            sparse(2, post(3, 3700), post(4, 3800)),
+            sparse(1, post(5), post(6, 4000)),
+            sparse(2, post(7, 3700), post(8, 3800)),
+            sparse(1, post(9), post(10, 4000)),
+            sparse(2, post(11, 4500)),
+        ], lookback_hours=1)
+        self.assertEqual(set(hits), {"1", "5", "9"})
+        self.assertEqual([w["status"] for w in windows], ["complete", "partial", "partial"])
+        self.assertEqual([w["pages"] for w in windows], [2, 2, 2])
+        self.assertEqual(len(attempts), 6)
+
     def test_partial_results_keep_origins_and_retry_baseline_next_run(self):
         hits, _, windows = self.sample([1, 2, 3], [
             archive(post(1), post(2), total=4), (504, b"timeout"),
