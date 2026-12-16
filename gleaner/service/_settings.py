@@ -35,12 +35,15 @@ def workers(entries):
 
 
 class Policy:
-    def __init__(self, user_agents, timeout_seconds=20, delay_seconds=3, max_attempts=4):
+    def __init__(self, user_agents, timeout_seconds=20, delay_seconds=3, max_attempts=4, pace_seconds=None):
         if type(max_attempts) is not int or max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer")
+        if pace_seconds is None:
+            pace_seconds = delay_seconds  # by default one delay paces calls and retries alike
         if (any(type(n) not in (int, float) or not math.isfinite(n)
-                for n in (timeout_seconds, delay_seconds)) or timeout_seconds <= 0 or delay_seconds < 0):
-            raise ValueError("expected a positive timeout and a nonnegative delay in seconds")
+                for n in (timeout_seconds, delay_seconds, pace_seconds))
+                or timeout_seconds <= 0 or delay_seconds < 0 or pace_seconds < 0):
+            raise ValueError("expected a positive timeout and nonnegative delays in seconds")
         if not isinstance(user_agents, list) or not user_agents or not all(
             isinstance(ua, str) and ua == ua.strip() and re.fullmatch(r"[ -~]{1,512}", ua)
             for ua in user_agents
@@ -52,12 +55,13 @@ class Policy:
         self.agents = cycle(agents)
         self.agent_count = len(agents)
         self.timeout = timeout_seconds
-        self.delay = delay_seconds
+        self.delay = delay_seconds  # before retry n: delay * (n - 1)
+        self.pace = pace_seconds  # before a call's first send, after this client's previous send
         self.max_attempts = max_attempts
 
 
 def policies(config, paths):
-    keys = {"user_agents", "timeout_seconds", "delay_seconds", "max_attempts"}
+    keys = {"user_agents", "timeout_seconds", "delay_seconds", "max_attempts", "pace_seconds"}
     overrides = config.get("endpoints", {})
     if (config.keys() - keys - {"endpoints", "workers"} or not isinstance(overrides, dict)
             or overrides.keys() - paths.keys()):
