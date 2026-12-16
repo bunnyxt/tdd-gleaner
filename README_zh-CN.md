@@ -8,7 +8,9 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 ## 当前阶段
 
-项目处于评测阶段，目前有收录规则、评测计划、虚构示例，用于构建评测数据集的离线实验资料库，以及用于比较模型的评测工具。评测工具只用虚构响应测试过，尚未进行真实模型评测。[候选发现命令](docs/discovery.md) 为每个关键词、每份 UP 主名单或每组榜单期号独立运行一个 fetcher，输出私有候选文件。[checker 服务](docs/checker.md)判断提交的视频，在 PostgreSQL 里永久留档每次 decision，并为采集端写入 include 或 untrack 消息。
+项目处于评测阶段，目前有收录规则、评测计划、虚构示例，用于构建评测数据集的离线实验资料库，以及用于比较模型的评测工具。评测工具只用虚构响应测试过，尚未进行真实模型评测。[候选发现命令](docs/discovery.md) 输出私有候选文件。每个关键词、每位 UP 主或每组榜单期号都有独立的逻辑 Fetcher。一个定时运行的 Runner 可以批量执行多位 UP 主的 Fetcher。
+
+[checker 服务](docs/checker.md)判断提交的视频，在 PostgreSQL 里永久留档每次 decision，并为采集端写入 include 或 untrack 消息。
 
 第一个里程碑是人工试标 50 条样本，并用相同的标题、简介和标签比较 Jev 与 OpenAI Decisions，记录分类错误、费用、延迟和失败情况，随后扩充评测数据集。
 
@@ -24,8 +26,8 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 升级已有脚本时，在原有实验选项或命令前加上 `lab`。已有数据目录和环境变量继续有效。
 
 候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
-配置实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
-了解限时运行、实例独立状态和调度记录。候选仅写入本地文件。
+配置 Runner 后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
+了解限时运行、各 Fetcher 的导出状态和 Runner 调度记录。候选仅写入本地文件。
 
 [共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[按指定期号读取榜单](docs/discovery.md#ranking-issues)。
 

@@ -11,9 +11,10 @@ from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import instances
 from gleaner.fetcher.execution.runtime import instance_lock
 from gleaner.fetcher.scheduling.history import History
-from gleaner.fetcher.scheduling.schedule import scheduler_lock
+from gleaner.fetcher.scheduling.schedule import planned_interval, scheduler_lock
 from gleaner.fetcher.scheduling.scheduler import Scheduler, start
 from gleaner.util import sha256_file
+from tests.test_fetcher_delivery import search
 
 
 # A minute aligned to both five- and ten-minute expressions.
@@ -206,11 +207,34 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 1)
         self.assertEqual(scheduler.children["alpha"].due, BASE + 900)
         self.assertEqual(self.history.status("alpha", BASE, BASE + 924)["totals"]["missing"], 3)
+        args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
+        # Cover the last planned interval only, even after three missed slots.
+        service = self.root / "service.json"
+        service.write_text(json.dumps(dict(workers=[dict(id="example", url="https://example.invalid")])))
+        reply = search(1, 3, (1, BASE + 850), (2, BASE + 599))
+        with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
+                patch("gleaner.fetcher.execution.pages.send", return_value=reply) as send:
+            result = execute(self.root, args)
+        send.assert_called_once()
+        self.assertEqual(result["interval_seconds"], 300)
+        self.assertEqual(result["windows"][0]["end"], BASE + 900)
+        self.assertEqual(result["windows"][0]["pagination_cutoff"], BASE + 600)
+        self.assertEqual(result["status"], "complete")
+
+    def test_cadence_follows_calendar_slots_even_for_an_off_schedule_invocation(self):
+        march = int(datetime(2025, 3, 1, tzinfo=timezone.utc).timestamp())
+        for at in (march, march + 3600):
+            self.assertEqual(planned_interval("0 0 1 * *", "UTC", at), 28 * 86400)
+        self.assertEqual(planned_interval("0 0 1 * *", "UTC", march - 1), 31 * 86400)
+        # Noon to noon across the spring clock change.
+        due = int(datetime(2025, 3, 9, 16, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(planned_interval("0 12 * * *", "America/New_York", due), 23 * 3600)
 
     def test_live_parameters_and_pinned_schedule(self):
-        scheduler = Scheduler(self.root, BASE)
+        scheduler = Scheduler(self.root, BASE, zone="UTC")
         self.tick(scheduler, 0)
         args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
+        self.assertEqual(args.timezone, "UTC")
         original = instances(self.root)["alpha"]
         self.configure(params=dict(keyword="Example song", lookback_hours=[1, 24]))
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
@@ -229,11 +253,17 @@ class SchedulerTest(unittest.TestCase):
         cli = parser("tdd-gl")
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             for name in ("alpha", "beta"):
-                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101"]))
+                original = instances(self.root)[name]
+                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
+                                                  "--pages", "60"]))
                 self.assertEqual(run.call_args.kwargs["window"], (100, 101))
+                self.assertIsNone(run.call_args.kwargs["interval_seconds"])
                 self.assertIsNone(run.call_args.args[2])
+                self.assertEqual(run.call_args.args[1].params, dict(original.params, pages=60))
+                self.assertEqual(instances(self.root)[name], original)
             execute(self.root, cli.parse_args(["run", "alpha"]))
             self.assertIsNone(run.call_args.kwargs["window"])
+            self.assertEqual(run.call_args.kwargs["interval_seconds"], 300)
 
     def test_manual_window_rejects_invalid_bounds_and_scheduled_options(self):
         cli = parser("tdd-gl")
@@ -245,6 +275,8 @@ class SchedulerTest(unittest.TestCase):
             (["--start", "-1", "--end", "200"], "positive"),
             (["--start", "200", "--end", "200"], "before"),
             (["--start", "201", "--end", "200"], "before"),
+            (["--pages", "2"], "--pages"),
+            (valid + ["--pages", "0"], "--pages"),
         ]
         for flag in ("--scheduled-at", "--deadline", "--run-id", "--schedule-sha256"):
             cases.append((valid + [flag, "300"], "scheduled"))

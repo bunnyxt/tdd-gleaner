@@ -8,7 +8,9 @@ tdd-gleaner is the video discovery, inclusion, and recheck project for [TianDian
 
 ## Current stage
 
-The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) runs one independent fetcher per keyword, uploader list or set of ranking issues and writes private candidate files. The [checker service](docs/checker.md) judges submitted videos, keeps a permanent decision archive in PostgreSQL and writes include or untrack messages for the collector.
+The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) writes private candidate files. Each keyword, uploader or set of ranking issues has a logical fetcher. One scheduled runner can execute a whole batch of uploader fetchers.
+
+The [checker service](docs/checker.md) judges submitted videos, keeps a permanent decision archive in PostgreSQL and writes include or untrack messages for the collector.
 
 The first milestone is to manually label 50 pilot samples and compare Jev with OpenAI Decisions using the same titles, descriptions, and tags. Record classification errors, cost, latency, and failures, then expand the evaluation dataset.
 
@@ -26,9 +28,9 @@ When upgrading scripts, insert `lab` before the existing experiment options
 or commands. Existing data directories and environment variables still work.
 
 For discovery, install the optional dependencies
-with `python -m pip install '.[fetcher]'`. After configuring instances, run
+with `python -m pip install '.[fetcher]'`. After configuring runners, run
 `tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
-covers finite runs, independent instance state and schedule history. Output stays in local files.
+covers finite runs, per-fetcher export state and runner history. Output stays in local files.
 
 The [shared API clients](docs/services.md) provide single-page Bilibili requests
 and direct ranking reads. Use the same `tdd-gl fetcher run` command for

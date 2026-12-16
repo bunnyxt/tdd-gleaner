@@ -1,4 +1,4 @@
-"""Command line for registered discovery instances, scheduling and history."""
+"""Command line for registered runners, logical fetchers and schedule history."""
 
 import argparse
 import json
@@ -8,13 +8,14 @@ import signal
 import sqlite3
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from zoneinfo import ZoneInfoNotFoundError
 
 from ..util import private_directory
 from .config import instances
 from .execution.runner import run_instance
 from .scheduling.history import History
+from .scheduling.schedule import DEFAULT_ZONE, planned_interval
 from .scheduling.scheduler import KILL_GRACE, start
 
 
@@ -30,22 +31,25 @@ def parser(prog):
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
                      help="private runtime directory (or GLEANER_FETCHER_ROOT)")
     commands = cli.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="list registered instances")
-    commands.add_parser("validate", help="check YAML and template parameters").add_argument("id", nargs="?")
-    run = commands.add_parser("run", help="run a single instance once")
-    run.add_argument("id")
+    commands.add_parser("list", help="list registered runners and their fetchers")
+    validate = commands.add_parser("validate", help="check the registry and template parameters")
+    validate.add_argument("id", nargs="?", metavar="runner_id")
+    run = commands.add_parser("run", help="run one runner and its fetchers once")
+    run.add_argument("id", metavar="runner_id")
     run.add_argument("--start", type=int, help="inclusive publication time in Unix seconds (requires --end)")
     run.add_argument("--end", type=int, help="exclusive publication time in Unix seconds (requires --start)")
+    run.add_argument("--pages", type=int, help="page budget per fetcher for this manual window only")
     run.add_argument("--scheduled-at", type=int, help=argparse.SUPPRESS)
     run.add_argument("--deadline", type=int, help=argparse.SUPPRESS)
     run.add_argument("--schedule-sha256", help=argparse.SUPPRESS)
     run.add_argument("--run-id", help=argparse.SUPPRESS)
     scheduler = commands.add_parser("start", help="run the foreground scheduler until stopped")
-    scheduler.add_argument("--timezone", default="Asia/Shanghai", help="cron time zone (default: Asia/Shanghai)")
+    for command in (run, scheduler):
+        command.add_argument("--timezone", default=DEFAULT_ZONE, help="cron time zone (default: %(default)s)")
     scheduler.add_argument("--hours", type=int, help="stop scheduling after this many hours")
     for verb in ("history", "status"):
         query = commands.add_parser(verb)
-        query.add_argument("id", nargs="?")
+        query.add_argument("id", nargs="?", help="runner ID or logical fetcher ID")
         query.add_argument("--since", default="24h")
         if verb == "history":
             query.add_argument("--issues", action="store_true")
@@ -71,15 +75,28 @@ def manual_window(args, template):
 def execute(root, args):
     command = args.command
     if command in ("list", "validate"):
-        configs = instances(root, getattr(args, "id", None))
-        return [asdict(config) for config in configs.values()]
+        runners = instances(root)
+        selected = getattr(args, "id", None)
+        if selected is not None and selected not in runners:
+            raise ValueError(f"no matching runner: {selected}")
+        return [dict(asdict(runner), runner_id=runner.runner_id,
+                     fetcher_ids=[f.fetcher_id for f in runner.fetchers])
+                for runner in runners.values() if selected is None or runner.name == selected]
     if command == "run":
-        instance = instances(root, args.id)[args.id]
-        window = manual_window(args, instance.template)
-        if args.schedule_sha256 and args.schedule_sha256 != instance.schedule_digest:
+        runner = instances(root, args.id)[args.id]
+        window = manual_window(args, runner.template)
+        if args.pages is not None:
+            if window is None or args.pages < 1:
+                raise ValueError("--pages requires a positive integer and both --start and --end")
+            runner = replace(runner, params=dict(runner.params, pages=args.pages))
+        if args.schedule_sha256 and args.schedule_sha256 != runner.schedule_digest:
             raise ValueError(f"restart the scheduler to apply scheduling changes for {args.id}")
-        result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline,
-                              run_id=args.run_id, window=window)
+        cadence = None
+        if window is None and runner.template in ("recent-keyword", "recent-uploader"):
+            cutoff = args.scheduled_at or int(time.time())
+            cadence = planned_interval(runner.schedule, args.timezone, cutoff)
+        result = run_instance(root, runner, args.scheduled_at, deadline=args.deadline,
+                              run_id=args.run_id, window=window, interval_seconds=cadence)
         return {k: v for k, v in result.items() if k not in ("attempts", "params")}
     if command == "start":
         return start(root, args.hours, args.timezone)

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import Instance, instances
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
@@ -48,6 +49,33 @@ class DeliveryTest(unittest.TestCase):
     def rows(self, result, name="outbox"):
         directory = History(self.root).show(result["run_id"])["directory"]
         return [json.loads(line) for line in (self.root / directory / f"{name}.jsonl").read_text().splitlines()]
+
+    @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
+    def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
+        folder = self.root / "fetchers"
+        folder.mkdir()
+        for runner, schedule in [(self.keyword, "*/10 * * * *"), (self.uploader, "0 0 * * *")]:
+            (folder / f"{runner.name}.yaml").write_text(json.dumps(
+                dict(template=runner.template, params=runner.params, schedule=schedule)))
+        service = self.root / "service.json"
+        service.write_text(json.dumps(dict(self.config, pace_seconds=0)))
+        end = 1700000400
+        replies = [search(1, 3, (1, end - 120), (2, end - 500)),
+                   search(2, 3, (3, end - 600)), search(1, 1, (3, end - 600)),
+                   archive(1, 1, (1, end - 36 * 3600))]
+        cli = parser("tdd-gl")
+        with patch("time.time", return_value=end), patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
+                patch("gleaner.fetcher.execution.pages.send", side_effect=replies * 2):
+            for first in (True, False):
+                keyword = execute(self.root, cli.parse_args(["run", self.keyword.name]))
+                author = execute(self.root, cli.parse_args(["run", self.uploader.name]))
+                self.assertEqual(keyword["interval_seconds"], 600)
+                self.assertEqual([w["pages"] for w in keyword["windows"]], [2, 1])
+                self.assertEqual(keyword["locally_queued"], 3 if first else 0)
+                self.assertEqual(author["interval_seconds"], 86400)
+                self.assertEqual(author["windows"][0]["start"], end - 48 * 3600)
+                self.assertEqual(author["locally_queued"], 1 if first else 0)
+                self.assertEqual([r["aid"] for r in self.rows(author, "candidates")], [1])
 
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
         replies = [search(1, 3, (1, 108), (2, 105)), search(2, 3, (1, 100))]
@@ -108,22 +136,45 @@ class DeliveryTest(unittest.TestCase):
                 self.assertEqual(result["attempts"][0]["invalid_rows"], 1)
                 self.assertEqual([row["aid"] for row in self.rows(result)], [1, 2])
 
-    def test_explicit_uploader_window_keeps_the_first_rolling_baseline(self):
+    def test_explicit_uploader_window_and_rolling_sample_share_dedup(self):
         result = self.collect(self.uploader, [archive(1, 3, (1, 99)), archive(2, 3, (2, 100))],
                               window=(100, 109))
         self.assertEqual(result["status"], "complete")
-        self.assertIsNone(result["windows"][0]["baseline"])
+        self.assertNotIn("interval_seconds", result)
+        self.assertEqual(result["windows"][0]["start"], 100)
         self.assertEqual([row["aid"] for row in self.rows(result)], [2])
         recent = self.collect(self.uploader, [archive(1, 1, (2, 99999))], scheduled=100000)
-        self.assertTrue(recent["windows"][0]["baseline"])
+        self.assertNotIn("baseline", recent["windows"][0])
         self.assertEqual(recent["locally_queued"], 0)
 
-    def test_incomplete_last_archive_page_cannot_establish_a_baseline(self):
+    def test_short_last_archive_page_exhausts_the_reported_positions(self):
         result = self.collect(self.uploader, [archive(1, 2, (2, 99999))], scheduled=100000)
-        self.assertEqual(result["status"], "partial")
-        self.assertIsNone(result["windows"][0]["baseline"])
+        self.assertEqual(result["status"], "complete")
+        self.assertNotIn("baseline", self.rows(result)[0]["metadata"]["origins"][0])
+        self.assertEqual(result["windows"][0]["stop_reason"], "last_page")
         self.assertEqual(result["locally_queued"], 1)
-        self.assertEqual(result["error"], "incomplete final archive page")
+
+    def test_larger_backfill_crosses_empty_pages_and_only_exports_new_hits(self):
+        replies = [archive(1, 12, (1, 107)), archive(2, 12), archive(3, 12),
+                   archive(4, 12), archive(5, 12, (2, 107)), archive(6, 12)]
+        limited = Instance(self.uploader.name, self.uploader.template, True, "* * * * *",
+                           dict(self.uploader.params, pages=2), "digest")
+        result = self.collect(limited, replies[:2], window=(100, 109))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["failed_attempts"], 0)
+        self.assertEqual([r["aid"] for r in self.rows(result)], [1])
+        window, = result["windows"]
+        self.assertEqual((window["stop_reason"], window["next_page"]), ("page_limit", 3))
+        self.assertEqual(window["uncovered"], dict(start=100, end=108))
+        larger = Instance(self.uploader.name, self.uploader.template, True, "* * * * *",
+                          dict(self.uploader.params, pages=6), "digest")
+        result = self.collect(larger, replies, window=(100, 109))
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([r["aid"] for r in self.rows(result)], [2])
+        window, = result["windows"]
+        self.assertEqual((window["pages"], window["empty_pages"]), (6, 4))
+        self.assertNotIn("uncovered", window)
+        self.assertNotIn("next_page", window)
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):

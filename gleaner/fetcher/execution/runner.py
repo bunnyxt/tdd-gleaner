@@ -1,11 +1,10 @@
-"""Run a single instance and publish an immutable, file-only candidate batch."""
+"""Execute a scheduled runner and publish its logical fetchers in one sealed batch."""
 
 import json
 import os
 import sqlite3
 import time
 import uuid
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,20 +13,23 @@ from ...util import canonical_json, sha256_file
 from ..scheduling.history import History
 from .pages import Pages
 from .runtime import AlreadyRunning, instance_lock, runtime
+from .state import state
 
 
 def write_rows(path, manifest, rows):
     with path.open("w", encoding="utf-8") as stream:
-        for aid, origins in rows.items():
-            metadata = dict(fetcher_id=manifest["fetcher_id"], run_id=manifest["run_id"],
-                            origins=origins)
+        for (fetcher_id, aid), origins in rows.items():
+            metadata = dict(fetcher_id=fetcher_id, runner_id=manifest["runner_id"],
+                            template=manifest["template"], run_id=manifest["run_id"], origins=origins)
+            if manifest["template"] == "recent-uploader":
+                metadata["mid"] = origins[0]["mid"]
             item = dict(aid=int(aid), metadata=metadata)
             if manifest["template"] == "evocalrank":
                 item["force_include"] = True
             print(canonical_json(item), file=stream)
 
 
-def seal(directory, manifest, candidates, new):
+def seal(directory, manifest, candidates, new, raw_hashes=None):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_rows(directory / "candidates.jsonl", manifest, candidates)
     write_rows(directory / "outbox.jsonl", manifest, new)
@@ -38,41 +40,29 @@ def seal(directory, manifest, candidates, new):
     (directory / "README.md").write_text(
         "# Discovery sample\n\nThe manifest lists each query and raw response. "
         "Candidates retain all observations. The outbox contains only newly exported items "
-        "for this instance. No items were submitted. Verify with "
+        "for each logical fetcher. No items were submitted. Verify with "
         "`shasum -a 256 -c CHECKSUMS.sha256`.\n", encoding="utf-8")
-    write_checksums(directory)
+    write_checksums(directory, raw_hashes)
 
 
-def write_checksums(directory):
+def write_checksums(directory, raw_hashes=None):
+    raw_hashes = raw_hashes or {}
     files = sorted(p for p in directory.rglob("*") if p.is_file() and p.name != "CHECKSUMS.sha256")
     with (directory / "CHECKSUMS.sha256").open("w", encoding="utf-8") as checks:
         for path in files:
-            print(sha256_file(path), path.relative_to(directory), sep="  ", file=checks)
+            print(raw_hashes.get(path) or sha256_file(path), path.relative_to(directory), sep="  ", file=checks)
 
 
 def preserve_interrupted(root, row):
     """Keep evidence private and unpublished. Never rewrite a sealed batch."""
     date = datetime.fromtimestamp(row["started_at"], timezone.utc).date().isoformat()
-    staging = root / "data" / row["fetcher_id"] / "runs" / date / ("." + row["run_id"])
+    runner_id = row["runner_id"] if "runner_id" in row.keys() else row["fetcher_id"]
+    staging = root / "data" / runner_id / "runs" / date / ("." + row["run_id"])
     if staging.is_dir() and not (staging / "CHECKSUMS.sha256").exists():
         (staging / "README.md").write_text(
             "# Interrupted run\n\nThese files may be incomplete. No candidate batch was published.\n",
             encoding="utf-8")
         write_checksums(staging)
-
-
-def publish_pending(db, home, history):
-    # Committed template state and the pointer to the sealed batch are atomic.
-    # A crash after commit can only replay publication of the same directory.
-    for (relative,) in db.execute("SELECT directory FROM pending_exports").fetchall():
-        directory = home / relative
-        staging = directory.with_name("." + directory.name)
-        if not directory.exists():
-            staging.rename(directory)
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        history.finish(manifest, directory)
-        with db:
-            db.execute("DELETE FROM pending_exports WHERE directory=?", (relative,))
 
 
 def recover_interrupted(history, row):
@@ -88,11 +78,20 @@ def recover_interrupted(history, row):
     return True
 
 
-def collect(instance, manifest, staging, transport, config, sleep, db, deadline):
-    template = instance.build()
-    with db:
-        template.initialize(db)
-    if instance.template == "evocalrank":
+def outcome(records):
+    statuses = {record["status"] for record in records}
+    if not statuses or statuses == {"complete"}:
+        return "complete"
+    return "failed" if statuses == {"failed"} else "partial"
+
+
+def counts(attempts):
+    return dict(requests=sum(a["sent"] for a in attempts),
+                failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts))
+
+
+def collect(runner, manifest, staging, transport, config, sleep, db, deadline):
+    if runner.template == "evocalrank":
         client_type = EvocalrankService
         if config is None:
             config = {}
@@ -103,33 +102,66 @@ def collect(instance, manifest, staging, transport, config, sleep, db, deadline)
         if not config:
             raise ValueError("set GLEANER_BILIBILI_CONFIG to a private service configuration file")
     pages = Pages(staging, config, client_type=client_type, transport=transport, sleep=sleep, deadline=deadline)
-    attempts = pages.attempts
-    try:
-        if "window" in manifest:
-            bounds = manifest["window"]
-            candidates, windows = template.fetch(bounds["end"], pages, start=bounds["start"])
-        else:
-            candidates, windows = template.fetch(manifest["scheduled_at"] or manifest["started_at"], pages)
-    finally:
-        manifest.update(attempts=attempts, requests=sum(a["sent"] for a in attempts),
-                        failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts))
-    states = {window["status"] for window in windows}
-    status = "partial"
-    if not states or states == {"complete"}:
-        status = "complete"
-    elif states == {"failed"}:
-        status = "failed"
-    errors = [error for attempt in attempts for error in attempt["errors"]]
-    errors.extend(w["error"] for w in windows if w.get("error"))
-    manifest.update(status=status, windows=windows,
-                    error=errors[-1] if errors and status != "complete" else None)
-    new = template.select_new(db, candidates)
-    seal(staging, manifest, candidates, new)
-    return template, new
+    manifest["attempts"] = pages.attempts
+    samples = []
+    for fetcher in runner.fetchers:
+        template = fetcher.build()
+        with db:
+            template.initialize(db)
+        first = len(pages.attempts)
+        try:
+            if "window" in manifest:
+                bounds = manifest["window"]
+                hits, windows = template.fetch(bounds["end"], pages, start=bounds["start"])
+            else:
+                end = manifest["scheduled_at"] or manifest["started_at"]
+                if runner.template == "evocalrank":
+                    hits, windows = template.fetch(end, pages)
+                else:
+                    hits, windows = template.fetch(end, pages, interval_seconds=manifest["interval_seconds"])
+        finally:
+            attempts = pages.attempts[first:]
+            for attempt in attempts:
+                attempt["fetcher_id"] = fetcher.fetcher_id
+            totals = counts(attempts)
+            for key, value in totals.items():
+                manifest[key] += value
+        for window in windows:
+            window["fetcher_id"] = fetcher.fetcher_id
+        status = outcome(windows)
+        errors = [error for attempt in attempts for error in attempt["errors"]]
+        errors.extend(w["error"] for w in windows if w.get("error"))
+        summary = dict(fetcher_id=fetcher.fetcher_id, status=status, **totals,
+                       candidates=None if status == "failed" else len(hits), locally_queued=0,
+                       error=errors[-1] if errors and status != "complete" else None)
+        manifest["windows"].extend(windows)
+        manifest["fetchers"].append(summary)
+        samples.append((template, summary, hits))
+    manifest["status"] = outcome(manifest["fetchers"])
+    manifest["error"] = next((f["error"] for f in reversed(manifest["fetchers"]) if f["error"]), None)
+    return samples
+
+
+def commit_batch(db, relative, staging, manifest, samples):
+    # Two runners can finish the same MID concurrently during a handoff.
+    # Select and claim exports together, after all network work is done.
+    raw_hashes = {p: sha256_file(p) for p in (staging / "raw").glob("*.bin")}
+    candidates, outbox = {}, {}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for template, summary, hits in samples:
+            key = summary["fetcher_id"]
+            new = template.select_new(db, hits)
+            template.on_exported(db, manifest["run_id"], new)
+            summary["locally_queued"] = len(new)
+            candidates.update(((key, aid), origins) for aid, origins in hits.items())
+            outbox.update(((key, aid), origins) for aid, origins in new.items())
+        seal(staging, manifest, candidates, outbox, raw_hashes)
+        db.execute("INSERT INTO pending_exports VALUES (?)", (relative,))
 
 
 def run_instance(root: Path, instance, scheduled=None, *, transport=None, config=None,
-                 sleep=time.sleep, deadline=None, run_id=None, window=None):
+                 sleep=time.sleep, deadline=None, run_id=None, window=None, interval_seconds=None):
     if not instance.enabled:
         raise ValueError("instance is disabled")
     if window is not None and (scheduled is not None or instance.template == "evocalrank"
@@ -139,33 +171,31 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
     if run_id is None:
         started = int(time.time())
         run_id = uuid.uuid4().hex
-        history.start(instance.name, run_id, started, scheduled)
+        history.start(instance.runner_id, run_id, started, scheduled)
     else:
         reserved = history.show(uuid.UUID(run_id).hex)
         if (scheduled is None or reserved["status"] != "running" or reserved["run_id"] != run_id
-                or reserved["scheduled_at"] != scheduled or reserved["fetcher_id"] != instance.name):
+                or reserved["scheduled_at"] != scheduled or reserved["runner_id"] != instance.runner_id):
             raise ValueError("invalid scheduler reservation")
         started = reserved["started_at"]
-    owner = dict(fetcher_id=instance.name, template=instance.template)
-    home = root / "data" / instance.name
+    owner = dict(runner_id=instance.runner_id, template=instance.template)
+    if instance.template != "recent-uploader":
+        owner["fetcher_id"] = instance.runner_id
+    home = history.root / "data" / instance.runner_id
     date = datetime.fromtimestamp(started, timezone.utc).date().isoformat()
     directory = home / "runs" / date / run_id
     staging = directory.with_name("." + run_id)
     manifest = dict(owner, run_id=run_id, scheduled_at=scheduled, started_at=started,
                     config_sha256=instance.digest, params=instance.params,
-                    requests=0, failed_attempts=0, windows=[], attempts=[], error=None)
+                    requests=0, failed_attempts=0, windows=[], attempts=[], fetchers=[], error=None)
     if window is not None:
         manifest["window"] = dict(start=window[0], end=window[1])
+    elif instance.template in ("recent-keyword", "recent-uploader"):
+        manifest["interval_seconds"] = interval_seconds
     try:
-        with runtime(root / "data", owner), closing(sqlite3.connect(home / "state.sqlite")) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS pending_exports (directory TEXT PRIMARY KEY)")
-            publish_pending(db, home, history)
-            template, new = collect(instance, manifest, staging, transport, config, sleep, db, deadline)
-            with db:
-                template.on_exported(db, run_id, new)
-                db.execute("INSERT INTO pending_exports VALUES (?)",
-                           (str(directory.relative_to(home)),))
-            publish_pending(db, home, history)
+        with runtime(history.root / "data", owner), state(history, home, instance.template, directory) as (db, relative):
+            samples = collect(instance, manifest, staging, transport, config, sleep, db, deadline)
+            commit_batch(db, relative, staging, manifest, samples)
             return manifest
     except KeyboardInterrupt:
         now = int(time.time())
@@ -182,6 +212,8 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
         if directory.exists() or (staging / "CHECKSUMS.sha256").exists():
             raise
         manifest.update(status="failed", error=str(exc))
+    # No batch was committed. Do not index uncommitted samples as exports.
+    manifest["fetchers"] = []
     seal(staging, manifest, {}, {})
     staging.rename(directory)
     history.finish(manifest, directory)

@@ -2,12 +2,10 @@
 
 import sqlite3
 
-from ...util import parse_aid
-from .exports import ExportedAids
-from .listings import can_continue_backfill
+from .listings import can_continue_backfill, parse_mid
 
 
-class RecentUploader(ExportedAids):
+class RecentUploader:
     default_timeout_seconds = 540
 
     def __init__(self, params):
@@ -17,36 +15,44 @@ class RecentUploader(ExportedAids):
         mids = params.get("mids")
         if not isinstance(mids, list) or not mids:
             raise ValueError("mids must be a nonempty list")
-        self.mids = []
-        for mid in mids:
-            if type(mid) is not int and not (isinstance(mid, str) and mid.isascii() and mid.isdecimal()):
-                raise ValueError("expected a positive integer or decimal string for each mid")
-            self.mids.append(str(parse_aid(mid)))
+        self.mids = [parse_mid(mid) for mid in mids]
         if len(set(self.mids)) != len(self.mids):
             raise ValueError("duplicate mid")
         self.lookback_hours = params.get("lookback_hours", 24)
-        self.pages = params.get("pages", 2)
+        self.pages = params.get("pages", 4)
         if type(self.lookback_hours) is not int or self.lookback_hours < 1:
             raise ValueError("lookback_hours must be a positive integer")
         if type(self.pages) is not int or self.pages < 1:
             raise ValueError("pages must be a positive integer")
-        self.known_mids = set()
-        self.completed = set()
+
+    @staticmethod
+    def create_tables(db):
+        # The canonical MID is the identity within this template, independent
+        # of which runner currently owns the schedule.
+        db.execute("""CREATE TABLE IF NOT EXISTS uploader_exports (
+            mid TEXT NOT NULL,
+            aid TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            PRIMARY KEY (mid, aid)
+        )""")
 
     def initialize(self, db: sqlite3.Connection):
-        super().initialize(db)
-        db.execute("""CREATE TABLE IF NOT EXISTS uploader_baselines (
-            mid TEXT PRIMARY KEY NOT NULL,
-            run_id TEXT NOT NULL
-        )""")
-        self.known_mids = {row[0] for row in db.execute("SELECT mid FROM uploader_baselines")}
+        self.create_tables(db)
+
+    def select_new(self, db: sqlite3.Connection, candidates: dict) -> dict:
+        new = {}
+        for aid, origins in candidates.items():
+            unseen = [origin for origin in origins if db.execute(
+                "SELECT 1 FROM uploader_exports WHERE mid=? AND aid=?", (origin["mid"], aid)
+            ).fetchone() is None]
+            if unseen:
+                new[aid] = unseen
+        return new
 
     def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
-        super().on_exported(db, run_id, new)
-        # An empty, fully sampled window also establishes a baseline.
         db.executemany(
-            "INSERT INTO uploader_baselines (mid, run_id) VALUES (?, ?) ON CONFLICT(mid) DO NOTHING",
-            ((mid, run_id) for mid in self.completed - self.known_mids),
+            "INSERT INTO uploader_exports VALUES (?, ?, ?) ON CONFLICT(mid, aid) DO NOTHING",
+            ((origin["mid"], aid, run_id) for aid, origins in new.items() for origin in origins),
         )
 
     def _sample(self, mid, start, end, pages, hours):
@@ -54,68 +60,85 @@ class RecentUploader(ExportedAids):
         first = len(pages.attempts)
         status = "partial"
         window_error = None
-        sparse_tail = None
-        incomplete = False
+        pagination = None
+        ordered = True
+        oldest = None
+        gap = None
+        empty_pages = 0
         for page in range(1, self.pages + 1):
             done = pages.fetch({"mid": mid}, page, start, end, hours, hits)
             record = pages.attempts[-1]
+            if "total" in record:
+                current = (record["size"], record["total"])
+                if pagination is None:
+                    pagination = current
+                elif pagination != current:
+                    reason = "pagination_changed"
+                    window_error = "uploader pagination changed"
+                    gap = 1
+                    break
             if record["errors"]:
+                gap = gap or page
+                reason = "invalid_page" if "total" in record else "request_error"
                 if hours is None and can_continue_backfill(record):
-                    incomplete = True
-                    sparse_tail = None
                     continue
                 if page == 1 and not hits:
                     status = "failed"
                 break
-            if record.get("short_page"):
-                # A short page that crosses the cutoff needs confirmation.
-                # Require multiple older rows in order across the page boundary.
-                done = (sparse_tail is not None and record["received"] > 1
-                        and record["descending"] and record["newest"] <= sparse_tail)
-                if record["descending"] and record["oldest"] < start <= record["newest"]:
-                    sparse_tail = record["oldest"]
-                else:
-                    sparse_tail = None
-            elif record.get("descending") and record["oldest"] < start:
-                # A full page ordered by upload time has crossed the window.
-                # Sparse or pinned, out-of-order pages cannot establish this.
-                done = True
+            cutoff = False
+            if record["received"]:
+                # Check ordering across empty pages too. One older row on a
+                # sparse page could be pinned, so require another older row.
+                ordered = ordered and record["descending"] and (oldest is None or record["newest"] <= oldest)
+                oldest = record["oldest"]
+                cutoff = (ordered and gap is None and oldest < start
+                          and (not record.get("short_page") or record["before_start"] >= 2))
             else:
-                sparse_tail = None
-            if done:
-                if not incomplete:
+                empty_pages += 1
+            if done or cutoff:
+                reason = "last_page" if done else "cutoff"
+                if gap is None:
                     status = "complete"
-                if hours is not None:
-                    self.completed.add(mid)
                 break
         else:
+            reason = "page_limit"
             window_error = "uploader page limit reached"
 
-        baseline = mid not in self.known_mids if hours is not None else None
-        if baseline and status != "complete":
-            baseline = None  # Still waiting for the first complete observation.
         sent = [attempt for attempt in pages.attempts[first:] if attempt["sent"]]
         window = dict(mid=mid, start=start, end=end, lookback_hours=hours,
-                      status=status, baseline=baseline, pages=len({a["page"] for a in sent}),
-                      attempts=len(sent),
+                      status=status, pages=len({a["page"] for a in sent}),
+                      attempts=len(sent), empty_pages=empty_pages, stop_reason=reason,
                       unique_count=len(hits) if status != "failed" else None)
+        if status != "complete":
+            # This is a diagnostic, not a stable cursor. Keep the boundary
+            # second in the gap because multiple posts can share a timestamp.
+            upper = end
+            if gap is None and ordered and oldest is not None and oldest >= start:
+                upper = min(end, oldest + 1)
+            window.update(next_page=gap or page + 1, uncovered=dict(start=start, end=upper))
         if window_error:
             window["error"] = window_error
         return hits, window
 
-    def fetch(self, end: int, pages, *, start=None):
-        hours = self.lookback_hours if start is None else None
+    def fetch(self, end: int, pages, *, start=None, interval_seconds=None):
+        """Overlap two planned intervals, preserving any longer configured lookback."""
+        hours = None
         if start is None:
-            start = end - self.lookback_hours * 3600
+            seconds = self.lookback_hours * 3600
+            if interval_seconds is not None:
+                if type(interval_seconds) is not int or interval_seconds < 1:
+                    raise ValueError("interval_seconds must be a positive integer")
+                seconds = max(seconds, 2 * interval_seconds)
+            start = end - seconds
+            hours = seconds // 3600 if seconds % 3600 == 0 else seconds / 3600
         if not 0 < start < end:
             raise ValueError("expected a positive publication window")
-        self.completed.clear()
         windows, candidates = [], {}
         for mid in self.mids:
             hits, window = self._sample(mid, start, end, pages, hours)
             windows.append(window)
             for aid, origins in hits.items():
                 for origin in origins:
-                    origin.update(start=start, end=end, baseline=window["baseline"])
+                    origin.update(start=start, end=end)
                 candidates.setdefault(aid, []).extend(origins)
         return candidates, windows

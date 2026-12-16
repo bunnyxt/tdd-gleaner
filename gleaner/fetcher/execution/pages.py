@@ -68,7 +68,7 @@ class Pages:
         if data is None:
             return False
         record = self.attempts[-1]
-        rows, done = listing(data, target, page, start, end, record, first_page_only=lookback_hours is not None)
+        rows, done = listing(data, target, page, start, end, record, rolling=lookback_hours is not None)
         for aid, origin in rows:
             origin.update(request=len(self.attempts), discovered_at=record["discovered_at"])
             hits.setdefault(aid, []).append(origin)

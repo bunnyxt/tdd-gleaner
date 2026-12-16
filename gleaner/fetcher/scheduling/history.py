@@ -1,9 +1,10 @@
-"""A rebuildable index of planned slots and per-instance file exports."""
+"""Index scheduled runners and the logical fetchers observed on each run."""
 
 import json
+import re
 import sqlite3
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional
@@ -11,6 +12,7 @@ from typing import Optional
 from ...util import parse_aid
 
 
+# The original scheduler tables use fetcher_id for the physical runner.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
     fetcher_id TEXT NOT NULL,
@@ -47,17 +49,56 @@ CREATE TABLE IF NOT EXISTS hits (
     PRIMARY KEY (run_id, aid)
 );
 CREATE INDEX IF NOT EXISTS hits_by_aid ON hits(aid);
+CREATE TABLE IF NOT EXISTS fetcher_runs (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    fetcher_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requests INTEGER,
+    failed_attempts INTEGER,
+    candidates INTEGER,
+    locally_queued INTEGER,
+    error TEXT,
+    PRIMARY KEY (run_id, fetcher_id)
+);
+CREATE INDEX IF NOT EXISTS fetcher_runs_by_id ON fetcher_runs(fetcher_id, run_id);
+CREATE TABLE IF NOT EXISTS fetcher_hits (
+    run_id TEXT NOT NULL,
+    fetcher_id TEXT NOT NULL,
+    aid INTEGER NOT NULL,
+    locally_queued INTEGER NOT NULL,
+    PRIMARY KEY (fetcher_id, run_id, aid),
+    FOREIGN KEY (run_id, fetcher_id) REFERENCES fetcher_runs ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS fetcher_hits_by_aid ON fetcher_hits(aid, run_id);
 """
 
 
-def _aids(path: Path, expected: Optional[int]) -> set:
+def _logical(fetcher_id):
+    return re.fullmatch(r"recent-uploader_[0-9]+", fetcher_id or "") is not None
+
+
+def _observations(path, expected, runner, run_id, owners):
     if not expected and not path.exists():
         return set()
+    # Legacy exports carried only the runner's ID, sometimes only in the manifest.
+    defaults = dict(fetcher_id=runner, runner_id=runner, run_id=run_id) if owners is None else {}
+    if owners is None:
+        owners = {runner}
+    pairs = set()
     with path.open(encoding="utf-8") as stream:
-        aids = {parse_aid(json.loads(row)["aid"]) for row in stream}
-    if len(aids) != (expected or 0):
+        for line in stream:
+            row = json.loads(line)
+            meta = {**defaults, **row.get("metadata", {})}
+            owner = meta.get("fetcher_id")
+            if owner not in owners or meta.get("runner_id") != runner or meta.get("run_id") != run_id:
+                raise ValueError(f"unexpected observation identity in {path.name}")
+            pair = owner, parse_aid(row["aid"])
+            if pair in pairs:
+                raise ValueError(f"duplicate observation in {path.name}")
+            pairs.add(pair)
+    if len(pairs) != (expected or 0):
         raise ValueError(f"unexpected aid count in {path.name}")
-    return aids
+    return pairs
 
 
 def _summary(rows: list) -> dict:
@@ -167,12 +208,24 @@ class History:
     def finish(self, manifest: dict, directory: Path) -> None:
         """Index a sealed result, including after an interrupted index update."""
         relative = directory.resolve().relative_to(self.root)
-        hits = _aids(directory / "candidates.jsonl", manifest["candidates"])
-        queued = _aids(directory / "outbox.jsonl", manifest["locally_queued"])
+        run_id = manifest["run_id"]
+        runner = manifest.get("runner_id", manifest.get("fetcher_id"))
+        if not runner or manifest.get("fetcher_id", runner) != runner:
+            raise ValueError("run identity mismatch")
+        fetchers = manifest.get("fetchers")
+        owners = {f["fetcher_id"] for f in fetchers} if fetchers is not None else None
+        if owners is not None and len(owners) != len(fetchers):
+            raise ValueError("duplicate fetcher in run")
+        hits = _observations(directory / "candidates.jsonl", manifest["candidates"], runner, run_id, owners)
+        queued = _observations(directory / "outbox.jsonl", manifest["locally_queued"], runner, run_id, owners)
         if not queued.issubset(hits):
             raise ValueError("outbox contains an unobserved aid")
-        run_id = manifest["run_id"]
-        values = dict(manifest, directory=str(relative), error=manifest.get("error"))
+        if fetchers:
+            for field, pairs in (("candidates", hits), ("locally_queued", queued)):
+                counts = Counter(owner for owner, _ in pairs)
+                if any(counts[f["fetcher_id"]] != (f[field] or 0) for f in fetchers):
+                    raise ValueError(f"unexpected {field} count for fetcher")
+        values = dict(manifest, fetcher_id=runner, directory=str(relative), error=manifest.get("error"))
         with self._connect() as db:
             db.execute("""
                 INSERT INTO runs(run_id, fetcher_id, started_at, scheduled_at)
@@ -188,12 +241,35 @@ class History:
             """, values)
             if changed.rowcount != 1:
                 raise ValueError("run identity mismatch")
+            # Keep one row per runner/aid for legacy summaries, plus each owner's export decision.
             db.execute("DELETE FROM hits WHERE run_id=?", (run_id,))
+            observed = {aid for _, aid in hits}
+            exported = {aid for _, aid in queued}
             db.executemany("INSERT INTO hits VALUES (?, ?, ?)",
-                           ((run_id, aid, aid in queued) for aid in hits))
+                           ((run_id, aid, aid in exported) for aid in observed))
+            db.execute("DELETE FROM fetcher_runs WHERE run_id=?", (run_id,))
+            if fetchers:
+                db.executemany("""
+                    INSERT INTO fetcher_runs VALUES (:run_id, :fetcher_id, :status, :requests,
+                        :failed_attempts, :candidates, :locally_queued, :error)
+                """, (dict(f, run_id=run_id, error=f.get("error")) for f in fetchers))
+                db.executemany("INSERT INTO fetcher_hits VALUES (?, ?, ?, ?)",
+                               ((run_id, owner, aid, (owner, aid) in queued) for owner, aid in hits))
 
     @staticmethod
     def _history(db, fetcher_id, since, now):
+        if _logical(fetcher_id):
+            # A slot belongs to a runner. Only a recorded observation establishes membership.
+            rows = db.execute("""
+                SELECT f.*, r.fetcher_id AS runner_id, r.scheduled_at, r.started_at, r.finished_at,
+                       CASE WHEN r.scheduled_at IS NULL THEN 'manual' ELSE 'scheduled' END AS trigger,
+                       r.directory
+                FROM fetcher_runs f JOIN runs r USING (run_id)
+                WHERE f.fetcher_id=? AND COALESCE(r.scheduled_at, r.started_at) >= ?
+                  AND COALESCE(r.scheduled_at, r.started_at) < ?
+                ORDER BY COALESCE(r.scheduled_at, r.started_at) DESC, r.run_id
+            """, (fetcher_id, since, now))
+            return [dict(row) for row in rows]
         # An unobserved slot has no run ID. A manual run can never fill it.
         rows = db.execute("""
             WITH events AS (
@@ -208,7 +284,7 @@ class History:
                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.fetcher_id=s.fetcher_id
                                   AND r.scheduled_at=s.scheduled_at)
             )
-            SELECT e.fetcher_id, e.scheduled_at, e.run_id, r.started_at, r.finished_at,
+            SELECT e.fetcher_id, e.fetcher_id AS runner_id, e.scheduled_at, e.run_id, r.started_at, r.finished_at,
                    CASE WHEN e.scheduled_at IS NULL THEN 'manual' ELSE 'scheduled' END AS trigger,
                    COALESCE(r.status, CASE WHEN e.scheduled_at + 60 > :now THEN 'pending'
                                           ELSE 'missing' END) AS status,
@@ -226,6 +302,15 @@ class History:
         with self._connect() as db:
             db.execute("BEGIN")
             rows = self._history(db, fetcher_id, since, now)
+            if _logical(fetcher_id):
+                totals = _summary(rows)
+                totals["unique_aids"] = db.execute("""
+                    SELECT COUNT(DISTINCT h.aid) FROM fetcher_hits h JOIN runs r USING (run_id)
+                    WHERE h.fetcher_id=? AND COALESCE(r.scheduled_at, r.started_at) >= ?
+                      AND COALESCE(r.scheduled_at, r.started_at) < ?
+                """, (fetcher_id, since, now)).fetchone()[0]
+                detail = dict(_instance_summary(rows, None), unique_aids=totals["unique_aids"])
+                return dict(since=since, now=now, totals=totals, instances={fetcher_id: detail} if rows else {})
             by_instance = defaultdict(list)
             for row in rows:
                 by_instance[row["fetcher_id"]].append(row)
@@ -256,15 +341,18 @@ class History:
         if row is None:
             raise ValueError("unknown run ID")
         if row["directory"] is None:
-            return dict(row)
+            return dict(row, runner_id=row["fetcher_id"])
         path = self.root / row["directory"] / "manifest.json"
-        return dict(json.loads(path.read_text(encoding="utf-8")), directory=row["directory"])
+        return dict(json.loads(path.read_text(encoding="utf-8")), runner_id=row["fetcher_id"],
+                    directory=row["directory"])
 
     def trace(self, aid) -> list:
         with self._connect() as db:
             return [dict(row, locally_queued=bool(row["locally_queued"])) for row in db.execute("""
-                SELECT h.aid, r.fetcher_id, r.run_id, r.started_at, r.scheduled_at,
-                       h.locally_queued, r.directory
+                SELECT h.aid, COALESCE(f.fetcher_id, r.fetcher_id) AS fetcher_id,
+                       r.fetcher_id AS runner_id, r.run_id, r.started_at, r.scheduled_at,
+                       COALESCE(f.locally_queued, h.locally_queued) AS locally_queued, r.directory
                 FROM hits h JOIN runs r ON r.run_id=h.run_id
-                WHERE h.aid=? ORDER BY r.started_at, r.run_id
+                LEFT JOIN fetcher_hits f ON f.run_id=h.run_id AND f.aid=h.aid
+                WHERE h.aid=? ORDER BY r.started_at, r.run_id, f.fetcher_id
             """, (parse_aid(aid),))]
