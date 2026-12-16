@@ -320,6 +320,35 @@ class DatabaseTest(unittest.TestCase):
         judged = self.q("SELECT j.status FROM judgment j JOIN snapshot s ON s.id = j.snapshot_id WHERE s.aid = 51")
         self.assertEqual(judged, [("ok",)])  # still fetched and judged, for the record
 
+    def test_emit_needs_only_insert_on_the_message_table(self):
+        # The production role owns the checker schema and may only INSERT these
+        # columns into the message table: no SELECT, so no RETURNING.
+        role = f"{self.schema}_role"
+        self.admin.execute(f"CREATE ROLE {role} NOLOGIN")
+        try:
+            self.admin.execute(f"ALTER SCHEMA {self.schema} OWNER TO {role}")
+            for (table,) in self.admin.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = %s", (self.schema,)).fetchall():
+                self.admin.execute(f"ALTER TABLE {self.schema}.{table} OWNER TO {role}")
+            self.admin.execute(f"GRANT USAGE ON SCHEMA {self.fx} TO {role}")
+            self.admin.execute(f"GRANT INSERT (aid, action, decision_id) ON {self.fx}.tdd_video_track_message TO {role}")
+            self.video(71, 0.9, 0.9)
+            self.submit("k", [71])
+            self.drain()
+            from gleaner.checker import store
+            with self.runtime.pool.connection() as conn:
+                conn.execute(f"SET ROLE {role}")
+                try:
+                    self.assertEqual(store.emit_some(conn, self.runtime.ctx), 1)
+                finally:
+                    conn.execute("RESET ROLE")
+            self.assertEqual(self.messages(), [(71, "include")])
+        finally:
+            self.admin.execute(f"DROP SCHEMA {self.schema} CASCADE")
+            self.admin.execute(f"CREATE SCHEMA {self.schema}")  # tearDown drops it again
+            self.admin.execute(f"DROP OWNED BY {role}")
+            self.admin.execute(f"DROP ROLE {role}")
+
     def test_unavailable_and_retries(self):
         self.videos[61] = api_error("video_view", "unavailable", api_code=-404)
         self.videos[62] = api_error("video_view", "timeout")
@@ -371,7 +400,7 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(view["tag"], "trial-1")
             with urllib.request.urlopen(f"{base}/v1/videos/91") as resp:
                 video = json.load(resp)
-            self.assertIsNotNone(video["decisions"][0]["message_id"])
+            self.assertIsNotNone(video["decisions"][0]["emitted_at"])
             bad = urllib.request.Request(base + "/v1/requests", b"{}", {"Content-Type": "application/json"})
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(bad)

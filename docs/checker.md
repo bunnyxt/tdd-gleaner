@@ -108,7 +108,7 @@ Processing is asynchronous. Callers do not need to wait or poll.
 - `GET /v1/requests/{id}?limit=&offset=`: the request, job progress, and each
   aid's disposition and decision.
 - `GET /v1/videos/{aid}`: current state, override events, requests,
-  snapshots, judgments, decisions and message ids for one video.
+  snapshots, judgments, decisions and when each was sent, for one video.
 - `GET /v1/stats`, `GET /v1/health`.
 
 ### Operating
@@ -177,9 +177,12 @@ and `emission`. `job`, `emission_queue` and
 `video_state` are working tables. `video_state` can be rebuilt from the
 archive.
 
-The checker's role needs ownership of its schema, `INSERT (aid, action,
-decision_id)` and `SELECT` on the message table. It reads no other collector
-table. Raw Bilibili responses are not stored. The exact model input is.
+The checker's role needs `CONNECT` on the database, ownership of its schema,
+`USAGE` on the message table's schema and `INSERT (aid, action, decision_id)`
+on the message table. It does not read the message table, so inserts use no
+`RETURNING`; the message for a decision is found by its `decision_id`. It reads
+no other collector table. Raw Bilibili responses are not stored; the exact
+model input is.
 
 ## Tests
 

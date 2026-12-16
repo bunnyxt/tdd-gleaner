@@ -15,12 +15,12 @@ def emit_some(conn, ctx: Context, limit: int = 1000) -> int:
         if not rows:
             return 0
         ids = [r[0] for r in rows]
-        sent = conn.execute(
+        # No RETURNING: the checker may only insert into the message table. A message
+        # is found from its decision through the message table's decision_id.
+        conn.execute(
             f"INSERT INTO {ctx.config.message_table} (aid, action, decision_id)"
             " SELECT a, b, c FROM unnest(%s::bigint[], %s::text[], %s::bigint[]) WITH ORDINALITY AS t(a, b, c, n)"
-            " ORDER BY n RETURNING id, decision_id", ([r[1] for r in rows], [r[2] for r in rows], ids)).fetchall()
-        with conn.cursor() as cur:
-            cur.executemany("INSERT INTO emission (decision_id, message_id) VALUES (%s, %s)",
-                            [(d, m) for m, d in sent])
+            " ORDER BY n", ([r[1] for r in rows], [r[2] for r in rows], ids))
+        conn.execute("INSERT INTO emission (decision_id) SELECT unnest(%s::bigint[])", (ids,))
         conn.execute("DELETE FROM emission_queue WHERE decision_id = ANY(%s)", (ids,))
         return len(rows)

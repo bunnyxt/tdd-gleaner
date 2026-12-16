@@ -42,7 +42,7 @@ def video_view(conn, aid: int) -> Dict[str, Any]:
                                  " FROM judgment j JOIN snapshot s ON s.id = j.snapshot_id"
                                  " JOIN checker c ON c.id = j.checker_id WHERE s.aid = %s ORDER BY j.id", (aid,)),
         "decisions": _rows(conn, "SELECT d.id, d.action, d.reason, d.job_id, p.name AS policy,"
-                                 " d.judgment_id, d.created_at, e.message_id, e.emitted_at FROM decision d"
+                                 " d.judgment_id, d.created_at, e.emitted_at FROM decision d"
                                  " LEFT JOIN policy p ON p.id = d.policy_id"
                                  " LEFT JOIN emission e ON e.decision_id = d.id WHERE d.aid = %s ORDER BY d.id", (aid,)),
     }

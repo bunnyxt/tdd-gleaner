@@ -145,7 +145,6 @@ CREATE TABLE emission_queue (
 
 CREATE TABLE emission (
     decision_id bigint PRIMARY KEY REFERENCES decision (id),
-    message_id bigint NOT NULL,
     emitted_at timestamptz NOT NULL DEFAULT now()
 );
 
