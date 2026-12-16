@@ -81,7 +81,7 @@ call raises `ApiError` with `call_id`, `endpoint`, `attempts`, `http_status`,
 62002 have reason `unavailable`. A verification challenge has reason
 `verification_required`. Neither case produces a content label.
 
-The client retries transport errors, timeouts, HTTP 408, 412, 429, 500, 502,
+The client retries transport errors, timeouts, upstream HTTP 408, 412, 429, 500, 502,
 503 and 504, and Bilibili codes -352, -412, -500, -502, -503 and -504.
 Verification challenges, malformed data and other errors end that call.
 `max_attempts` includes the first send. With the defaults the three retries
@@ -93,8 +93,9 @@ attempt number, worker ID, hashed UA ID, UTC times, HTTP status, API code,
 outcome and retry flag. It omits URLs, headers, query values and bodies.
 Pass `on_attempt(record, body)` as a callback to replace this log and attach
 caller context. The callback receives a copy of the record and private bytes
-or `None` for a transport failure. Bytes are capped at 4 MiB. The record
-includes their SHA-256 and a truncation flag. Archive them separately from logs.
+or `None` when a transport or worker failure leaves no response to archive.
+Bytes are capped at 4 MiB. When bytes are available the record includes their
+SHA-256 and a truncation flag. Archive them separately from logs.
 
 ## Bilibili worker
 
@@ -107,6 +108,32 @@ request to the fixed API host, with a 15-second deadline and no redirects.
 The handler forwards only the supplied user agent and fixed request headers.
 It has no built-in authentication. Anyone who can reach it can invoke the
 allowed paths. Check access and cost controls before deployment.
+
+The worker checks the path, allowed argument names, encoding and input bounds.
+It rejects duplicate names and queries over 2,048 characters. Search stays
+video-only. Each publication bound is optional. Both listing endpoints accept
+page sizes from 1 to 30, short sort identifiers and keywords up to 100 UTF-16
+code units. The uploader query requires a `keywords` field that may be empty.
+The Python client still chooses the sort, page size and time window, including
+the order of the bounds. Worker acceptance alone says nothing about which
+combinations the upstream API supports.
+
+The worker returns complete upstream status codes and bodies without copying
+upstream headers. For its own failures it sends an empty body and a fixed
+`X-Gleaner-Error` header. The client stores the marker with a `worker_` prefix
+in the attempt's `detail` and in the final `ApiError.detail` if the call fails.
+
+| Worker error | HTTP | Client outcome | Retry |
+| --- | --- | --- | --- |
+| `invalid_request` | 400 | `invalid_request` | No |
+| `response_too_large` | 502 or existing upstream error | `too_large` | No |
+| `timeout` | 504 | `timeout` | Yes |
+| `upstream_error` | 502 | `transport_error` | Yes |
+
+The worker discards responses larger than 4 MiB. If a stream breaks after
+an upstream HTTP error, the worker keeps that status and discards the partial
+body. Unmarked responses, including replies from older workers, follow normal
+HTTP handling. Direct ranking requests ignore worker headers.
 
 Run the offline checks with `python -m unittest tests.test_service_http tests.test_service_endpoints`
 and `node --test tests/service-worker.test.mjs`.

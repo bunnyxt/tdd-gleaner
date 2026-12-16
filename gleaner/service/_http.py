@@ -17,6 +17,13 @@ LIMIT = 4 * 1024 * 1024
 LOG = logging.getLogger("gleaner.service")
 TRANSIENT_HTTP = {408, 412, 429, 500, 502, 503, 504}
 TRANSIENT_CODES = {-352, -412, -500, -502, -503, -504}
+# Expected HTTP status, outcome, retry. Oversized error responses keep their original status.
+WORKER_ERRORS = {
+    "invalid_request": (400, "invalid_request", False),
+    "response_too_large": (None, "too_large", False),
+    "timeout": (504, "timeout", True),
+    "upstream_error": (502, "transport_error", True),
+}
 
 
 class ApiError(Exception):
@@ -51,11 +58,13 @@ def send(url, headers, timeout):
             # A bounded read can return a valid JSON prefix after a premature EOF.
             if len(body) <= LIMIT and response.length:
                 raise IncompleteRead(body, response.length)
-            return response.status, body
+            return response.status, body, response.getheader("X-Gleaner-Error")
         except (OSError, HTTPException):
             if response.status >= 400:
-                return response.status, b""
+                return response.status, b"", None
             raise
+        finally:
+            response.close()
     finally:
         connection.close()
 
@@ -110,12 +119,20 @@ class Client:
 
     def _attempt(self, record, url, agent, timeout, validate):
         try:
-            status, body = self._send(url, {"User-Agent": agent, "Accept": "application/json"}, timeout)
+            # Custom transports may return just (status, body).
+            status, body, *extra = self._send(url, {"User-Agent": agent, "Accept": "application/json"}, timeout)
         except (TimeoutError, socket.timeout):
             return "timeout", True, None, None
         except (OSError, HTTPException):
             return "transport_error", True, None, None
         record["http_status"] = status
+        if self._pool and status >= 400 and not body and extra:
+            marker = extra[0]
+            failure = WORKER_ERRORS.get(marker)
+            if failure and failure[0] in (None, status):
+                _, outcome, retry = failure
+                record["detail"] = "worker_" + marker
+                return outcome, retry, None, None
         record["truncated"] = len(body) > LIMIT
         body = body[:LIMIT]
         record["sha256"] = sha256_bytes(body)
