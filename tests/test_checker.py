@@ -258,6 +258,77 @@ class ProxyTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def _keepalive_server(self, close_after_first=False):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(self.client_address)
+                payload = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                if close_after_first and len(seen) == 1:
+                    self.close_connection = True  # drop the connection without announcing it
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, seen
+
+    def test_connection_is_kept_between_calls(self):
+        from gleaner.checker.proxy import socks_transport
+        server, seen = self._keepalive_server()
+        proxy = FakeSocksProxy()
+        self.addCleanup(proxy.close)
+        send = socks_transport(f"socks5h://127.0.0.1:{proxy.port}")
+        self.addCleanup(send.close)
+        url = f"http://model.invalid:{server.server_address[1]}/v1/ask"
+        results = [send(url, {}, b"{}", 5) for _ in range(3)]
+        self.assertEqual([r.status for r in results], [200, 200, 200])
+        self.assertEqual(len(proxy.names), 1)  # one tunnel for all three calls
+        self.assertEqual(len(set(seen)), 1)
+
+    def test_dropped_connection_is_reopened_once(self):
+        from gleaner.checker.proxy import socks_transport
+        server, seen = self._keepalive_server(close_after_first=True)
+        proxy = FakeSocksProxy()
+        self.addCleanup(proxy.close)
+        send = socks_transport(f"socks5h://127.0.0.1:{proxy.port}")
+        self.addCleanup(send.close)
+        url = f"http://model.invalid:{server.server_address[1]}/v1/ask"
+        self.assertEqual(send(url, {}, b"{}", 5).status, 200)
+        self.assertEqual(send(url, {}, b"{}", 5).status, 200)  # the stale connection is replaced
+        self.assertEqual(len(proxy.names), 2)
+
+    def test_threads_are_spread_across_proxies(self):
+        from gleaner.checker.proxy import socks_transport
+        server, seen = self._keepalive_server()
+        proxies = [FakeSocksProxy(), FakeSocksProxy()]
+        for p in proxies:
+            self.addCleanup(p.close)
+        send = socks_transport([f"socks5h://127.0.0.1:{p.port}" for p in proxies])
+        self.addCleanup(send.close)
+        url = f"http://model.invalid:{server.server_address[1]}/v1/ask"
+        statuses = []
+        threads = [threading.Thread(target=lambda: statuses.append(send(url, {}, b"{}", 5).status)) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(statuses, [200, 200])
+        self.assertEqual([len(p.names) for p in proxies], [1, 1])
+
     def test_unreachable_proxy_raises(self):
         import socket
         from gleaner.checker.proxy import ProxyUnavailable, socks_transport
@@ -307,11 +378,15 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual((cfg.schema, cfg.message_table, cfg.threads), ("tdd_gleaner", "public.tdd_video_track_message", 1))
             with self.assertRaises(ConfigError):
                 load(write_config(tmp, message_table="tdd_video_track_message"))
-            self.assertIsNone(cfg.checker.model_proxy)
+            self.assertEqual(cfg.checker.model_proxy, ())
             checker = {"name": "jev-1.14.0/test", "model": "jev-1.14.0", "questions": "questions.json"}
             proxied = load(write_config(tmp, checker=dict(checker, model_proxy="socks5h://127.0.0.1:1080")))
-            self.assertEqual(proxied.checker.model_proxy, "socks5h://127.0.0.1:1080")
-            for bad in ("http://127.0.0.1:1080", "socks5h://127.0.0.1", "socks5h://127.0.0.1:0", 1080):
+            self.assertEqual(proxied.checker.model_proxy, ("socks5h://127.0.0.1:1080",))
+            two = ["socks5h://127.0.0.1:1080", "socks5h://127.0.0.1:1081"]
+            self.assertEqual(load(write_config(tmp, checker=dict(checker, model_proxy=two))).checker.model_proxy,
+                             tuple(two))
+            for bad in ("http://127.0.0.1:1080", "socks5h://127.0.0.1", "socks5h://127.0.0.1:0", 1080, [],
+                        ["socks5h://127.0.0.1:1080"] * 2, ["socks5h://127.0.0.1:1080", "nope"]):
                 with self.assertRaises(ConfigError):
                     load(write_config(tmp, checker=dict(checker, model_proxy=bad)))
             with self.assertRaises(ConfigError):

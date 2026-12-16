@@ -11,7 +11,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from ..util import canonical_json, sha256_bytes
 
@@ -61,7 +61,7 @@ class CheckerSpec:
     timeout: float
     max_attempts: int
     input_schema: str = "v1"
-    model_proxy: Optional[str] = None  # socks5h://host:port, model requests only
+    model_proxy: Tuple[str, ...] = ()  # socks5h://host:port addresses, model requests only
 
 
 @dataclass
@@ -102,15 +102,20 @@ def _table(value, where) -> Optional[str]:
     return value
 
 
-def _model_proxy(value) -> Optional[str]:
+def _model_proxy(value) -> Tuple[str, ...]:
+    """One proxy address or a list of up to 64; threads are spread across them."""
     if value is None:
-        return None
+        return ()
+    values = [value] if isinstance(value, str) else value
     from .proxy import parse_proxy
-    try:
-        parse_proxy(value if isinstance(value, str) else "")
-    except ValueError:
-        raise ConfigError("checker.model_proxy: expected socks5h://host:port") from None
-    return value
+    if not isinstance(values, list) or not 1 <= len(values) <= 64 or len(set(map(str, values))) != len(values):
+        raise ConfigError("checker.model_proxy: expected an address or a list of 1 to 64 distinct addresses")
+    for item in values:
+        try:
+            parse_proxy(item if isinstance(item, str) else "")
+        except ValueError:
+            raise ConfigError("checker.model_proxy: expected socks5h://host:port") from None
+    return tuple(values)
 
 
 def _policy(name_hint, raw) -> Policy:

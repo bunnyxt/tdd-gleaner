@@ -4,15 +4,19 @@ Some hosts cannot reach the model provider directly. The checker can send
 model requests, and only those, through a SOCKS5 proxy such as one opened
 with ``ssh -R`` from a machine that can. Names are resolved by the proxy
 (``socks5h``), and TLS runs end to end between the checker and the provider,
-so the proxy never sees request contents or credentials.
+so the proxy never sees request contents or credentials. Each worker thread
+keeps its connection open between calls, and threads can be spread across
+several proxies (for example one SSH tunnel each).
 """
 
 import http.client
+import itertools
 import re
 import socket
 import ssl
 import struct
-from typing import Dict, Tuple
+import threading
+from typing import Dict, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 from ..lab.providers import HttpResult, Transport, _kept
@@ -77,33 +81,93 @@ def open_tunnel(proxy: Tuple[str, int], host: str, port: int, timeout: float) ->
         raise
 
 
-def socks_transport(proxy_url: str) -> Transport:
-    """A model transport like ``http_transport``, through ``socks5h://host:port``."""
-    proxy = parse_proxy(proxy_url)
+class _Channel:
+    """One kept-alive connection to the provider through one proxy, used by one thread."""
 
-    def send(url: str, headers: Dict[str, str], body: bytes, timeout: float) -> HttpResult:
-        parts = urlsplit(url)
-        secure = parts.scheme == "https"
-        host = parts.hostname or ""
-        port = parts.port or (443 if secure else 80)
-        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    def __init__(self, proxy: Tuple[str, int]):
+        self.proxy = proxy
+        self.connection: Optional[http.client.HTTPConnection] = None
+        self.target: Optional[Tuple[str, str, int]] = None
+
+    def close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+        self.connection = None
+
+    def open(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        self.close()
         try:
-            sock = open_tunnel(proxy, host, port, timeout)
+            sock = open_tunnel(self.proxy, host, port, timeout)
         except OSError as exc:  # refused, unreachable, handshake or CONNECT failure, timeout
             raise ProxyUnavailable(f"{type(exc).__name__}: {exc}") from None
         connection = http.client.HTTPConnection(host, port, timeout=timeout)
-        try:
-            connection.sock = sock  # closed in finally even if the TLS handshake fails
-            if secure:
-                connection.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-            connection.request("POST", path, body=body, headers=headers)
-            response = connection.getresponse()
-            return HttpResult(response.status, response.read(), _kept(response.headers))
-        except (socket.timeout, TimeoutError) as exc:
-            return HttpResult(None, error="timeout", error_detail=type(exc).__name__)
-        except (OSError, http.client.HTTPException) as exc:
-            return HttpResult(None, error="transport", error_detail=f"{type(exc).__name__}: {exc}")
-        finally:
-            connection.close()
+        connection.sock = sock  # closed by close() even if the TLS handshake fails
+        self.connection, self.target = connection, (scheme, host, port)
+        if scheme == "https":
+            connection.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        return connection
 
+
+def socks_transport(proxy_urls: Union[str, Sequence[str]]) -> Transport:
+    """A model transport like ``http_transport``, through one or more ``socks5h://host:port`` proxies.
+
+    Each thread keeps one connection open and reuses it, so a call does not pay
+    for a new tunnel and TLS handshake. With several proxies, threads are spread
+    across them in turn, so no single tunnel carries all the traffic.
+    """
+    proxies = [parse_proxy(u) for u in ([proxy_urls] if isinstance(proxy_urls, str) else list(proxy_urls))]
+    if not proxies:
+        raise ValueError("expected at least one proxy")
+    turn = itertools.count()
+    lock = threading.Lock()
+    local = threading.local()
+    channels = []  # every channel ever handed out, so close() can reach them all
+
+    def channel() -> _Channel:
+        if not hasattr(local, "channel"):
+            with lock:
+                local.channel = _Channel(proxies[next(turn) % len(proxies)])
+                channels.append(local.channel)
+        return local.channel
+
+    def close() -> None:
+        """Close every kept connection, for shutdown."""
+        with lock:
+            for ch in channels:
+                ch.close()
+
+    def send(url: str, headers: Dict[str, str], body: bytes, timeout: float) -> HttpResult:
+        parts = urlsplit(url)
+        scheme, host = parts.scheme, parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        ch = channel()
+        reused = ch.connection is not None and ch.target == (scheme, host, port)
+        for attempt in (1, 2):
+            try:
+                connection = ch.connection if reused else ch.open(scheme, host, port, timeout)
+                connection.timeout = timeout
+                if connection.sock is not None:
+                    connection.sock.settimeout(timeout)
+                connection.request("POST", path, body=body, headers=headers)
+                response = connection.getresponse()
+                data = response.read()
+                if response.will_close:
+                    ch.close()
+                return HttpResult(response.status, data, _kept(response.headers))
+            except ProxyUnavailable:
+                ch.close()
+                raise
+            except (socket.timeout, TimeoutError) as exc:
+                ch.close()
+                return HttpResult(None, error="timeout", error_detail=type(exc).__name__)
+            except (OSError, http.client.HTTPException) as exc:
+                ch.close()
+                if reused and attempt == 1:
+                    reused = False  # the kept connection had gone stale: open a fresh one once
+                    continue
+                return HttpResult(None, error="transport", error_detail=f"{type(exc).__name__}: {exc}")
+        raise AssertionError("unreachable")
+
+    send.close = close
     return send
