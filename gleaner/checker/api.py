@@ -62,22 +62,6 @@ def make_handler(runtime):
         with runtime.pool.connection() as conn:
             return 200, store.video_view(conn, parse_aid(aid))
 
-    @route("GET", r"/v1/batches/([^/]+)/preview")
-    def get_preview(h, body, query, name):
-        with runtime.pool.connection() as conn:
-            if query.get("format", ["json"])[0] == "csv":
-                rows = store.batch_changes(conn, runtime.ctx, store.batch_id_by_name(conn, name), None)
-                return 200, rows, "csv"
-            return 200, store.batch_preview(conn, runtime.ctx, name, _int(query, "limit", 200, 0, 10000))
-
-    @route("POST", r"/v1/batches/([^/]+)/rollback")
-    def post_rollback(h, body, query, name):
-        by = (body or {}).get("by")
-        if not isinstance(by, str) or not by.strip():
-            raise HttpError(400, "by: required")
-        with runtime.pool.connection() as conn:
-            return 200, store.rollback(conn, runtime.ctx, name, by, (body or {}).get("note"))
-
     @route("GET", r"/v1/stats")
     def get_stats(h, body, query):
         with runtime.pool.connection() as conn:

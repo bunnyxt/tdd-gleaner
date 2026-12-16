@@ -70,7 +70,6 @@ class Config:
     schema: str
     message_table: str
     video_table: Optional[str]
-    latest_table: Optional[str]
     listen_host: str
     listen_port: int
     bilibili: Path
@@ -202,7 +201,6 @@ def load(path=None) -> Config:
         schema=schema,
         message_table=_table(data.get("message_table", "public.tdd_video_track_message"), "message_table"),
         video_table=_table(data.get("video_table", "public.tdd_video"), "video_table"),
-        latest_table=_table(data.get("latest_table", "public.tdd_video_record_latest"), "latest_table"),
         listen_host=host,
         listen_port=port,
         bilibili=resolve(_require(data, "bilibili", str, "")),

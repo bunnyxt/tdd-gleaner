@@ -32,9 +32,6 @@ platform calls that were in flight at the crash may be repeated.
 - A **job** fetches, judges and decides one aid. Each aid has at most one
   unfinished job. When several callers suggest the same video, they all
   attach to that job, so the video is judged once.
-- A **batch** groups the decisions of a stock review, a recheck or a
-  rollback, for statistics, review lists and rollback. Batches need no
-  approval.
 - A **decision** is the outcome for one aid: `include`, `untrack` or `none`,
   with a reason. Decisions are written first. The emitter then writes
   `include` and `untrack` decisions to the message table in decision order.
@@ -91,7 +88,7 @@ in front of it that only lets administrators pass `force_include` or
   original result. The same key with different content returns `409`.
 - `source` (required) names the caller.
 - `mode` is `new` (default), `stock` or `recheck`. `stock` and `recheck`
-  require `batch`, a batch name. `recheck` may name a configured `policy`.
+  `recheck` may name a configured `policy`.
 - `override` is `null`, `force_include`, `force_exclude` or `auto`, and is
   allowed only with `mode=new`.
 - `items` holds 1 to 1,000 entries. Repeated aids are merged; the first
@@ -113,16 +110,10 @@ Processing is asynchronous. Callers do not need to wait or poll.
   aid's disposition and decision.
 - `GET /v1/videos/{aid}`: current state, override events, requests,
   snapshots, judgments, decisions and message ids for one video.
-- `GET /v1/batches/{name}/preview?limit=`: decision counts, view and `tid`
-  strata, and changed videos sorted by views. Add `format=csv` for every
-  changed video as CSV.
 - `GET /v1/stats`, `GET /v1/health`.
 
 ### Operating
 
-- `POST /v1/batches/{name}/rollback` with `{"by": "...", "note": "..."}`
-  reverses each change in the batch that no later decision replaced. It can
-  be called again to continue.
 - `POST /v1/workers/pause` and `/resume`. Workers also pause on their own
   when the platform rate-limits, when the model provider rejects the key or
   billing, when a configured call or cost cap is reached, or when the recent
@@ -149,7 +140,6 @@ version control. Relative paths are resolved from the file's directory.
   "schema": "tdd_gleaner",
   "message_table": "public.tdd_video_track_message",
   "video_table": "public.tdd_video",
-  "latest_table": "public.tdd_video_record_latest",
   "listen": {"host": "127.0.0.1", "port": 8710},
   "bilibili": "bilibili.json",
   "credentials": "credentials.json",
@@ -172,8 +162,8 @@ version control. Relative paths are resolved from the file's directory.
   thread uses its own client. Set `delay_seconds` to suit the worker pool.
 - An `include` policy passes when both probabilities reach their thresholds.
   A `stop` policy fires when either probability is below its threshold.
-- `video_table` and `latest_table` are read only, for `already_collected`
-  and batch strata. Set either to `null` to disable that feature.
+- `video_table` is read only, for `already_collected`. Set it to `null` to
+  disable that check.
 - Changing a policy's thresholds or the question file registers a new policy
   or checker row. Earlier decisions keep pointing at the versions they used.
 
@@ -181,15 +171,14 @@ version control. Relative paths are resolved from the file's directory.
 
 `tdd-gl checker schema` prints the DDL. Review it, then run it as the schema
 owner. Archive tables only receive inserts: `request`, `request_item`,
-`override_event`, `snapshot`, `judgment`, `checker`, `policy`, `batch`,
-`batch_event`, `decision` and `emission`. `job`, `emission_queue` and
+`override_event`, `snapshot`, `judgment`, `checker`, `policy`, `decision`
+and `emission`. `job`, `emission_queue` and
 `video_state` are working tables. `video_state` can be rebuilt from the
 archive.
 
 The checker's role needs ownership of its schema, `INSERT (aid, action,
 decision_id)` and `SELECT` on the message table, and `SELECT` on the aid and
-`tid` columns of the video table and on the aid and `view` columns of the latest-record
-table. Raw Bilibili responses are not stored. The exact model input is.
+`aid` column of the video table. Raw Bilibili responses are not stored. The exact model input is.
 
 ## Tests
 

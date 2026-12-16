@@ -74,6 +74,3 @@ def _failure(snapshot_status: str) -> Outcome:
         return Outcome("none", "fetch_failed")
     return Outcome("none", "judge_failed")
 
-
-def reverse(action: str) -> str:
-    return {"include": "untrack", "untrack": "include"}[action]

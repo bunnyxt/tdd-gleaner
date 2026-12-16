@@ -193,7 +193,7 @@ class RequestValidationTest(unittest.TestCase):
         req = normalize_request(base, self.cfg)
         self.assertEqual([i["aid"] for i in req["items"]], [5, 3])
         self.assertEqual(req["mode"], "new")
-        bad = [dict(base, mode="stock"), dict(base, mode="stock", batch="b", override="force_include"),
+        bad = [dict(base, mode="stock", override="force_include"), dict(base, batch="b"),
                dict(base, items=[]), dict(base, items=[{"aid": 0}]), dict(base, extra=1),
                dict(base, policy="stock-stop-s1"), dict(base, items=[{"aid": 1}] * 1001)]
         for body in bad:
@@ -214,7 +214,6 @@ class DatabaseTest(unittest.TestCase):
         self.admin.execute(schema_sql(self.schema))
         self.admin.execute(f"CREATE SCHEMA {self.fx}")
         self.admin.execute(f"CREATE TABLE {self.fx}.tdd_video (aid bigint PRIMARY KEY, tid integer)")
-        self.admin.execute(f"CREATE TABLE {self.fx}.tdd_video_record_latest (aid bigint PRIMARY KEY, view integer)")
         self.admin.execute(
             f"CREATE TABLE {self.fx}.tdd_video_track_message (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
             " aid bigint NOT NULL, action text NOT NULL CHECK (action IN ('include', 'untrack')),"
@@ -222,8 +221,7 @@ class DatabaseTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = load(write_config(
             self.tmp.name, schema=self.schema, database={"dsn": TEST_DSN},
-            message_table=f"{self.fx}.tdd_video_track_message", video_table=f"{self.fx}.tdd_video",
-            latest_table=f"{self.fx}.tdd_video_record_latest"))
+            message_table=f"{self.fx}.tdd_video_track_message", video_table=f"{self.fx}.tdd_video"))
         self.videos, self.probabilities = {}, {}
         self.runtime = Runtime(self.config, "test-key", emit=True, threads=1,
                                service_config={"workers": [{"id": "w", "url": "https://w.invalid"}]},
@@ -306,16 +304,15 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(result["already_collected"], 1)
         self.assertFalse(self.runtime.work_once(self.service, self.log))
 
-    def test_stock_stop_once_then_force_include_and_rollback(self):
+    def test_stock_stop_once_then_force_include(self):
         for aid, voice, work in ((41, 0.05, 0.9), (42, 0.9, 0.9), (43, 0.5, 0.01)):
             self.admin.execute(f"INSERT INTO {self.fx}.tdd_video VALUES ({aid}, 30)")
-            self.admin.execute(f"INSERT INTO {self.fx}.tdd_video_record_latest VALUES ({aid}, {aid * 100})")
             self.video(aid, voice, work)
-        self.submit("stock:1", [41, 42, 43], mode="stock", batch="stock-test")
+        self.submit("stock:1", [41, 42, 43], mode="stock")
         self.drain()
         self.emit()
         self.assertEqual(self.messages(), [(41, "untrack"), (43, "untrack")])
-        _, again = self.submit("stock:2", [41, 42, 43], mode="stock", batch="stock-test")
+        _, again = self.submit("stock:2", [41, 42, 43], mode="stock")
         self.assertEqual(again["skipped"], 3)  # judged once
         # An administrator restores 41, even though it is already collected.
         self.videos[41] = api_error("video_view", "timeout")  # a failed fetch does not block force_include
@@ -325,23 +322,6 @@ class DatabaseTest(unittest.TestCase):
         self.emit()
         self.assertEqual(self.messages()[-1], (41, "include"))
         self.assertEqual(self.q("SELECT override FROM video_state WHERE aid = 41")[0][0], "force_include")
-        preview = self.preview("stock-test")
-        self.assertEqual(preview["changes"][0]["aid"], 43)  # most viewed first
-        self.assertIn({"action": "untrack", "reason": "policy_stop", "count": 2}, preview["decisions"])
-        # Rollback reverses 43 only: 41 was changed later by the override.
-        from gleaner.checker import store
-        with self.runtime.pool.connection() as conn:
-            result = store.rollback(conn, self.runtime.ctx, "stock-test", "operator", "test")
-            again = store.rollback(conn, self.runtime.ctx, "stock-test", "operator", "test")
-        self.assertEqual((result["reversed"], result["skipped_changed_later"]), (1, 1))
-        self.assertEqual(again["reversed"], 0)
-        self.emit()
-        self.assertEqual(self.messages()[-1], (43, "include"))
-
-    def preview(self, name):
-        from gleaner.checker import store
-        with self.runtime.pool.connection() as conn:
-            return store.batch_preview(conn, self.runtime.ctx, name)
 
     def test_force_include_on_uncollected_video(self):
         self.video(51, 0.0, 0.0)

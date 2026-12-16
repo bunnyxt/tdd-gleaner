@@ -2,7 +2,7 @@
 -- name, sets search_path and wraps everything in one transaction.
 --
 -- Archive tables are append-only: request, request_item, override_event,
--- snapshot, judgment, checker, policy, batch, batch_event, decision, emission.
+-- snapshot, judgment, checker, policy, decision, emission.
 -- Mutable working tables: job (queue), emission_queue (outbox), video_state
 -- (current state; can be rebuilt from decision and override_event).
 
@@ -27,26 +27,6 @@ CREATE TABLE policy (
     UNIQUE (name, rule_sha256)
 );
 
-CREATE TABLE batch (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name text NOT NULL UNIQUE,
-    kind text NOT NULL CHECK (kind IN ('stock', 'recheck', 'rollback')),
-    policy_id bigint REFERENCES policy (id),
-    rollback_of bigint REFERENCES batch (id),
-    created_by text,
-    note text,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE batch_event (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    batch_id bigint NOT NULL REFERENCES batch (id),
-    event text NOT NULL,
-    actor text,
-    detail jsonb NOT NULL DEFAULT '{}',
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-
 CREATE TABLE request (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     request_key text NOT NULL UNIQUE,
@@ -54,7 +34,6 @@ CREATE TABLE request (
     source text NOT NULL,
     mode text NOT NULL CHECK (mode IN ('new', 'stock', 'recheck')),
     override text CHECK (override IN ('force_include', 'force_exclude', 'auto')),
-    batch_id bigint REFERENCES batch (id),
     note text,
     metadata jsonb NOT NULL DEFAULT '{}',
     item_count integer NOT NULL,
@@ -115,7 +94,6 @@ CREATE TABLE job (
     aid bigint NOT NULL,
     kind text NOT NULL CHECK (kind IN ('new', 'override', 'stock', 'recheck')),
     override text CHECK (override IN ('force_include', 'force_exclude')),
-    batch_id bigint REFERENCES batch (id),
     policy_id bigint NOT NULL REFERENCES policy (id),
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done')),
     claim_token uuid,
@@ -132,7 +110,6 @@ CREATE TABLE job (
 -- At most one unfinished job per video: concurrent suggestions share it.
 CREATE UNIQUE INDEX job_one_open ON job (aid) WHERE status <> 'done';
 CREATE INDEX job_ready ON job (id) WHERE status <> 'done';
-CREATE INDEX job_batch ON job (batch_id) WHERE batch_id IS NOT NULL;
 
 CREATE TABLE request_item (
     request_id bigint NOT NULL REFERENCES request (id),
@@ -151,7 +128,6 @@ CREATE TABLE decision (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     aid bigint NOT NULL,
     job_id bigint REFERENCES job (id),
-    batch_id bigint REFERENCES batch (id),
     action text NOT NULL CHECK (action IN ('include', 'untrack', 'none')),
     reason text NOT NULL,
     judgment_id bigint REFERENCES judgment (id),
@@ -160,7 +136,6 @@ CREATE TABLE decision (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX decision_aid ON decision (aid, id);
-CREATE INDEX decision_batch ON decision (batch_id, id) WHERE batch_id IS NOT NULL;
 
 -- Outbox: decisions recorded but not yet written to the message table.
 CREATE TABLE emission_queue (

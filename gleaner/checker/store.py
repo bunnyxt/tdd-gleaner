@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 from ..util import canonical_json, parse_aid, sha256_bytes
 from .config import Config, Policy
-from .decide import State, decide, reverse
+from .decide import State, decide
 from .pipeline import Judgment, Snapshot
 
 MAX_ITEMS = 1000
@@ -80,7 +80,7 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
     """Validate a submission and return its canonical form."""
     if not isinstance(body, dict):
         raise RequestError("expected a JSON object")
-    unknown = set(body) - {"request_key", "source", "mode", "override", "batch", "policy", "note", "metadata", "items"}
+    unknown = set(body) - {"request_key", "source", "mode", "override", "policy", "note", "metadata", "items"}
     if unknown:
         raise RequestError(f"unknown fields: {', '.join(sorted(unknown))}")
     key, source = body.get("request_key"), body.get("source")
@@ -93,14 +93,8 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
     override = body.get("override")
     if override not in OVERRIDES:
         raise RequestError("override: expected null, force_include, force_exclude or auto")
-    batch = body.get("batch")
-    if mode in ("stock", "recheck"):
-        if not isinstance(batch, str) or not batch.strip() or len(batch) > 100:
-            raise RequestError(f"batch: required for mode {mode}")
-        if override is not None:
-            raise RequestError("override: only allowed with mode new")
-    elif batch is not None:
-        raise RequestError("batch: only used with mode stock or recheck")
+    if mode != "new" and override is not None:
+        raise RequestError("override: only allowed with mode new")
     policy = body.get("policy")
     if policy is not None and (mode != "recheck" or policy not in config.policies):
         raise RequestError("policy: only for mode recheck, and must name a configured policy")
@@ -125,23 +119,11 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
         if not isinstance(meta, dict):
             raise RequestError(f"items[{index}].metadata: expected an object")
         merged.setdefault(aid, meta)  # first occurrence wins; the request keeps the original body
-    return {"request_key": key, "source": source, "mode": mode, "override": override, "batch": batch,
+    return {"request_key": key, "source": source, "mode": mode, "override": override,
             "policy": policy, "note": note, "metadata": metadata,
             "items": [{"aid": aid, "metadata": meta} for aid, meta in merged.items()],
             "content_sha256": sha256_bytes(canonical_json(body).encode("utf-8"))}
 
-
-def _batch(conn, ctx: Context, name: str, kind: str, policy: Policy, actor: str) -> int:
-    policy_id = ctx.policy_ids[policy.name]
-    row = conn.execute("SELECT id, kind, policy_id FROM batch WHERE name = %s", (name,)).fetchone()
-    if row:
-        if row[1] != kind or row[2] != policy_id:
-            raise RequestError(f"batch {name!r} already exists with a different kind or policy")
-        return row[0]
-    batch_id = conn.execute("INSERT INTO batch (name, kind, policy_id, created_by) VALUES (%s, %s, %s, %s) RETURNING id",
-                            (name, kind, policy_id, actor)).fetchone()[0]
-    conn.execute("INSERT INTO batch_event (batch_id, event, actor) VALUES (%s, 'created', %s)", (batch_id, actor))
-    return batch_id
 
 
 def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -157,21 +139,18 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             return 200, row[1]
 
         mode, override = req["mode"], req["override"]
-        batch_id = None
         if mode == "stock":
             policy = ctx.policy("stock")
-            batch_id = _batch(conn, ctx, req["batch"], "stock", policy, req["source"])
         elif mode == "recheck":
             policy = ctx.config.policies[req["policy"]] if req["policy"] else ctx.policy("stock")
-            batch_id = _batch(conn, ctx, req["batch"], "recheck", policy, req["source"])
         else:
             policy = ctx.policy("new")
         policy_id = ctx.policy_ids[policy.name]
 
         request_id = conn.execute(
-            "INSERT INTO request (request_key, content_sha256, source, mode, override, batch_id, note, metadata,"
-            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
-            (req["request_key"], req["content_sha256"], req["source"], mode, override, batch_id, req["note"],
+            "INSERT INTO request (request_key, content_sha256, source, mode, override, note, metadata,"
+            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
+            (req["request_key"], req["content_sha256"], req["source"], mode, override, req["note"],
              Jsonb(req["metadata"]), len(req["items"]))).fetchone()[0]
 
         items = sorted(req["items"], key=lambda i: i["aid"])
@@ -200,7 +179,7 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                 if override == "auto":
                     plan.append((aid, meta, "override_cleared", None, None))
                 elif job:
-                    conn.execute("UPDATE job SET kind = 'override', override = %s, batch_id = NULL, policy_id = %s,"
+                    conn.execute("UPDATE job SET kind = 'override', override = %s, policy_id = %s,"
                                  " updated_at = now() WHERE id = %s", (override, policy_id, job))
                     plan.append((aid, meta, "coalesced", job, None))
                 else:
@@ -222,9 +201,9 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         if new_jobs:
             kind = "override" if override else mode
             for job_id, aid in conn.execute(
-                    "INSERT INTO job (aid, kind, override, batch_id, policy_id)"
-                    " SELECT a, %s, %s, %s, %s FROM unnest(%s::bigint[]) AS a ORDER BY a RETURNING id, aid",
-                    (kind, override if override in ("force_include", "force_exclude") else None, batch_id, policy_id,
+                    "INSERT INTO job (aid, kind, override, policy_id)"
+                    " SELECT a, %s, %s, %s FROM unnest(%s::bigint[]) AS a ORDER BY a RETURNING id, aid",
+                    (kind, override if override in ("force_include", "force_exclude") else None, policy_id,
                      new_jobs)).fetchall():
                 created[aid] = job_id
         counts = {"queued": 0, "coalesced": 0, "reused": 0, "already_collected": 0, "skipped": 0, "override_cleared": 0}
@@ -291,11 +270,11 @@ def _insert_judgment(conn, snapshot_id: int, checker_id: int, j: Judgment) -> in
          Jsonb(j.raw_response) if j.raw_response is not None else None, j.error)).fetchone()[0]
 
 
-def _record_decision(conn, aid, job_id, batch_id, action, reason, judgment_id, policy_id, prev) -> int:
+def _record_decision(conn, aid, job_id, action, reason, judgment_id, policy_id, prev) -> int:
     decision_id = conn.execute(
-        "INSERT INTO decision (aid, job_id, batch_id, action, reason, judgment_id, policy_id, prev_decision_id)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-        (aid, job_id, batch_id, action, reason, judgment_id, policy_id, prev)).fetchone()[0]
+        "INSERT INTO decision (aid, job_id, action, reason, judgment_id, policy_id, prev_decision_id)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (aid, job_id, action, reason, judgment_id, policy_id, prev)).fetchone()[0]
     if action != "none":
         conn.execute("INSERT INTO emission_queue (decision_id) VALUES (%s)", (decision_id,))
         conn.execute("UPDATE video_state SET last_action = %s, last_change_decision_id = %s WHERE aid = %s",
@@ -310,11 +289,11 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
         conn.execute("INSERT INTO video_state (aid) VALUES (%s) ON CONFLICT DO NOTHING", (c.aid,))
         st = conn.execute("SELECT override, last_action, last_decision_id FROM video_state WHERE aid = %s FOR UPDATE",
                           (c.aid,)).fetchone()
-        job = conn.execute("SELECT kind, override, batch_id, policy_id, status, claim_token, tries FROM job"
+        job = conn.execute("SELECT kind, override, policy_id, status, claim_token, tries FROM job"
                            " WHERE id = %s FOR UPDATE", (c.job_id,)).fetchone()
         snapshot_id = _insert_snapshot(conn, snapshot)
         judgment_id = _insert_judgment(conn, snapshot_id, ctx.checker_id, judgment) if judgment else None
-        kind, override, batch_id, policy_id, status, token, tries = job
+        kind, override, policy_id, status, token, tries = job
         if status != "running" or str(token) != c.token:
             return "lost"  # the lease expired and another worker took the job; keep the archive only
         transient = (snapshot.status == "failed" and snapshot.transient) or (
@@ -327,7 +306,7 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
         policy = ctx.policy_by_id(policy_id)
         outcome = decide(kind, override, State(st[0], st[1]), snapshot.status,
                          judgment.status if judgment else None, judgment.probabilities if judgment else None, policy)
-        decision_id = _record_decision(conn, c.aid, c.job_id, batch_id, outcome.action, outcome.reason, judgment_id,
+        decision_id = _record_decision(conn, c.aid, c.job_id, outcome.action, outcome.reason, judgment_id,
                                        policy_id, st[2])
         if kind == "stock" and outcome.reason in ("policy_stop", "policy_keep"):
             conn.execute("UPDATE video_state SET stock_judged_at = now() WHERE aid = %s", (c.aid,))
@@ -363,99 +342,6 @@ def emit_some(conn, ctx: Context, limit: int = 1000) -> int:
         return len(rows)
 
 
-# -- batches ----------------------------------------------------------------
-
-
-def rollback(conn, ctx: Context, name: str, actor: str, note: Optional[str], chunk: int = 1000) -> Dict[str, Any]:
-    """Reverse every change of a batch that no later decision has replaced.
-
-    Idempotent: running it again continues where it stopped.
-    """
-    with conn.transaction():
-        target = conn.execute("SELECT id, kind FROM batch WHERE name = %s", (name,)).fetchone()
-        if not target:
-            raise LookupError(f"no batch {name!r}")
-        rb_name = f"{name}:rollback"
-        row = conn.execute("SELECT id FROM batch WHERE name = %s", (rb_name,)).fetchone()
-        if row:
-            rb_id = row[0]
-        else:
-            rb_id = conn.execute("INSERT INTO batch (name, kind, rollback_of, created_by, note)"
-                                 " VALUES (%s, 'rollback', %s, %s, %s) RETURNING id",
-                                 (rb_name, target[0], actor, note)).fetchone()[0]
-            conn.execute("INSERT INTO batch_event (batch_id, event, actor, detail) VALUES (%s, 'rollback', %s, %s)",
-                         (target[0], actor, Jsonb({"rollback_batch": rb_name, "note": note})))
-    reversed_count = skipped = 0
-    cursor = 0
-    while True:
-        with conn.transaction():
-            rows = conn.execute(
-                "SELECT d.id, d.aid, d.action FROM decision d WHERE d.batch_id = %s AND d.action <> 'none'"
-                " AND d.id > %s ORDER BY d.id LIMIT %s", (target[0], cursor, chunk)).fetchall()
-            if not rows:
-                break
-            cursor = rows[-1][0]
-            for decision_id, aid, action in sorted(rows, key=lambda r: r[1]):
-                st = conn.execute("SELECT last_change_decision_id, last_decision_id FROM video_state"
-                                  " WHERE aid = %s FOR UPDATE", (aid,)).fetchone()
-                done = conn.execute("SELECT 1 FROM decision WHERE batch_id = %s AND aid = %s",
-                                    (rb_id, aid)).fetchone()
-                if done:
-                    continue
-                if st is None or st[0] != decision_id:
-                    skipped += 1
-                    continue
-                _record_decision(conn, aid, None, rb_id, reverse(action), "rollback", None, None, st[1])
-                reversed_count += 1
-    return {"batch": rb_name, "reversed": reversed_count, "skipped_changed_later": skipped}
-
-
-def batch_preview(conn, ctx: Context, name: str, limit: int = 200) -> Dict[str, Any]:
-    target = conn.execute("SELECT id, kind, created_at FROM batch WHERE name = %s", (name,)).fetchone()
-    if not target:
-        raise LookupError(f"no batch {name!r}")
-    batch_id = target[0]
-    jobs = dict(conn.execute("SELECT status, count(*) FROM job WHERE batch_id = %s GROUP BY status", (batch_id,)).fetchall())
-    reasons = [{"action": a, "reason": r, "count": n} for a, r, n in conn.execute(
-        "SELECT action, reason, count(*) FROM decision WHERE batch_id = %s GROUP BY action, reason ORDER BY 3 DESC",
-        (batch_id,))]
-    emitted = conn.execute("SELECT count(*) FROM decision d JOIN emission e ON e.decision_id = d.id"
-                           " WHERE d.batch_id = %s", (batch_id,)).fetchone()[0]
-    result = {"batch": name, "kind": target[1], "created_at": target[2].isoformat(), "jobs": jobs,
-              "decisions": reasons, "emitted": emitted}
-    if ctx.config.video_table and ctx.config.latest_table:
-        result["strata"] = [{"views": b, "tid_30": t, "action": a, "count": n} for b, t, a, n in conn.execute(
-            "SELECT CASE WHEN l.view IS NULL THEN 'unknown' WHEN l.view < 1000 THEN '<1k' WHEN l.view < 10000 THEN '1k-10k'"
-            " WHEN l.view < 100000 THEN '10k-100k' ELSE '>=100k' END, v.tid = 30, d.action, count(*)"
-            f" FROM decision d LEFT JOIN {ctx.config.video_table} v ON v.aid = d.aid"
-            f" LEFT JOIN {ctx.config.latest_table} l ON l.aid = d.aid"
-            " WHERE d.batch_id = %s GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", (batch_id,))]
-    result["changes"] = batch_changes(conn, ctx, batch_id, limit)
-    return result
-
-
-def batch_changes(conn, ctx: Context, batch_id: int, limit: Optional[int]) -> List[Dict[str, Any]]:
-    """Changed videos, most viewed first when view counts are available."""
-    view = "l.view" if ctx.config.latest_table else "NULL::integer"
-    join = f"LEFT JOIN {ctx.config.latest_table} l ON l.aid = d.aid" if ctx.config.latest_table else ""
-    rows = conn.execute(
-        f"SELECT d.aid, d.action, d.reason, j.p_uses_voicebank, j.p_is_vocal_work, {view},"
-        " (s.input_text::jsonb ->> 'title') FROM decision d"
-        " LEFT JOIN judgment j ON j.id = d.judgment_id LEFT JOIN snapshot s ON s.id = j.snapshot_id"
-        f" {join} WHERE d.batch_id = %s AND d.action <> 'none'"
-        f" ORDER BY {view} DESC NULLS LAST, d.id" + (" LIMIT %s" if limit else ""),
-        (batch_id, limit) if limit else (batch_id,)).fetchall()
-    keys = ("aid", "action", "reason", "p_uses_voicebank", "p_is_vocal_work", "view", "title")
-    return [dict(zip(keys, r)) for r in rows]
-
-
-def batch_id_by_name(conn, name: str) -> int:
-    row = conn.execute("SELECT id FROM batch WHERE name = %s", (name,)).fetchone()
-    if not row:
-        raise LookupError(f"no batch {name!r}")
-    return row[0]
-
-
 # -- read views -------------------------------------------------------------
 
 
@@ -466,7 +352,7 @@ def _rows(conn, query, params):
 
 
 def request_view(conn, request_id: int, limit: int = 100, offset: int = 0) -> Optional[Dict[str, Any]]:
-    head = _rows(conn, "SELECT id, request_key, source, mode, override, batch_id, note, metadata, item_count, result,"
+    head = _rows(conn, "SELECT id, request_key, source, mode, override, note, metadata, item_count, result,"
                        " received_at FROM request WHERE id = %s", (request_id,))
     if not head:
         return None
@@ -497,9 +383,9 @@ def video_view(conn, aid: int) -> Dict[str, Any]:
                                  " j.p_is_vocal_work, j.returned_model, j.cost_usd, j.error, j.created_at"
                                  " FROM judgment j JOIN snapshot s ON s.id = j.snapshot_id"
                                  " JOIN checker c ON c.id = j.checker_id WHERE s.aid = %s ORDER BY j.id", (aid,)),
-        "decisions": _rows(conn, "SELECT d.id, d.action, d.reason, d.job_id, b.name AS batch, p.name AS policy,"
+        "decisions": _rows(conn, "SELECT d.id, d.action, d.reason, d.job_id, p.name AS policy,"
                                  " d.judgment_id, d.created_at, e.message_id, e.emitted_at FROM decision d"
-                                 " LEFT JOIN batch b ON b.id = d.batch_id LEFT JOIN policy p ON p.id = d.policy_id"
+                                 " LEFT JOIN policy p ON p.id = d.policy_id"
                                  " LEFT JOIN emission e ON e.decision_id = d.id WHERE d.aid = %s ORDER BY d.id", (aid,)),
     }
 
