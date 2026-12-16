@@ -17,7 +17,7 @@ class ServiceEndpointsTest(unittest.TestCase):
             {"workers": [{"id": "example", "url": "https://worker.invalid"}], "max_attempts": 1},
             transport=self.send, sleep=Mock(),
         )
-        self.rank = EvocalrankService({"max_attempts": 1}, transport=self.send, sleep=Mock())
+        self.evrank = EvocalrankService({"max_attempts": 1}, transport=self.send, sleep=Mock())
 
     def check_bili(self, invoke, data, path, query):
         self.send.reset_mock()
@@ -61,10 +61,10 @@ class ServiceEndpointsTest(unittest.TestCase):
         for tags in ([], [{"tag_name": "Example", "position": 1}, {"extra": True}]):
             self.check_bili(lambda: self.bili.video_tags(data["aid"]), tags, "/x/tag/archive/tags", query)
 
-    def test_rank_uses_its_own_host_and_preserves_unknown_sections(self):
+    def test_evocalrank_uses_its_own_host_and_preserves_unknown_sections(self):
         data = {"ranknum": 12, "main_rank": [{"avid": "av5"}], "custom": {"flag": True}}
         self.send.return_value = reply(data)
-        self.assertEqual(self.rank.get_rank(12), data)
+        self.assertEqual(self.evrank.get_rank(12), data)
         self.send.assert_called_once()
         self.assertEqual(self.send.call_args.args[0], "https://www.evocalrank.com/data/rank_data/12.json")
 
@@ -84,8 +84,8 @@ class ServiceEndpointsTest(unittest.TestCase):
             (self.bili.uploader_archives, ("3&pn=5",)),
             (self.bili.video_view, (True,)),
             (self.bili.video_tags, (0,)),
-            (self.rank.get_rank, ("../5",)),
-            (self.rank.get_rank, (False,)),
+            (self.evrank.get_rank, ("../5",)),
+            (self.evrank.get_rank, (False,)),
         ]
         for method, args in calls:
             with self.subTest(method=method.__name__, args=args), self.assertRaises(ValueError):
@@ -106,12 +106,13 @@ class ServiceEndpointsTest(unittest.TestCase):
             ]),
             (self.bili.video_view, (1,), [[], {}, {"aid": True}, {"aid": 2}]),
             (self.bili.video_tags, (1,), [{}, "invalid"]),
-            (self.rank.get_rank, (1,), [[], {}, {"ranknum": True}, {"ranknum": 2}]),
+            (self.evrank.get_rank, (1,), [[], {}, {"ranknum": True}, {"ranknum": 2}]),
         ]
         for method, args, bad_payloads in cases:
             for data in bad_payloads:
                 with self.subTest(method=method.__name__, data=data):
-                    self.send.return_value = reply(data if method == self.rank.get_rank else {"code": 0, "data": data})
+                    payload = data if method == self.evrank.get_rank else {"code": 0, "data": data}
+                    self.send.return_value = reply(payload)
                     with self.assertRaises(ApiError) as caught:
                         method(*args)
                     self.assertEqual(caught.exception.reason, "invalid_response")

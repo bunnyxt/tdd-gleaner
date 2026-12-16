@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from subprocess import Popen
 from typing import Optional
 
-from .config import instances
+from ..config import instances
+from ..execution.runner import preserve_interrupted, recover_interrupted
 from .history import History
-from .runner import preserve_interrupted, recover_interrupted
 from .schedule import missed_slots, scheduler_lock, ticks
 
 

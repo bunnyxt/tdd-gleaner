@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from gleaner.fetcher.pages import Pages
-from gleaner.fetcher.recent_uploader import RecentUploader
+from gleaner.fetcher.execution.pages import Pages
+from gleaner.fetcher.templates.recent_uploader import RecentUploader
 
 
 END = 1700000000
@@ -111,8 +111,8 @@ class RecentUploaderTest(unittest.TestCase):
         self.assertTrue(hits["2"][0]["baseline"])
 
     def test_deadline_preserves_the_first_page_and_counts_only_sent_requests(self):
-        with patch("gleaner.fetcher.pages.time.time", return_value=END - 1), \
-                patch("gleaner.service._http.time.monotonic", return_value=10.0):
+        with patch("gleaner.fetcher.execution.pages.time.time", return_value=END - 1), \
+                patch("gleaner.service.base.time.monotonic", return_value=10.0):
             hits, attempts, windows = self.sample(
                 [1, 2], [archive(post(1), post(2), total=4)], deadline=END,
             )

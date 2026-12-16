@@ -6,9 +6,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gleaner.fetcher.config import Instance, instances
-from gleaner.fetcher.history import History
-from gleaner.fetcher.runner import run_instance
-from gleaner.fetcher.runtime import runtime
+from gleaner.fetcher.execution.runner import run_instance
+from gleaner.fetcher.execution.runtime import runtime
+from gleaner.fetcher.scheduling.history import History
 from gleaner.util import sha256_file
 from tests.test_recent_keyword import END, PARAMS, page
 from tests.test_recent_uploader import archive, post
@@ -46,6 +46,22 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(len(item["metadata"]["origins"]), 2)
         self.assertEqual(self.run_sample()["locally_queued"], 0)
         self.assertEqual(len(history.trace(1)), 2)
+
+    def test_worker_failure_is_recorded_without_losing_other_windows(self):
+        transport = Mock(side_effect=[
+            page((1, 12)), (502, b"", "response_too_large"), (504, b"", "timeout"), page((2, 18)),
+        ])
+        result = run_instance(self.root, self.instance, config=self.config, transport=transport, sleep=lambda _: None)
+        self.assertEqual((result["status"], result["requests"], result["locally_queued"]), ("partial", 4, 2))
+        directory = self.root / History(self.root).show(result["run_id"])["directory"]
+        attempts = json.loads((directory / "manifest.json").read_text())["attempts"]
+        self.assertEqual(attempts[1]["detail"], "worker_response_too_large")
+        self.assertEqual(attempts[1]["errors"], ["too_large"])
+        self.assertFalse(attempts[1]["retry"])
+        self.assertNotIn("raw", attempts[1])
+        self.assertEqual(attempts[2]["detail"], "worker_timeout")
+        self.assertTrue(attempts[2]["retry"])
+        self.assertEqual(attempts[2]["call_id"], attempts[3]["call_id"])
 
     def test_recover_after_state_commit_before_publication(self):
         with patch.object(Path, "rename", side_effect=OSError("interrupted")):

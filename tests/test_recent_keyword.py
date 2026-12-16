@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from gleaner.fetcher.pages import Pages
-from gleaner.fetcher.recent_keyword import RecentKeyword
+from gleaner.fetcher.execution.pages import Pages
+from gleaner.fetcher.templates.recent_keyword import RecentKeyword
 
 
 END = 1700000000
@@ -87,7 +87,7 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual(candidates["11"][0]["request"], 5)
         self.assertEqual((self.directory / "raw/1.bin").read_bytes(), b"unavailable")
 
-    @patch("gleaner.service._http.time.monotonic", return_value=10.0)
+    @patch("gleaner.service.base.time.monotonic", return_value=10.0)
     def test_transient_retry_keeps_attempt_order_and_continues_other_windows(self, _clock):
         candidates, attempts, windows = self.sample(
             [TimeoutError(), (504, b"late"), page((42, 60)), (502, b"failed")] +

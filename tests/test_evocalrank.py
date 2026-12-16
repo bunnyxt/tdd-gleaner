@@ -1,7 +1,7 @@
 import sqlite3
 import unittest
 
-from gleaner.fetcher.evocalrank import Evocalrank
+from gleaner.fetcher.templates.evocalrank import Evocalrank
 
 
 def ranking(issue, legacy=False, **updates):

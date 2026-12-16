@@ -1,6 +1,6 @@
-"""Shared clients for reading one page, video or ranking at a time."""
+"""Shared services for reading one page, video or ranking at a time."""
 
-from ._http import ApiError
+from .base import ApiError
 from .bilibili import BilibiliService
 from .evocalrank import EvocalrankService
 

@@ -4,7 +4,7 @@ import json
 from importlib.resources import files
 
 from ...util import MAX_AID, parse_aid
-from .._http import Client, InvalidResponse
+from ..base import BaseService, InvalidResponse
 
 
 def _integer(value, minimum=1):
@@ -20,10 +20,12 @@ def _validate_listing(current, size, total, items, requested):
         raise InvalidResponse("invalid_listing")
 
 
-class BilibiliService(Client):
+class BilibiliService(BaseService):
     enveloped = True
     unavailable_codes = {"video_view": {-404, 62002}}
-    paths = json.loads(files(__package__).joinpath("workers").joinpath("routes.json").read_text("utf-8"))
+    paths = json.loads(
+        files(__package__).joinpath("workers").joinpath("shared").joinpath("routes.json").read_text("utf-8")
+    )
 
     def search_video(self, keyword, start, end, page=1):
         """Search one page ordered by publication date within [start, end)."""

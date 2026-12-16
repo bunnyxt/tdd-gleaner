@@ -1,9 +1,9 @@
-"""Fetch a single complete ranking document."""
+"""Fetch a single complete evocalrank issue."""
 
-from ._http import Client, InvalidResponse
+from ..base import BaseService, InvalidResponse
 
 
-class EvocalrankService(Client):
+class EvocalrankService(BaseService):
     paths = {"get_rank": "/data/rank_data/{issue}.json"}
     base_url = "https://www.evocalrank.com"
 

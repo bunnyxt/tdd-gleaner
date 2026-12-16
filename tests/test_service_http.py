@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from gleaner.service import ApiError, BilibiliService, EvocalrankService
-from gleaner.service._http import LIMIT, send
+from gleaner.service.base import LIMIT, send
 
 
 WORKER = {"id": "alpha", "url": "https://alpha.invalid/"}
@@ -112,6 +112,43 @@ class RequestTests(unittest.TestCase):
             self.service().video_tags(23)
         self.assertEqual(caught.exception.reason, "api_error")
 
+    def test_worker_error_headers_control_retry_and_preserve_http_status(self):
+        for status, marker, reason, retry in [
+            (400, "invalid_request", "invalid_request", False),
+            (502, "response_too_large", "too_large", False),
+            (429, "response_too_large", "too_large", False),
+            (504, "timeout", "timeout", True),
+            (502, "upstream_error", "transport_error", True),
+        ]:
+            with self.subTest(status=status, marker=marker), patch("gleaner.service.base.HTTPSConnection") as conn:
+                response = conn.return_value.getresponse.return_value
+                response.status, response.length = status, 0
+                response.read.return_value = b""
+                response.getheader.return_value = marker
+                self.transport.side_effect = send
+                with self.assertRaises(ApiError) as caught:
+                    self.service().video_tags(1)
+                response.getheader.assert_called_with("X-Gleaner-Error")
+                error = caught.exception
+                attempts = 4 if retry else 1
+                self.assertEqual((error.attempts, conn.call_count), (attempts, attempts))
+                self.assertEqual((error.http_status, error.reason, error.detail), (status, reason, "worker_" + marker))
+                self.assertEqual(self.records[-attempts]["retry"], retry)
+                self.assertFalse(self.records[-1]["retry"])
+                self.assertIsNone(self.bodies[-1])
+
+    def test_untrusted_markers_cannot_change_http_handling_or_enter_logs(self):
+        for result in [(502, b"", "private-value"), (502, b"", "timeout"),
+                       (502, b"upstream body", "response_too_large"), (502, b"", None), (502, b"")]:
+            self.transport.side_effect = [result, OK]
+            self.assertEqual(self.service().video_tags(1), [])
+            self.assertEqual(self.records[-2]["outcome"], "http_error")
+            self.assertNotIn("detail", self.records[-2])
+        self.assertNotIn("private-value", json.dumps(self.records))
+        self.transport.side_effect = [(502, b"", "response_too_large"), (200, b'{"ranknum":1,"rank":{}}')]
+        evrank = EvocalrankService(transport=self.transport, sleep=self.sleep)
+        self.assertEqual(evrank.get_rank(1)["ranknum"], 1)
+
     def test_verification_challenge_is_not_a_usable_page_or_a_content_decision(self):
         self.transport.side_effect = [
             (200, b'{"code":0,"v_voucher":"private","data":[]}'),
@@ -130,7 +167,7 @@ class RequestTests(unittest.TestCase):
         workers = [WORKER, {"id": "beta", "url": "https://beta.invalid", "weight": 3}]
         client = self.service(workers=workers)
         self.transport.side_effect = [(503, b""), OK]
-        with patch("gleaner.service._http.random.choices", side_effect=lambda pool, weights: [pool[1]]) as pick:
+        with patch("gleaner.service.base.random.choices", side_effect=lambda pool, weights: [pool[1]]) as pick:
             self.assertEqual(client.video_tags(100), [])
         self.assertEqual(pick.call_count, 2)
         self.assertEqual(pick.call_args.kwargs["weights"], [1, 3])
@@ -181,7 +218,7 @@ class RequestTests(unittest.TestCase):
             self.assertIn("User-Agent", self.transport.call_args.args[1])
 
     def test_transport_reads_one_bounded_get_without_redirects(self):
-        with patch("gleaner.service._http.HTTPSConnection") as connect:
+        with patch("gleaner.service.base.HTTPSConnection") as connect:
             connection = connect.return_value
             response = connection.getresponse.return_value
             response.status = 302
@@ -199,7 +236,7 @@ class RequestTests(unittest.TestCase):
         sock.makefile.return_value = BytesIO(raw)
         response = HTTPResponse(sock)
         response.begin()
-        with patch("gleaner.service._http.HTTPSConnection") as connect:
+        with patch("gleaner.service.base.HTTPSConnection") as connect:
             connect.return_value.getresponse.return_value = response
             self.transport.side_effect = send
             with self.assertRaises(ApiError) as caught:
