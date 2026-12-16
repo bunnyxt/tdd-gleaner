@@ -9,9 +9,17 @@ It writes private files only. Classification and submission are separate work.
 
 Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
 `GLEANER_FETCHER_ROOT` to a private directory outside version control. Under
-that directory, create `fetchers/example-song.yaml`. Each YAML filename stem
-registers one unique ID (lowercase letters, digits and hyphens). A new keyword
-needs its own ID. A schedule or window change can reuse the same state.
+that directory, create `fetchers/recent-keyword_example-song.yaml`. The filename
+without the extension registers a unique instance ID of up to 64 characters.
+
+Use `<template-name>_<parameter-description>` for new instances. Separate the
+two kebab-case parts with a single underscore. The first part must match the
+YAML `template` exactly. Use lowercase letters, digits and single hyphens to
+describe the keyword or author group. Keep the ID stable when changing the
+schedule or lookback windows. A new keyword needs its own ID.
+
+Existing IDs without an underscore still work. Renaming a file starts a new
+instance with separate export state and schedule history.
 
 ```yaml
 template: recent-keyword
@@ -31,7 +39,7 @@ Configuration checks and history queries require no worker access.
 ```sh
 tdd-gl fetcher validate
 tdd-gl fetcher list
-tdd-gl fetcher run example-song
+tdd-gl fetcher run recent-keyword_example-song
 tdd-gl fetcher apply --hours 12 --timezone UTC
 tdd-gl fetcher trial
 ```
@@ -67,7 +75,7 @@ publication or indexing was interrupted. No HTTP delivery is performed.
 
 ```sh
 tdd-gl fetcher status --since 24h
-tdd-gl fetcher history example-song --issues
+tdd-gl fetcher history recent-keyword_example-song --issues
 tdd-gl fetcher show RUN_ID
 tdd-gl fetcher trace 10001
 ```
@@ -81,7 +89,7 @@ across all instances. History never controls whether an instance exports an aid.
 ### Recent uploads from a list of authors
 
 Register a single instance with its own YAML file, for example
-`fetchers/example-authors.yaml`. Use the same commands and worker settings.
+`fetchers/recent-uploader_example-authors.yaml`. Use the same commands and worker settings.
 
 ```yaml
 template: recent-uploader
