@@ -23,6 +23,7 @@ tdd-gleaner = "gleaner.cli:main"
 packages = [
     "gleaner",
     "gleaner.checker",
+    "gleaner.checker.store",
     "gleaner.fetcher",
     "gleaner.fetcher.execution",
     "gleaner.fetcher.instances",

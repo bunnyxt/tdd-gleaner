@@ -88,7 +88,7 @@ def cmd_shadow(args) -> int:
 
 def cmd_start(args) -> int:
     from .api import make_server
-    from .service import Runtime
+    from .runtime import Runtime
 
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
     config = load(args.config)

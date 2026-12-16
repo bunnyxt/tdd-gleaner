@@ -206,7 +206,7 @@ class DatabaseTest(unittest.TestCase):
     def setUp(self):
         import psycopg
         from gleaner.checker.cli import schema_sql
-        from gleaner.checker.service import Runtime
+        from gleaner.checker.runtime import Runtime
 
         suffix = uuid.uuid4().hex[:8]
         self.schema, self.fx = f"gl_{suffix}", f"fx_{suffix}"
