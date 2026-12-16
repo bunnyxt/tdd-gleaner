@@ -181,7 +181,7 @@ class BaseService:
         asked = 0.0  # the wait the upstream asked for before this call's next attempt
         for number in range(1, rule.max_attempts + 1):
             if self._last_finish is not None:
-                wait = max(rule.delay * max(1, number - 1), asked)
+                wait = max(rule.pace if number == 1 else rule.delay * (number - 1), asked)
                 remaining = wait - (time.monotonic() - self._last_finish)
                 if remaining > 0:
                     self._sleep(remaining)

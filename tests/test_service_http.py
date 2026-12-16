@@ -59,6 +59,27 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(len({r["ua_id"] for r in self.records}), 2)
         self.assertNotIn("Example-", json.dumps(self.records))
 
+    def test_pace_spaces_calls_and_delay_spaces_retries(self):
+        self.transport.side_effect = [OK, (429, b"busy"), (429, b"busy"), OK]
+        client = self.service(pace_seconds=0.5, delay_seconds=3)
+        self.assertEqual(client.video_tags(1), [])
+        self.assertEqual(client.video_tags(2), [])
+        waits = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(len(waits), 3)
+        self.assertTrue(waits[0] <= 0.5)  # the second call waits only the pace
+        self.assertTrue(2.9 < waits[1] <= 3)  # first retry: delay
+        self.assertTrue(5.9 < waits[2] <= 6)  # second retry: twice the delay
+
+    def test_pace_defaults_to_the_delay_and_is_validated(self):
+        self.transport.side_effect = [OK, OK]
+        client = self.service(delay_seconds=2)
+        client.video_tags(1)
+        client.video_tags(2)
+        self.assertTrue(1.9 < self.sleep.call_args.args[0] <= 2)
+        for bad in (-1, float("inf"), "1"):
+            with self.subTest(pace=bad), self.assertRaises(ValueError):
+                self.service(pace_seconds=bad)
+
     def test_short_retry_after_is_waited_out_before_the_next_attempt(self):
         self.transport.side_effect = [(429, b"busy", None, "20"), (429, b"busy", None, "soon"), OK]
         self.assertEqual(self.service(delay_seconds=3).video_tags(10), [])
@@ -110,6 +131,7 @@ class RequestTests(unittest.TestCase):
         for result, reason in [
             ((200, b'{"code":-404}'), "unavailable"),
             ((200, b'{"code":62002}'), "unavailable"),
+            ((200, b'{"code":62012}'), "unavailable"),
             ((200, b'{"code":123}'), "api_error"),
             ((200, b'{"code":true}'), "invalid_response"),
             ((200, b'{"code":0,"data":NaN}'), "invalid_response"),

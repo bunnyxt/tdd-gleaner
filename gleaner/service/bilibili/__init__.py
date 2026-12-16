@@ -22,7 +22,8 @@ def _validate_listing(current, size, total, items, requested):
 
 class BilibiliService(BaseService):
     enveloped = True
-    unavailable_codes = {"video_view": {-404, 62002}}
+    # -404 missing, 62002 hidden, 62012 visible only to its uploader.
+    unavailable_codes = {"video_view": {-404, 62002, 62012}}
     paths = json.loads(
         files(__package__).joinpath("workers").joinpath("shared").joinpath("routes.json").read_text("utf-8")
     )

@@ -211,7 +211,10 @@ version control. Relative paths are resolved from the file's directory.
 - The model key comes from `TYPESAFE_API_KEY`, or from a `jev` entry in the
   `credentials` file.
 - `bilibili` is a [shared client configuration](services.md). Each worker
-  thread uses its own client. Set `delay_seconds` to suit the worker pool.
+  thread uses its own client, so the request rate is about two calls per
+  video per thread. `pace_seconds` (the wait between one thread's calls) sets
+  the throughput; `delay_seconds` only spaces retries. Set both to suit the
+  worker pool.
 - `policies` holds exactly `new` (an `include` rule) and `stock` (a `stop`
   rule). An `include` policy passes when both probabilities reach their thresholds.
   A `stop` policy fires when either probability is below its threshold.

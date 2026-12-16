@@ -27,6 +27,7 @@ Replace the synthetic origins and agents below before use.
   "user_agents": ["Example-A/1", "Example-B/1"],
   "timeout_seconds": 20,
   "delay_seconds": 3,
+  "pace_seconds": 3,
   "max_attempts": 4,
   "endpoints": {
     "video_view": {"user_agents": ["Example-View/1", "Example-View/2"], "max_attempts": 2}
@@ -40,8 +41,9 @@ integer weight on each attempt. Weight defaults to 1 and enabled defaults to
 true. No enabled worker is a configuration error. `EvocalrankService` always
 connects directly and rejects worker settings.
 
-The four options below the worker list can also be set per endpoint, using
-the method name as the key. The numbers above show the service defaults.
+The five options below the worker list can also be set per endpoint, using
+the method name as the key. The numbers above show the service defaults;
+`pace_seconds` defaults to `delay_seconds`.
 An endpoint's `user_agents` replaces the top-level list for that endpoint.
 Other endpoints inherit the top-level list. Each endpoint independently
 cycles through its deduplicated, initially shuffled list. If neither level
@@ -84,19 +86,20 @@ and all fields required for model input.
 Invalid input or configuration raises `ValueError` before sending. A failed
 call raises `ApiError` with `call_id`, `endpoint`, `attempts`, `http_status`,
 `api_code`, `reason`, optional `detail` and `retry_after` (seconds from an
-upstream `Retry-After`, or `None`). Only the view codes -404 and
-62002 have reason `unavailable`. A verification challenge has reason
+upstream `Retry-After`, or `None`). Only the view codes -404, 62002
+and 62012 (visible only to the uploader) have reason `unavailable`. A verification challenge has reason
 `verification_required`. Neither case produces a content label.
 
 The client retries transport errors, timeouts, upstream HTTP 408, 412, 429, 500, 502,
 503 and 504, and Bilibili codes -352, -412, -500, -502, -503 and -504.
 Verification challenges, malformed data and other errors end that call.
 `max_attempts` includes the first send. With the defaults the three retries
-wait at least 3, 6 and 9 seconds after the preceding attempt. When a response
+wait at least 3, 6 and 9 seconds after the preceding attempt (`delay_seconds`
+times the retry number). A call's first send waits `pace_seconds` after this
+client's previous send. When a response
 carries `Retry-After` in seconds, the next attempt waits at least that long if
 it is 30 seconds or less; a longer value ends the call at once, and
-`ApiError.retry_after` tells the caller how long to wait. The delay also
-paces consecutive calls on this client. No state is shared between processes.
+`ApiError.retry_after` tells the caller how long to wait. No state is shared between processes.
 
 The default INFO log has one record per attempt with call ID, endpoint,
 attempt number, worker ID, hashed UA ID, UTC times, HTTP status, API code,
