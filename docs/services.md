@@ -1,7 +1,8 @@
 # Shared API services
 
-Keyword and uploader instances use `BilibiliService`. Ranking instances use
-`EvocalrankService`. Both inherit HTTP requests, retries and attempt reporting
+Keyword and uploader instances use [`BilibiliService`](../gleaner/service/bilibili/).
+The evocalrank template uses [`EvocalrankService`](../gleaner/service/evocalrank/).
+Both inherit HTTP requests, retries and attempt reporting
 from [`BaseService`](../gleaner/service/base.py).
 
 Use one synchronous service instance per calling process. Each method reads
@@ -36,7 +37,7 @@ Replace the synthetic origins and agents below before use.
 Worker IDs must be unique. URLs must be HTTPS origins without a path, custom
 port, query or credentials. The client samples enabled workers by positive
 integer weight on each attempt. Weight defaults to 1 and enabled defaults to
-true. No enabled worker is a configuration error. The ranking client always
+true. No enabled worker is a configuration error. `EvocalrankService` always
 connects directly and rejects worker settings.
 
 The four options below the worker list can also be set per endpoint, using
@@ -53,14 +54,16 @@ logger reports the effective worker and agent counts at INFO during startup.
 from gleaner.service import ApiError, BilibiliService, EvocalrankService
 
 bili = BilibiliService.from_file("bilibili.json")
-rank = EvocalrankService()
+evrank = EvocalrankService()
 
 try:
     page = bili.search_video("Example song", start=100, end=200)
+    issue = evrank.get_rank(12)
 except ApiError as error:
     print(error.call_id, error.reason, error.attempts)
 else:
     print(page.get("result", []))
+    print(issue["ranknum"])
 ```
 
 | Method | Success value |

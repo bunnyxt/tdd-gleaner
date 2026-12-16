@@ -1,6 +1,6 @@
-"""Fetch a single complete ranking document."""
+"""Fetch a single complete evocalrank issue."""
 
-from .base import BaseService, InvalidResponse
+from ..base import BaseService, InvalidResponse
 
 
 class EvocalrankService(BaseService):

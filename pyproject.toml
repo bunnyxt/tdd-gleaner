@@ -31,6 +31,7 @@ packages = [
     "gleaner.service.bilibili",
     "gleaner.service.bilibili.workers",
     "gleaner.service.bilibili.workers.shared",
+    "gleaner.service.evocalrank",
 ]
 
 [tool.setuptools.package-data]

@@ -146,8 +146,8 @@ class RequestTests(unittest.TestCase):
             self.assertNotIn("detail", self.records[-2])
         self.assertNotIn("private-value", json.dumps(self.records))
         self.transport.side_effect = [(502, b"", "response_too_large"), (200, b'{"ranknum":1,"rank":{}}')]
-        rank = EvocalrankService(transport=self.transport, sleep=self.sleep)
-        self.assertEqual(rank.get_rank(1)["ranknum"], 1)
+        evrank = EvocalrankService(transport=self.transport, sleep=self.sleep)
+        self.assertEqual(evrank.get_rank(1)["ranknum"], 1)
 
     def test_verification_challenge_is_not_a_usable_page_or_a_content_decision(self):
         self.transport.side_effect = [
