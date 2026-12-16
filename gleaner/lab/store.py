@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
-from .util import sha256_bytes
+from ..util import private_directory, sha256_bytes
 
 DB_NAME = "gleaner.sqlite"
 RAW_DIR = "raw"
@@ -128,13 +128,6 @@ def _append_only_triggers() -> str:
     return "\n".join(statements)
 
 
-def _inside_git_work_tree(path: Path) -> Optional[Path]:
-    for parent in [path, *path.parents]:
-        if (parent / ".git").exists():
-            return parent
-    return None
-
-
 def resolve_data_dir(value: Optional[str], allow_git: bool = False) -> Path:
     """Resolve the data directory from an explicit value or the environment.
 
@@ -145,15 +138,10 @@ def resolve_data_dir(value: Optional[str], allow_git: bool = False) -> Path:
     raw = value or os.environ.get(DATA_DIR_ENV)
     if not raw:
         raise StoreError(f"no data directory given: pass --data-dir or set {DATA_DIR_ENV}")
-    path = Path(raw).expanduser().resolve()
-    if not allow_git:
-        repo = _inside_git_work_tree(path)
-        if repo is not None:
-            raise StoreError(
-                f"refusing to write experiment data inside a Git work tree ({repo}); "
-                "choose a directory outside version control"
-            )
-    return path
+    try:
+        return private_directory(raw, allow_git=allow_git)
+    except ValueError as exc:
+        raise StoreError(str(exc)) from exc
 
 
 class Store:

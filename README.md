@@ -15,8 +15,14 @@ The first milestone is to manually label 50 pilot samples and compare Jev with O
 ## Command line
 
 Install `tdd-gleaner` from a checkout with `python -m pip install .` and run
-`tdd-gl --help`. The `gleaner` and `tdd-gleaner` commands remain available for
-compatibility. During development, you can also run `python -m gleaner`.
+`tdd-gl --help`. The `gleaner` and `tdd-gleaner` aliases and `python -m gleaner`
+accept the same command groups.
+
+- `tdd-gl fetcher --help` lists discovery and scheduling commands.
+- `tdd-gl lab --help` lists experiment storage, annotation and evaluation commands.
+
+When upgrading scripts, insert `lab` before the existing experiment options
+or commands. Existing data directories and environment variables still work.
 
 For discovery, install the optional dependencies
 with `python -m pip install '.[fetcher]'`. After configuring instances, run
@@ -30,10 +36,10 @@ and direct ranking reads. Use the same `tdd-gl fetcher run` command for
 
 ## Experiment store
 
-The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl` commands import candidate aids, acquire titles, descriptions, and tags into immutable input snapshots, export and import human annotations as CSV, and write verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
+The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl lab` commands import candidate aids, acquire titles, descriptions, and tags into immutable input snapshots, export and import human annotations as CSV, and write verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
 
 ```bash
-tdd-gl --data-dir /path/outside/the/repo init
+tdd-gl lab --data-dir /path/outside/the/repo init
 python -m unittest discover -s tests -t .
 ```
 
@@ -41,7 +47,7 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 
 ## Evaluation harness
 
-`tdd-gl` builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
+`tdd-gl lab` builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
 
 ## Documentation
 

@@ -22,10 +22,10 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import __version__
+from .. import __version__
 from .acquire import INPUT_SCHEMA_VERSION, input_sha256
 from .store import DB_NAME, RAW_DIR, SCHEMA_VERSION, Store, StoreError, init_store, open_store
-from .util import Clock, canonical_json, sha256_bytes, sha256_file, utc_now
+from ..util import Clock, canonical_json, sha256_bytes, sha256_file, utc_now
 
 BUNDLE_FORMAT = "gleaner-bundle/1"
 MANIFEST = "manifest.json"

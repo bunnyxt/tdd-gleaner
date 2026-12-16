@@ -25,7 +25,7 @@ from typing import Dict, List, Optional
 
 from .bundle import verify_bundle
 from .store import StoreError
-from .util import Clock, canonical_json, parse_aid, sha256_bytes, utc_now
+from ..util import Clock, canonical_json, parse_aid, sha256_bytes, utc_now
 
 MANIFEST_FORMAT = "gleaner-dataset/1"
 SPLIT_ALGORITHM = "family-sha256-v1"

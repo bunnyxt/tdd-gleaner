@@ -9,6 +9,19 @@ from typing import Any, Callable
 Clock = Callable[[], str]
 
 
+def private_directory(value: str, *, allow_git: bool = False) -> Path:
+    """Keep runtime data outside Git work trees, including through symlinks."""
+    path = Path(value).expanduser().resolve()
+    if not allow_git:
+        for parent in (path, *path.parents):
+            if (parent / ".git").exists():
+                raise ValueError(
+                    f"refusing to write data inside a Git work tree ({parent}); "
+                    "choose a directory outside version control"
+                )
+    return path
+
+
 def utc_now() -> str:
     """Return the current UTC time as an ISO 8601 string with milliseconds."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
