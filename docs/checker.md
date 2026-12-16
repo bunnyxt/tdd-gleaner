@@ -41,7 +41,6 @@ How each submitted aid is handled:
 | Situation | Result |
 |---|---|
 | `mode=new`, the checker already decided this aid | Reuses the last decision (`reused`). No new judgment. |
-| `mode=new`, the aid is already in the collector's video table | `already_collected`. No judgment. |
 | An unfinished job exists for the aid | Attached to it (`coalesced`). |
 | `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
 | `mode=stock` | Queues a job unless the aid was already judged by a stock review. Stock review runs once per aid. |
@@ -99,7 +98,7 @@ Response `202`:
 
 ```json
 {"request_id": 812, "items": 1, "queued": 1, "coalesced": 0, "reused": 0,
- "already_collected": 0, "skipped": 0, "override_cleared": 0}
+ "skipped": 0}
 ```
 
 Processing is asynchronous. Callers do not need to wait or poll.
@@ -128,7 +127,10 @@ A fetcher keeps its own local output and then posts new aids in chunks of at
 most 1,000 with `mode=new`. Build `request_key` from the source, the run and
 the chunk number, and retry a failed post with the same key. A ranking source
 that must be collected posts with `override=force_include`. The fetcher does
-not need to remove known aids. The checker reuses earlier decisions.
+not need to remove aids the checker has already decided, which reuse the
+earlier decision. The checker does not read the collector's tables, so the
+fetcher should leave out aids that are already collected; otherwise they are
+judged as new candidates.
 
 ## Configuration
 
@@ -140,7 +142,6 @@ version control. Relative paths are resolved from the file's directory.
   "database": {"dsn": "host=/run/postgresql dbname=example user=checker"},
   "schema": "tdd_gleaner",
   "message_table": "public.tdd_video_track_message",
-  "video_table": "public.tdd_video",
   "listen": {"host": "127.0.0.1", "port": 8710},
   "bilibili": "bilibili.json",
   "credentials": "credentials.json",
@@ -164,8 +165,6 @@ version control. Relative paths are resolved from the file's directory.
 - `policies` holds exactly `new` (an `include` rule) and `stock` (a `stop`
   rule). An `include` policy passes when both probabilities reach their thresholds.
   A `stop` policy fires when either probability is below its threshold.
-- `video_table` is read only, for `already_collected`. Set it to `null` to
-  disable that check.
 - Changing a policy's thresholds or the question file registers a new policy
   or checker row. Earlier decisions keep pointing at the versions they used.
 
@@ -179,8 +178,8 @@ and `emission`. `job`, `emission_queue` and
 archive.
 
 The checker's role needs ownership of its schema, `INSERT (aid, action,
-decision_id)` and `SELECT` on the message table, and `SELECT` on the aid and
-`aid` column of the video table. Raw Bilibili responses are not stored. The exact model input is.
+decision_id)` and `SELECT` on the message table. It reads no other collector
+table. Raw Bilibili responses are not stored. The exact model input is.
 
 ## Tests
 

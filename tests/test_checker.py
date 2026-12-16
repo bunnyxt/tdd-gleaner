@@ -207,7 +207,6 @@ class DatabaseTest(unittest.TestCase):
         self.admin = psycopg.connect(TEST_DSN, autocommit=True)
         self.admin.execute(schema_sql(self.schema))
         self.admin.execute(f"CREATE SCHEMA {self.fx}")
-        self.admin.execute(f"CREATE TABLE {self.fx}.tdd_video (aid bigint PRIMARY KEY, tid integer)")
         self.admin.execute(
             f"CREATE TABLE {self.fx}.tdd_video_track_message (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
             " aid bigint NOT NULL, action text NOT NULL CHECK (action IN ('include', 'untrack')),"
@@ -215,7 +214,7 @@ class DatabaseTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = load(write_config(
             self.tmp.name, schema=self.schema, database={"dsn": TEST_DSN},
-            message_table=f"{self.fx}.tdd_video_track_message", video_table=f"{self.fx}.tdd_video"))
+            message_table=f"{self.fx}.tdd_video_track_message"))
         self.videos, self.probabilities = {}, {}
         self.runtime = Runtime(self.config, "test-key", emit=True, threads=1,
                                service_config={"workers": [{"id": "w", "url": "https://w.invalid"}]},
@@ -294,15 +293,8 @@ class DatabaseTest(unittest.TestCase):
             self.submit("k", [21], tag="other")
         self.assertEqual(self.q("SELECT count(*) FROM job")[0][0], 1)
 
-    def test_already_collected_is_not_judged(self):
-        self.admin.execute(f"INSERT INTO {self.fx}.tdd_video VALUES (31, 30)")
-        _, result = self.submit("k", [31])
-        self.assertEqual(result["already_collected"], 1)
-        self.assertFalse(self.runtime.work_once(self.service, self.log))
-
     def test_stock_stop_once_then_force_include(self):
         for aid, voice, work in ((41, 0.05, 0.9), (42, 0.9, 0.9), (43, 0.5, 0.01)):
-            self.admin.execute(f"INSERT INTO {self.fx}.tdd_video VALUES ({aid}, 30)")
             self.video(aid, voice, work)
         self.submit("stock:1", [41, 42, 43], mode="stock")
         self.drain()
@@ -310,7 +302,7 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.messages(), [(41, "untrack"), (43, "untrack")])
         _, again = self.submit("stock:2", [41, 42, 43], mode="stock")
         self.assertEqual(again["skipped"], 3)  # judged once
-        # An administrator restores 41, even though it is already collected.
+        # An administrator restores 41.
         self.videos[41] = api_error("video_view", "timeout")  # a failed fetch does not block force_include
         _, forced = self.submit("admin:1", [41], override="force_include", source="admin")
         self.assertEqual(forced["queued"], 1)

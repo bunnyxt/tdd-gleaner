@@ -84,10 +84,6 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             " WHERE aid = ANY(%s) ORDER BY aid FOR UPDATE", (aids,))}
         open_jobs = {r[0]: r[1] for r in conn.execute(
             "SELECT aid, id FROM job WHERE aid = ANY(%s) AND status <> 'done' ORDER BY aid FOR UPDATE", (aids,))}
-        collected = set()
-        if mode == "new" and override is None and ctx.config.video_table:
-            collected = {r[0] for r in conn.execute(
-                f"SELECT aid FROM {ctx.config.video_table} WHERE aid = ANY(%s)", (aids,))}
 
         plan: List[Tuple[int, dict, str, Optional[int], Optional[int]]] = []  # aid, meta, disposition, job, decision
         new_jobs: List[int] = []
@@ -110,8 +106,6 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                 plan.append((aid, meta, "coalesced", job, None))
             elif mode == "new" and last_decision is not None:
                 plan.append((aid, meta, "reused", None, last_decision))
-            elif mode == "new" and aid in collected:
-                plan.append((aid, meta, "already_collected", None, None))
             elif mode == "stock" and stock_judged is not None:
                 plan.append((aid, meta, "skipped", None, last_decision))
             else:
@@ -127,7 +121,7 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                     (kind, override, policy_id,
                      new_jobs)).fetchall():
                 created[aid] = job_id
-        counts = {"queued": 0, "coalesced": 0, "reused": 0, "already_collected": 0, "skipped": 0}
+        counts = {"queued": 0, "coalesced": 0, "reused": 0, "skipped": 0}
         rows = []
         for aid, meta, disposition, job, decision in plan:
             counts[disposition] += 1

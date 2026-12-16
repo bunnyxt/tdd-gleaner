@@ -117,7 +117,7 @@ CREATE TABLE request_item (
     aid bigint NOT NULL,
     metadata jsonb NOT NULL DEFAULT '{}',
     disposition text NOT NULL CHECK (disposition IN
-        ('queued', 'coalesced', 'reused', 'already_collected', 'skipped')),
+        ('queued', 'coalesced', 'reused', 'skipped')),
     job_id bigint REFERENCES job (id),
     decision_id bigint,
     PRIMARY KEY (request_id, aid)
