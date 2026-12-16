@@ -8,7 +8,7 @@ tdd-gleaner is the video discovery, inclusion, and recheck project for [TianDian
 
 ## Current stage
 
-The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) runs one independent fetcher per keyword, uploader list or set of ranking issues and writes private candidate files. The inclusion service is still planned.
+The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) runs one independent fetcher per keyword, uploader list or set of ranking issues and writes private candidate files. The [checker service](docs/checker.md) judges submitted videos, keeps a permanent decision archive in PostgreSQL and writes include or untrack messages for the collector.
 
 The first milestone is to manually label 50 pilot samples and compare Jev with OpenAI Decisions using the same titles, descriptions, and tags. Record classification errors, cost, latency, and failures, then expand the evaluation dataset.
 
@@ -20,6 +20,7 @@ accept the same command groups.
 
 - `tdd-gl fetcher --help` lists discovery and scheduling commands.
 - `tdd-gl lab --help` lists experiment storage, annotation and evaluation commands.
+- `tdd-gl checker --help` lists the checker service commands.
 
 When upgrading scripts, insert `lab` before the existing experiment options
 or commands. Existing data directories and environment variables still work.
@@ -33,6 +34,10 @@ The [shared API clients](docs/services.md) provide single-page Bilibili requests
 and direct ranking reads. Use the same `tdd-gl fetcher run` command for
 [publication windows](docs/discovery.md#publication-windows) and
 [explicit ranking issues](docs/discovery.md#ranking-issues).
+
+For the checker, install `python -m pip install '.[checker]'`. Use
+`tdd-gl checker shadow <aid>` to inspect one video without side effects, and
+`tdd-gl checker start` to run the service. See the [checker guide](docs/checker.md).
 
 ## Experiment store
 
@@ -53,6 +58,7 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 
 - [Inclusion and annotation criteria (Chinese)](docs/criteria.md)
 - [Dataset and evaluation plan (Chinese)](docs/evaluation.md)
+- [Checker service](docs/checker.md)
 - [Experiment store](docs/experiment-store.md)
 - [Evaluation harness](docs/evaluation-harness.md)
 - [Synthetic sample format](examples/sample.json) and [synthetic acquisition fixtures](examples/synthetic/)
@@ -64,4 +70,4 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 - Persistent administrator overrides for inclusion or exclusion take precedence over automated decisions.
 - Ongoing collection for newly included videos requires frequency controls and filtering by tracking status.
 
-Interfaces, request metadata, storage, and deployment remain to be designed. The evaluation sample format is not the final service interface.
+The checker's request interface and storage are described in the [checker guide](docs/checker.md). Deployment, the gateway in front of it and the fetcher hand-off remain to be done. The evaluation sample format is not the service interface.

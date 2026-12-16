@@ -1,0 +1,57 @@
+"""Read-only views: request progress, a video's archive, statistics."""
+
+from typing import Any, Dict, Optional
+
+
+def _rows(conn, query, params):
+    cur = conn.execute(query, params)
+    names = [c.name for c in cur.description]
+    return [{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in zip(names, row)} for row in cur]
+
+
+def request_view(conn, request_id: int, limit: int = 100, offset: int = 0) -> Optional[Dict[str, Any]]:
+    head = _rows(conn, "SELECT id, request_key, source, mode, override, tag, metadata, item_count, result,"
+                       " received_at FROM request WHERE id = %s", (request_id,))
+    if not head:
+        return None
+    progress = dict(conn.execute(
+        "SELECT coalesce(j.status, 'none'), count(*) FROM request_item i LEFT JOIN job j ON j.id = i.job_id"
+        " WHERE i.request_id = %s GROUP BY 1", (request_id,)).fetchall())
+    items = _rows(conn,
+                  "SELECT i.aid, i.disposition, i.metadata, i.job_id, j.status AS job_status,"
+                  " coalesce(i.decision_id, j.decision_id) AS decision_id, d.action, d.reason"
+                  " FROM request_item i LEFT JOIN job j ON j.id = i.job_id"
+                  " LEFT JOIN decision d ON d.id = coalesce(i.decision_id, j.decision_id)"
+                  " WHERE i.request_id = %s ORDER BY i.aid LIMIT %s OFFSET %s", (request_id, limit, offset))
+    return {**head[0], "jobs": progress, "items": items}
+
+
+def video_view(conn, aid: int) -> Dict[str, Any]:
+    state = _rows(conn, "SELECT * FROM video_state WHERE aid = %s", (aid,))
+    return {
+        "aid": aid,
+        "state": state[0] if state else None,
+        "requests": _rows(conn, "SELECT r.id, r.request_key, r.source, r.mode, r.override, r.received_at,"
+                                " i.disposition, i.metadata FROM request_item i JOIN request r ON r.id = i.request_id"
+                                " WHERE i.aid = %s ORDER BY r.id", (aid,)),
+        "overrides": _rows(conn, "SELECT * FROM override_event WHERE aid = %s ORDER BY id", (aid,)),
+        "snapshots": _rows(conn, "SELECT id, status, input_text, view_outcome, tags_outcome, attempts, worker_ids,"
+                                 " error, fetched_at FROM snapshot WHERE aid = %s ORDER BY id", (aid,)),
+        "judgments": _rows(conn, "SELECT j.id, j.snapshot_id, c.name AS checker, j.status, j.p_uses_voicebank,"
+                                 " j.p_is_vocal_work, j.returned_model, j.cost_usd, j.error, j.created_at"
+                                 " FROM judgment j JOIN snapshot s ON s.id = j.snapshot_id"
+                                 " JOIN checker c ON c.id = j.checker_id WHERE s.aid = %s ORDER BY j.id", (aid,)),
+        "decisions": _rows(conn, "SELECT d.id, d.action, d.reason, d.job_id, p.name AS policy,"
+                                 " d.judgment_id, d.created_at, e.emitted_at FROM decision d"
+                                 " LEFT JOIN policy p ON p.id = d.policy_id"
+                                 " LEFT JOIN emission e ON e.decision_id = d.id WHERE d.aid = %s ORDER BY d.id", (aid,)),
+    }
+
+
+def stats(conn) -> Dict[str, Any]:
+    jobs = dict(conn.execute("SELECT status, count(*) FROM job GROUP BY status").fetchall())
+    ready = conn.execute("SELECT count(*) FROM job WHERE status = 'pending' AND not_before <= now()").fetchone()[0]
+    queue = conn.execute("SELECT count(*) FROM emission_queue").fetchone()[0]
+    cost = conn.execute("SELECT count(*), coalesce(sum(cost_usd), 0) FROM judgment").fetchone()
+    return {"jobs": jobs, "jobs_ready": ready, "emission_queue": queue,
+            "judgments": cost[0], "judgment_cost_usd": float(cost[1])}

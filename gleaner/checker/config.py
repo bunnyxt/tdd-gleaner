@@ -1,0 +1,219 @@
+"""Private checker configuration: one JSON file outside version control.
+
+Relative paths are resolved against the configuration file's directory.
+Secrets never live in this file: the database password comes from libpq
+(for example a password file) and the model key from the environment or a
+separate credentials file.
+"""
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from ..util import canonical_json, sha256_bytes
+
+CONFIG_ENV = "GLEANER_CHECKER_CONFIG"
+DSN_ENV = "GLEANER_CHECKER_DSN"
+FLAGS = ("uses_voicebank", "is_vocal_work")
+_QUALIFIED = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Policy:
+    """Turns the two probabilities into a verdict.
+
+    ``include`` rules pass when both probabilities reach their floors.
+    ``stop`` rules fire when either probability is below its ceiling.
+    """
+
+    name: str
+    type: str
+    thresholds: Dict[str, float]
+
+    @property
+    def rule(self) -> Dict[str, Any]:
+        return {"type": self.type, **self.thresholds}
+
+    @property
+    def rule_sha256(self) -> str:
+        return sha256_bytes(canonical_json(self.rule).encode("utf-8"))
+
+    def verdict(self, probabilities: Dict[str, float]) -> bool:
+        if self.type == "include":
+            return all(probabilities[f] >= self.thresholds[f] for f in FLAGS)
+        return any(probabilities[f] < self.thresholds[f] for f in FLAGS)
+
+
+@dataclass(frozen=True)
+class CheckerSpec:
+    name: str
+    provider: str
+    model: str
+    questions: Dict[str, str]
+    questions_sha256: str
+    timeout: float
+    max_attempts: int
+    input_schema: str = "v1"
+
+
+@dataclass
+class Config:
+    path: Path
+    dsn: Optional[str]
+    schema: str
+    message_table: str
+    listen_host: str
+    listen_port: int
+    bilibili: Path
+    credentials: Optional[Path]
+    checker: CheckerSpec
+    policies: Dict[str, Policy]
+    threads: int = 16
+    lease_seconds: int = 300
+    max_tries: int = 5
+    retry_delay_seconds: float = 60.0
+    max_model_calls: Optional[int] = None
+    max_cost_usd: Optional[float] = None
+    failure_window: int = 500
+    max_failure_rate: float = 0.02
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+
+def _require(data, key, kind, where):
+    value = data.get(key)
+    if not isinstance(value, kind) or isinstance(value, bool) and kind is not bool:
+        raise ConfigError(f"{where}{key}: expected {getattr(kind, '__name__', kind)}")
+    return value
+
+
+def _table(value, where) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _QUALIFIED.fullmatch(value):
+        raise ConfigError(f"{where}: expected a schema-qualified lowercase table name")
+    return value
+
+
+def _policy(name_hint, raw) -> Policy:
+    where = f"policies.{name_hint}."
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: expected an object")
+    name = _require(raw, "name", str, where)
+    kind = raw.get("type")
+    if kind not in ("include", "stop"):
+        raise ConfigError(f"{where}type: expected 'include' or 'stop'")
+    thresholds = {}
+    for flag in FLAGS:
+        value = raw.get(flag)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise ConfigError(f"{where}{flag}: expected a threshold in [0, 1]")
+        thresholds[flag] = float(value)
+    if set(raw) - {"name", "type", *FLAGS}:
+        raise ConfigError(f"{where}: unknown keys")
+    return Policy(name, kind, thresholds)
+
+
+def load_questions(path: Path) -> Dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ConfigError("cannot read the questions file") from None
+    questions = data.get("questions") if isinstance(data, dict) else None
+    if not isinstance(questions, dict) or set(questions) != set(FLAGS) or not all(
+            isinstance(v, str) and v for v in questions.values()):
+        raise ConfigError(f"questions file must define exactly {', '.join(FLAGS)}")
+    return {flag: questions[flag] for flag in FLAGS}
+
+
+def load(path=None) -> Config:
+    raw_path = path or os.environ.get(CONFIG_ENV)
+    if not raw_path:
+        raise ConfigError(f"pass --config or set {CONFIG_ENV}")
+    path = Path(raw_path).expanduser().resolve()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ConfigError("cannot read the checker configuration") from None
+    if not isinstance(data, dict):
+        raise ConfigError("checker configuration must be a JSON object")
+    base = path.parent
+
+    def resolve(value):
+        return (base / Path(value).expanduser()).resolve()
+
+    schema = data.get("schema", "tdd_gleaner")
+    if not isinstance(schema, str) or not schema or len(schema) > 63 or '"' in schema:
+        raise ConfigError("schema: expected a non-empty name without double quotes")
+
+    db = data.get("database", {})
+    if not isinstance(db, dict) or set(db) - {"dsn"}:
+        raise ConfigError("database: expected an object with an optional 'dsn'")
+    dsn = os.environ.get(DSN_ENV) or db.get("dsn")
+
+    listen = data.get("listen", {})
+    host = listen.get("host", "127.0.0.1")
+    port = listen.get("port", 8710)
+    if not isinstance(host, str) or isinstance(port, bool) or not isinstance(port, int) or not 0 <= port < 65536:
+        raise ConfigError("listen: expected host and port")
+
+    c = data.get("checker")
+    if not isinstance(c, dict):
+        raise ConfigError("checker: expected an object")
+    provider = c.get("provider", "jev")
+    if provider != "jev":
+        raise ConfigError("checker.provider: only 'jev' is supported")
+    questions_path = resolve(_require(c, "questions", str, "checker."))
+    questions = load_questions(questions_path)
+    spec = CheckerSpec(
+        name=_require(c, "name", str, "checker."),
+        provider=provider,
+        model=_require(c, "model", str, "checker."),
+        questions=questions,
+        questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")),
+        timeout=float(c.get("timeout_seconds", 30)),
+        max_attempts=int(c.get("max_attempts", 4)),
+    )
+
+    policies_raw = data.get("policies")
+    if not isinstance(policies_raw, dict) or set(policies_raw) != {"new", "stock"}:
+        raise ConfigError("policies: expected exactly 'new' and 'stock'")
+    policies = {key: _policy(key, value) for key, value in policies_raw.items()}
+    if policies["new"].type != "include" or policies["stock"].type != "stop":
+        raise ConfigError("policies: 'new' must be an include rule and 'stock' a stop rule")
+    names = [p.name for p in policies.values()]
+    if len(names) != len(set(names)):
+        raise ConfigError("policies: names must be unique")
+
+    workers = data.get("workers", {})
+    guards = data.get("guards", {})
+    credentials = data.get("credentials")
+    cfg = Config(
+        path=path,
+        dsn=dsn,
+        schema=schema,
+        message_table=_table(data.get("message_table", "public.tdd_video_track_message"), "message_table"),
+        listen_host=host,
+        listen_port=port,
+        bilibili=resolve(_require(data, "bilibili", str, "")),
+        credentials=resolve(credentials) if credentials else None,
+        checker=spec,
+        policies=policies,
+        threads=int(workers.get("threads", 16)),
+        lease_seconds=int(workers.get("lease_seconds", 300)),
+        max_tries=int(workers.get("max_tries", 5)),
+        retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
+        max_model_calls=guards.get("max_model_calls"),
+        max_cost_usd=guards.get("max_cost_usd"),
+        failure_window=int(guards.get("failure_window", 500)),
+        max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
+    )
+    if cfg.threads < 1 or cfg.max_tries < 1 or cfg.lease_seconds < 10:
+        raise ConfigError("workers: threads and max_tries must be positive, lease_seconds at least 10")
+    return cfg

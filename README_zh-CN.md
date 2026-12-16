@@ -8,7 +8,7 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 ## 当前阶段
 
-项目处于评测阶段，目前有收录规则、评测计划、虚构示例，用于构建评测数据集的离线实验资料库，以及用于比较模型的评测工具。评测工具只用虚构响应测试过，尚未进行真实模型评测。[候选发现命令](docs/discovery.md) 为每个关键词、每份 UP 主名单或每组榜单期号独立运行一个 fetcher，输出私有候选文件。收录服务尚未实现。
+项目处于评测阶段，目前有收录规则、评测计划、虚构示例，用于构建评测数据集的离线实验资料库，以及用于比较模型的评测工具。评测工具只用虚构响应测试过，尚未进行真实模型评测。[候选发现命令](docs/discovery.md) 为每个关键词、每份 UP 主名单或每组榜单期号独立运行一个 fetcher，输出私有候选文件。[checker 服务](docs/checker.md)判断提交的视频，在 PostgreSQL 里永久留档每次 decision，并为采集端写入 include 或 untrack 消息。
 
 第一个里程碑是人工试标 50 条样本，并用相同的标题、简介和标签比较 Jev 与 OpenAI Decisions，记录分类错误、费用、延迟和失败情况，随后扩充评测数据集。
 
@@ -19,6 +19,7 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 - 用 `tdd-gl fetcher --help` 查看候选发现和调度命令。
 - 用 `tdd-gl lab --help` 查看实验资料库、标注和评测命令。
+- 用 `tdd-gl checker --help` 查看 checker 服务命令。
 
 升级已有脚本时，在原有实验选项或命令前加上 `lab`。已有数据目录和环境变量继续有效。
 
@@ -27,6 +28,9 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 了解限时运行、实例独立状态和调度记录。候选仅写入本地文件。
 
 [共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[按指定期号读取榜单](docs/discovery.md#ranking-issues)。
+
+checker 需要用 `python -m pip install '.[checker]'` 安装可选依赖。用
+`tdd-gl checker shadow <aid>` 试跑单个视频（不产生任何效果），用 `tdd-gl checker start` 运行服务。参阅 [checker 指南（英文）](docs/checker.md)。
 
 ## 实验资料库
 
@@ -47,6 +51,7 @@ python -m unittest discover -s tests -t .
 
 - [收录与标注规则](docs/criteria.md)
 - [数据集与评测计划](docs/evaluation.md)
+- [checker 服务（英文）](docs/checker.md)
 - [实验资料库（英文）](docs/experiment-store.md)
 - [评测工具（英文）](docs/evaluation-harness.md)
 - [虚构样本格式](examples/sample.json)与[虚构资料获取样例](examples/synthetic/)
@@ -58,4 +63,4 @@ python -m unittest discover -s tests -t .
 - 管理员设置的持久强制收录或排除优先于自动判断。
 - 新收录视频的持续采集，以频率控制和按追踪状态过滤为前提。
 
-接口、请求 metadata、存储和部署方式尚待设计。评测样本格式不是最终的服务接口。
+checker 的请求接口和存储见 [checker 指南（英文）](docs/checker.md)。部署、前置 gateway 和 fetcher 交接尚未完成。评测样本格式不是服务接口。

@@ -1,0 +1,511 @@
+"""Checker service tests.
+
+Unit tests always run. Database tests need a disposable PostgreSQL database:
+set GLEANER_CHECKER_TEST_DSN (for example ``host=/tmp dbname=scratch``). Each
+test creates its own schemas and drops them afterwards. No test contacts the
+network.
+"""
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.request
+import uuid
+from pathlib import Path
+
+from gleaner.checker import decide as d
+from gleaner.checker.config import ConfigError, Policy, load
+from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, RateLimited, fetch_snapshot, judge
+from gleaner.lab.providers import HttpResult
+from gleaner.service import ApiError
+
+TEST_DSN = os.environ.get("GLEANER_CHECKER_TEST_DSN")
+try:
+    import psycopg  # noqa: F401  (the checker extra)
+    HAVE_PSYCOPG = True
+except ImportError:
+    HAVE_PSYCOPG = False
+NEW = Policy("include-new", "include", {"uses_voicebank": 0.25, "is_vocal_work": 0.25})
+STOP = Policy("stock-stop", "stop", {"uses_voicebank": 0.10, "is_vocal_work": 0.05})
+QUESTIONS = {"questions": {"uses_voicebank": "Q1?", "is_vocal_work": "Q2?"}}
+
+
+def api_error(endpoint, outcome, http_status=200, api_code=None):
+    return ApiError({"call_id": "x", "endpoint": endpoint, "attempt": 1, "outcome": outcome,
+                     "http_status": http_status, "api_code": api_code})
+
+
+class FakeService:
+    """Stands in for BilibiliService. ``videos`` maps aid to title or an ApiError."""
+
+    def __init__(self, videos, log):
+        self.videos, self.log, self.calls = videos, log, 0
+
+    def _attempt(self, endpoint):
+        self.calls += 1
+        self.log({"worker_id": "fake", "endpoint": endpoint}, b"")
+
+    def video_view(self, aid):
+        self._attempt("video_view")
+        value = self.videos[aid]
+        if isinstance(value, ApiError):
+            raise value
+        return {"aid": aid, "title": value, "desc": "d"}
+
+    def video_tags(self, aid):
+        self._attempt("video_tags")
+        return [{"tag_name": "t"}]
+
+
+def model_transport(probabilities):
+    """Answers with probabilities chosen by the title inside the input."""
+
+    def transport(url, headers, body, timeout):
+        request = json.loads(body)
+        title = json.loads(request["state"])["title"]
+        voice, work = probabilities[title]
+        data = {"model": "jev-test", "usage": {"input_tokens": 100},
+                "answers": {"uses_voicebank": {"type": "noul", "noul": voice},
+                            "is_vocal_work": {"type": "noul", "noul": work}}}
+        return HttpResult(200, json.dumps(data).encode(), {})
+
+    return transport
+
+
+class DecideTest(unittest.TestCase):
+    def test_new_candidates(self):
+        good, bad = {"uses_voicebank": 0.9, "is_vocal_work": 0.3}, {"uses_voicebank": 0.9, "is_vocal_work": 0.2}
+        self.assertEqual(d.decide("new", None, d.State(), "ok", "ok", good, NEW), ("include", "policy_include"))
+        self.assertEqual(d.decide("new", None, d.State(), "ok", "ok", bad, NEW), ("none", "policy_reject"))
+        self.assertEqual(d.decide("new", None, d.State(None, "untrack"), "ok", "ok", good, NEW),
+                         ("none", "already_untracked"))
+        for value in ("force_include", "force_exclude"):  # the override job decides
+            self.assertEqual(d.decide("new", None, d.State(value), "ok", "ok", good, NEW), ("none", "override_blocks"))
+        self.assertEqual(d.decide("new", None, d.State(), "unavailable", None, None, NEW), ("none", "unavailable"))
+        self.assertEqual(d.decide("new", None, d.State(), "failed", None, None, NEW), ("none", "fetch_failed"))
+        self.assertEqual(d.decide("new", None, d.State(), "ok", "timeout", {}, NEW), ("none", "judge_failed"))
+
+    def test_stock_rule_s1(self):
+        self.assertEqual(d.decide("stock", None, d.State(), "ok", "ok",
+                                  {"uses_voicebank": 0.09, "is_vocal_work": 0.9}, STOP), ("untrack", "policy_stop"))
+        self.assertEqual(d.decide("stock", None, d.State(), "ok", "ok",
+                                  {"uses_voicebank": 0.5, "is_vocal_work": 0.049}, STOP), ("untrack", "policy_stop"))
+        self.assertEqual(d.decide("stock", None, d.State(), "ok", "ok",
+                                  {"uses_voicebank": 0.10, "is_vocal_work": 0.05}, STOP), ("none", "policy_keep"))
+        for value in ("force_include", "force_exclude"):
+            self.assertEqual(d.decide("stock", None, d.State(value), "ok", "ok",
+                                      {"uses_voicebank": 0.0, "is_vocal_work": 0.0}, STOP), ("none", "override_blocks"))
+
+    def test_override_ignores_failures(self):
+        self.assertEqual(d.decide("override", "force_include", d.State(None, "include"), "failed", None, None, NEW),
+                         ("include", "force_include"))
+        self.assertEqual(d.decide("override", "force_exclude", d.State(), "ok", "ok", {}, NEW),
+                         ("untrack", "force_exclude"))
+
+
+
+class PipelineTest(unittest.TestCase):
+    def test_snapshot_states(self):
+        log = AttemptLog()
+        service = FakeService({1: "title", 2: api_error("video_view", "unavailable", api_code=-404),
+                               3: api_error("video_view", "http_error", 412), 4: api_error("video_view", "timeout")},
+                              log)
+        ok = fetch_snapshot(service, log, 1)
+        self.assertEqual((ok.status, ok.attempts, ok.worker_ids), ("ok", 2, ["fake"]))
+        self.assertEqual(json.loads(ok.input_text), {"title": "title", "desc": "d", "tags": ["t"]})
+        self.assertEqual(fetch_snapshot(service, log, 2).status, "unavailable")
+        with self.assertRaises(RateLimited):
+            fetch_snapshot(service, log, 3)
+        failed = fetch_snapshot(service, log, 4)
+        self.assertEqual((failed.status, failed.transient), ("failed", True))
+
+    def test_judge_retries_transient_errors(self):
+        calls = []
+
+        def flaky(url, headers, body, timeout):
+            calls.append(1)
+            if len(calls) == 1:
+                return HttpResult(503, b"busy", {})
+            return model_transport({"a": (0.5, 0.6)})(url, headers, body, timeout)
+
+        spec = _spec()
+        j = judge(spec, "k", json.dumps({"title": "a", "desc": "", "tags": []}), transport=flaky, sleep=lambda s: None)
+        self.assertEqual((j.status, j.attempts, j.probabilities), ("ok", 2, {"uses_voicebank": 0.5, "is_vocal_work": 0.6}))
+        self.assertAlmostEqual(j.cost_usd, 100 * 0.042 / 1e6)
+
+    def test_budget_counts_every_attempt(self):
+        calls, allowed = [], [1]
+
+        def busy(url, headers, body, timeout):
+            calls.append(1)
+            return HttpResult(503, b"busy", {})
+
+        def allow():
+            if allowed[0] <= 0:
+                return False
+            allowed[0] -= 1
+            return True
+
+        with self.assertRaises(BudgetExhausted):
+            judge(_spec(), "k", "{}", transport=busy, sleep=lambda s: None, allow_call=allow)
+        self.assertEqual(len(calls), 1)  # the retry was refused, not sent
+
+
+def _spec():
+    from gleaner.checker.config import CheckerSpec
+    return CheckerSpec("test", "jev", "jev-1.14.0", QUESTIONS["questions"], "x", 5.0, 3)
+
+
+def write_config(directory, **overrides):
+    directory = Path(directory)
+    (directory / "questions.json").write_text(json.dumps(QUESTIONS))
+    (directory / "bilibili.json").write_text(json.dumps({"workers": [{"id": "w", "url": "https://w.invalid"}]}))
+    data = {"bilibili": "bilibili.json",
+            "checker": {"name": "jev-1.14.0/test", "model": "jev-1.14.0", "questions": "questions.json"},
+            "policies": {"new": {"name": "include-new-0.25", "type": "include", "uses_voicebank": 0.25, "is_vocal_work": 0.25},
+                         "stock": {"name": "stock-stop-s1", "type": "stop", "uses_voicebank": 0.10, "is_vocal_work": 0.05}},
+            "workers": {"threads": 1, "max_tries": 2, "retry_delay_seconds": 0}}
+    data.update(overrides)
+    (directory / "checker.json").write_text(json.dumps(data))
+    return directory / "checker.json"
+
+
+class ConfigTest(unittest.TestCase):
+    def test_load_and_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load(write_config(tmp))
+            self.assertEqual((cfg.schema, cfg.message_table, cfg.threads), ("tdd_gleaner", "public.tdd_video_track_message", 1))
+            with self.assertRaises(ConfigError):
+                load(write_config(tmp, message_table="tdd_video_track_message"))
+            with self.assertRaises(ConfigError):
+                load(write_config(tmp, policies={"new": {"name": "x", "type": "stop", "uses_voicebank": 0.1,
+                                                         "is_vocal_work": 0.1},
+                                                 "stock": {"name": "y", "type": "stop", "uses_voicebank": 0.1,
+                                                           "is_vocal_work": 0.1}}))
+
+
+@unittest.skipUnless(HAVE_PSYCOPG, "install the checker extra")
+class RequestValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = load(write_config(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rules(self):
+        from gleaner.checker.store import RequestError, normalize_request
+        base = {"request_key": "k", "source": "s", "items": [{"aid": 5}, {"aid": "5", "metadata": {"x": 1}}, {"aid": 3}]}
+        req = normalize_request(base)
+        self.assertEqual([i["aid"] for i in req["items"]], [5, 3])
+        self.assertEqual(req["mode"], "new")
+        self.assertIsNone(req["tag"])
+        for tag in ("stock-2026-12", "recheck:q-v5", "a", "x" * 100):
+            self.assertEqual(normalize_request(dict(base, tag=tag))["tag"], tag)
+        bad = [dict(base, tag=t) for t in ("", "Stock", "-x", "a b", "x" * 101, 5)] + [dict(base, mode="stock", override="force_include"), dict(base, batch="b"),
+               dict(base, items=[]), dict(base, items=[{"aid": 0}]), dict(base, extra=1),
+               dict(base, policy="stock-stop-s1"), dict(base, note="x"), dict(base, override="auto"),
+               dict(base, mode="recheck"), dict(base, items=[{"aid": 1}] * 1001)]
+        for body in bad:
+            with self.assertRaises(RequestError):
+                normalize_request(body)
+
+
+def schema_sql(schema: str) -> str:
+    """The checker DDL, with the schema name swapped for a test schema."""
+    body = (Path(__file__).resolve().parents[1] / "gleaner" / "checker" / "schema.sql").read_text("utf-8")
+    line = "SET LOCAL search_path TO tdd_gleaner;"
+    assert body.count(line) == 1
+    return body.replace(line, f"CREATE SCHEMA {schema};\nSET LOCAL search_path TO {schema};")
+
+
+@unittest.skipUnless(TEST_DSN and HAVE_PSYCOPG, "set GLEANER_CHECKER_TEST_DSN to a disposable PostgreSQL database")
+class DatabaseTest(unittest.TestCase):
+    def setUp(self):
+        import psycopg
+        from gleaner.checker.runtime import Runtime
+
+        suffix = uuid.uuid4().hex[:8]
+        self.schema, self.fx = f"gl_{suffix}", f"fx_{suffix}"
+        self.admin = psycopg.connect(TEST_DSN, autocommit=True)
+        self.admin.execute(schema_sql(self.schema))
+        self.admin.execute(f"CREATE SCHEMA {self.fx}")
+        self.admin.execute(
+            f"CREATE TABLE {self.fx}.tdd_video_track_message (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
+            " aid bigint NOT NULL, action text NOT NULL CHECK (action IN ('include', 'untrack')),"
+            " created_at timestamptz NOT NULL DEFAULT now(), decision_id bigint)")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = load(write_config(
+            self.tmp.name, schema=self.schema, database={"dsn": TEST_DSN},
+            message_table=f"{self.fx}.tdd_video_track_message"))
+        self.videos, self.probabilities = {}, {}
+        self.runtime = Runtime(self.config, "test-key", emit=True, threads=1,
+                               service_config={"workers": [{"id": "w", "url": "https://w.invalid"}]},
+                               transport=lambda *a: model_transport(self.probabilities)(*a))
+        self.log = AttemptLog()
+        self.service = FakeService(self.videos, self.log)
+
+    def tearDown(self):
+        self.runtime.pool.close()
+        self.admin.execute(f"DROP SCHEMA {self.schema} CASCADE")
+        self.admin.execute(f"DROP SCHEMA {self.fx} CASCADE")
+        self.admin.close()
+        self.tmp.cleanup()
+
+    # helpers
+
+    def video(self, aid, voice, work, title=None):
+        title = title or f"v{aid}"
+        self.videos[aid] = title
+        self.probabilities[title] = (voice, work)
+
+    def submit(self, key, aids, **fields):
+        from gleaner.checker import store
+        body = {"request_key": key, "source": fields.pop("source", "test"),
+                "items": [{"aid": a, "metadata": {"seen": key}} for a in aids], **fields}
+        with self.runtime.pool.connection() as conn:
+            return store.submit(conn, self.runtime.ctx, store.normalize_request(body))
+
+    def drain(self):
+        while self.runtime.work_once(self.service, self.log):
+            pass
+
+    def emit(self):
+        from gleaner.checker import store
+        with self.runtime.pool.connection() as conn:
+            return store.emit_some(conn, self.runtime.ctx)
+
+    def messages(self):
+        return [tuple(r) for r in self.admin.execute(
+            f"SELECT aid, action FROM {self.fx}.tdd_video_track_message ORDER BY id").fetchall()]
+
+    def q(self, sql, *params):
+        self.admin.execute(f"SET search_path TO {self.schema}")
+        return self.admin.execute(sql, params).fetchall()
+
+    # tests
+
+    def test_new_candidates_include_once_and_coalesce(self):
+        self.video(11, 0.9, 0.9)
+        self.video(12, 0.9, 0.1)
+        status, first = self.submit("fetcher-a:1", [11, 12])
+        self.assertEqual((status, first["queued"]), (202, 2))
+        status, second = self.submit("fetcher-b:1", [11], source="other")
+        self.assertEqual(second["coalesced"], 1)
+        self.drain()
+        self.assertEqual(self.service.calls, 4)  # one fetch per video despite two requests
+        self.assertEqual(self.q("SELECT count(*) FROM judgment")[0][0], 2)
+        self.assertEqual(self.emit(), 1)
+        self.assertEqual(self.messages(), [(11, "include")])
+        # A later suggestion reuses the decision; the request is still kept.
+        status, third = self.submit("fetcher-c:1", [11, 12])
+        self.assertEqual(third["reused"], 2)
+        self.drain()
+        self.assertEqual(self.service.calls, 4)
+        self.assertEqual(self.q("SELECT count(*) FROM request_item WHERE aid = 11")[0][0], 3)
+
+    def test_request_key_is_idempotent(self):
+        self.video(21, 0.9, 0.9)
+        status, a = self.submit("k", [21])
+        status2, b = self.submit("k", [21])
+        self.assertEqual((status, status2, a), (202, 200, b))
+        from gleaner.checker.store import Conflict
+        with self.assertRaises(Conflict):
+            self.submit("k", [21, 22])
+        with self.assertRaises(Conflict):
+            self.submit("k", [21], tag="other")
+        self.assertEqual(self.q("SELECT count(*) FROM job")[0][0], 1)
+
+    def test_stock_stop_once_then_force_include(self):
+        for aid, voice, work in ((41, 0.05, 0.9), (42, 0.9, 0.9), (43, 0.5, 0.01)):
+            self.video(aid, voice, work)
+        self.submit("stock:1", [41, 42, 43], mode="stock")
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(41, "untrack"), (43, "untrack")])
+        _, again = self.submit("stock:2", [41, 42, 43], mode="stock")
+        self.assertEqual(again["skipped"], 3)  # judged once
+        # An administrator restores 41.
+        self.videos[41] = api_error("video_view", "timeout")  # a failed fetch does not block force_include
+        _, forced = self.submit("admin:1", [41], override="force_include", source="admin")
+        self.assertEqual(forced["queued"], 1)
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages()[-1], (41, "include"))
+        self.assertEqual(self.q("SELECT override FROM video_state WHERE aid = 41")[0][0], "force_include")
+
+    def test_force_include_on_uncollected_video(self):
+        self.video(51, 0.0, 0.0)
+        _, result = self.submit("admin:2", [51], override="force_include")
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(51, "include")])
+        judged = self.q("SELECT j.status FROM judgment j JOIN snapshot s ON s.id = j.snapshot_id WHERE s.aid = 51")
+        self.assertEqual(judged, [("ok",)])  # still fetched and judged, for the record
+
+    def test_emit_needs_only_insert_on_the_message_table(self):
+        # The production role owns the checker schema and may only INSERT these
+        # columns into the message table: no SELECT, so no RETURNING.
+        role = f"{self.schema}_role"
+        self.admin.execute(f"CREATE ROLE {role} NOLOGIN")
+        try:
+            self.admin.execute(f"ALTER SCHEMA {self.schema} OWNER TO {role}")
+            for (table,) in self.admin.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = %s", (self.schema,)).fetchall():
+                self.admin.execute(f"ALTER TABLE {self.schema}.{table} OWNER TO {role}")
+            self.admin.execute(f"GRANT USAGE ON SCHEMA {self.fx} TO {role}")
+            self.admin.execute(f"GRANT INSERT (aid, action, decision_id) ON {self.fx}.tdd_video_track_message TO {role}")
+            self.video(71, 0.9, 0.9)
+            self.submit("k", [71])
+            self.drain()
+            from gleaner.checker import store
+            with self.runtime.pool.connection() as conn:
+                conn.execute(f"SET ROLE {role}")
+                try:
+                    self.assertEqual(store.emit_some(conn, self.runtime.ctx), 1)
+                finally:
+                    conn.execute("RESET ROLE")
+            self.assertEqual(self.messages(), [(71, "include")])
+        finally:
+            self.admin.execute(f"DROP SCHEMA {self.schema} CASCADE")
+            self.admin.execute(f"CREATE SCHEMA {self.schema}")  # tearDown drops it again
+            self.admin.execute(f"DROP OWNED BY {role}")
+            self.admin.execute(f"DROP ROLE {role}")
+
+    def test_unavailable_and_retries(self):
+        self.videos[61] = api_error("video_view", "unavailable", api_code=-404)
+        self.videos[62] = api_error("video_view", "timeout")
+        self.submit("k", [61, 62])
+        self.drain()
+        reasons = dict(self.q("SELECT aid, reason FROM decision ORDER BY aid"))
+        self.assertEqual(reasons, {61: "unavailable", 62: "fetch_failed"})
+        self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
+        self.assertEqual(self.emit(), 0)
+
+    def test_failed_decisions_are_not_reused(self):
+        self.videos[63] = api_error("video_view", "timeout")
+        self.submit("fetcher-a:1", [63])
+        self.drain()
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 63"), [("fetch_failed",)])
+        self.video(63, 0.9, 0.9)  # the video can be fetched now
+        _, again = self.submit("fetcher-b:1", [63])
+        self.assertEqual((again["queued"], again["reused"]), (1, 0))
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(63, "include")])
+        _, third = self.submit("fetcher-c:1", [63])
+        self.assertEqual(third["reused"], 1)  # a content verdict is reused
+
+    def test_new_and_stock_each_apply_their_policy(self):
+        self.video(64, 0.01, 0.02)  # rejected as new, stopped as stock
+        _, new = self.submit("fetcher:1", [64])
+        _, stock = self.submit("stock:1", [64], mode="stock")
+        self.assertEqual((new["queued"], stock["queued"], stock["coalesced"]), (1, 1, 0))
+        _, again = self.submit("fetcher:2", [64])
+        self.assertEqual(again["coalesced"], 1)  # same purpose shares the job
+        self.drain()
+        self.emit()
+        self.assertEqual(sorted(self.q("SELECT reason FROM decision WHERE aid = 64")),
+                         [("policy_reject",), ("policy_stop",)])
+        self.assertEqual(self.messages(), [(64, "untrack")])
+        self.assertIsNotNone(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 64")[0][0])
+
+    def test_job_keeps_the_policy_it_was_queued_with(self):
+        self.video(65, 0.2, 0.2)  # passes 0.15, fails the configured 0.25
+        self.submit("k", [65])
+        self.q("INSERT INTO policy (name, rule, rule_sha256) VALUES ('include-old-0.15',"
+               " '{\"type\": \"include\", \"uses_voicebank\": 0.15, \"is_vocal_work\": 0.15}', 'old') RETURNING id")
+        self.q("UPDATE job SET policy_id = (SELECT id FROM policy WHERE name = 'include-old-0.15') WHERE aid = 65 RETURNING id")
+        self.drain()
+        self.assertEqual(self.q("SELECT d.reason, p.name FROM decision d JOIN policy p ON p.id = d.policy_id"),
+                         [("policy_include", "include-old-0.15")])
+
+    def test_emitter_reconnects_after_losing_its_connection(self):
+        import time
+        self.video(66, 0.9, 0.9)
+        self.video(67, 0.9, 0.9)
+        self.submit("k1", [66])
+        self.drain()
+        thread = threading.Thread(target=self.runtime.emitter_loop, daemon=True)
+        thread.start()
+        try:
+            self.wait_for(lambda: len(self.messages()) == 1)
+            pid = self.admin.execute("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted").fetchone()[0]
+            self.admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            self.submit("k2", [67])
+            self.drain()
+            self.wait_for(lambda: len(self.messages()) == 2, timeout=20)
+            new_pid = self.admin.execute(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted").fetchone()[0]
+            self.assertNotEqual(pid, new_pid)  # the lock was taken again on a new connection
+        finally:
+            self.runtime.stop.set()
+            thread.join(10)
+        self.assertEqual(self.messages(), [(66, "include"), (67, "include")])
+
+    def wait_for(self, check, timeout=10):
+        import time
+        deadline = time.monotonic() + timeout
+        while not check():
+            if time.monotonic() > deadline:
+                self.fail("timed out")
+            time.sleep(0.2)
+
+    def test_lost_lease_keeps_archive_only(self):
+        from gleaner.checker import store
+        self.video(71, 0.9, 0.9)
+        self.submit("k", [71])
+        with self.runtime.pool.connection() as conn:
+            stale = store.claim(conn, 60)
+            conn.execute("UPDATE job SET lease_until = now() - interval '1 second'")
+            fresh = store.claim(conn, 60)
+            snap = fetch_snapshot(self.service, self.log, 71)
+            self.assertEqual(store.complete(conn, self.runtime.ctx, stale, snap, None), "lost")
+            self.assertEqual(store.complete(conn, self.runtime.ctx, fresh, snap, None), "done")
+        self.assertEqual(self.q("SELECT count(*) FROM decision")[0][0], 1)
+
+    def test_rate_limit_releases_without_counting(self):
+        self.videos[81] = api_error("video_view", "http_error", 412)
+        self.submit("k", [81])
+        self.assertTrue(self.runtime.work_once(self.service, self.log))
+        self.assertFalse(self.runtime.guards.can_work())
+        self.assertEqual(self.q("SELECT status, tries FROM job")[0], ("pending", 0))
+
+    def test_http_api(self):
+        from gleaner.checker.api import make_server
+        server = make_server(self.runtime, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            self.video(91, 0.9, 0.9)
+            body = json.dumps({"request_key": "http:1", "source": "fetcher", "tag": "trial-1",
+                               "items": [{"aid": 91}]}).encode()
+            req = urllib.request.Request(base + "/v1/requests", body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 202)
+                request_id = json.load(resp)["request_id"]
+            self.drain()
+            self.emit()
+            with urllib.request.urlopen(f"{base}/v1/requests/{request_id}") as resp:
+                view = json.load(resp)
+            self.assertEqual(view["items"][0]["action"], "include")
+            self.assertEqual(view["tag"], "trial-1")
+            with urllib.request.urlopen(f"{base}/v1/videos/91") as resp:
+                video = json.load(resp)
+            self.assertIsNotNone(video["decisions"][0]["emitted_at"])
+            bad = urllib.request.Request(base + "/v1/requests", b"{}", {"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(bad)
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+            with urllib.request.urlopen(f"{base}/v1/stats") as resp:
+                self.assertEqual(json.load(resp)["jobs"], {"done": 1})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
