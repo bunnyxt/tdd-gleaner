@@ -56,12 +56,29 @@ Decision rules:
 
 A fetch or judgment failure never produces a content verdict. An unavailable
 video gets `none` (`unavailable`). Transient failures are retried up to
-`max_tries`, then recorded as `fetch_failed` or `judge_failed`. A
-rate-limited tags call is not retried in the job: the video is recorded as
-`fetch_failed` straight away (its snapshot shows `tags_outcome =
-rate_limited`), so submit it again later. Each job is
+`max_tries`, then recorded as `fetch_failed` or `judge_failed`. Each job is
 decided with the policy it was queued with, read from the archive, so jobs
 queued before a threshold change finish under the old rule.
+
+### Rate limits
+
+A rate limit on one video is normal under load and does not stop the other
+workers. When the details or tags call is still rate limited after the
+Bilibili client's own retries (HTTP 412 or 429, code -412 or -352), the job
+goes back to the queue and the worker moves on. The job waits 5 minutes after
+the first rate limit, then 30 minutes, 2 hours, 6 hours and 24 hours, each
+with up to 10% random offset, or longer when the platform sent a
+`Retry-After` in seconds. A sixth rate limit records `fetch_failed`. Waiting
+does not use a try, produce a verdict or mark the stock check as done; each
+attempt is archived as a snapshot. New and stock jobs are handled the same
+way. An override job does not wait: like any failed fetch, it is decided by
+the override at once.
+
+Each endpoint keeps the outcome of its last 100 calls. Only when that window
+is full and more than 80% of it was rate limited do all workers pause: 30
+seconds, doubling on each further pause up to 10 minutes. A later full
+window at or under 80% resets the backoff. Rate-limited calls do not count
+toward the failure-rate stop.
 
 ## HTTP API
 
@@ -119,12 +136,12 @@ Processing is asynchronous. Callers do not need to wait or poll.
 
 ### Operating
 
-- Workers back off on their own when the platform rate-limits the video
-  details call, or rate-limits the tags call 20 times in a row. A single
-  rate-limited tags call only fails its video; `tags_rate_limited` in
-  `GET /v1/stats` counts them, and they do not count toward the failure rate.
-  Workers stop
-  taking jobs when the model provider rejects the key or billing or does
+- Workers pause on their own when most recent calls are rate limited (see
+  [Rate limits](#rate-limits)). `GET /v1/stats` shows, per endpoint, the
+  rate-limited calls since start and the ratio over the last 100 calls
+  (`process.rate_limits`), and how many rate-limited jobs are waiting,
+  finished after waiting, or ran out of waits (`rate_limited_jobs`).
+- Workers stop taking jobs when the model provider rejects the key or billing or does
   not serve the host's region (HTTP 451), when a
   configured call or cost cap is reached (every HTTP attempt to the model
   counts, retries included), or when the recent failure rate
@@ -206,6 +223,10 @@ transaction. Archive tables only receive inserts: `request`, `request_item`,
 and `emission`. `job`, `emission_queue` and
 `video_state` are working tables. `video_state` can be rebuilt from the
 archive.
+
+A schema created before `job.rate_limits` existed needs, before the new
+version starts: `ALTER TABLE tdd_gleaner.job ADD COLUMN rate_limits integer
+NOT NULL DEFAULT 0;`
 
 The checker's role needs `CONNECT` on the database, ownership of its schema,
 `USAGE` on the message table's schema and `INSERT (aid, action, decision_id)`

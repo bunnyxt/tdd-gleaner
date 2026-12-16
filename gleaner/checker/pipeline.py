@@ -19,10 +19,6 @@ RATE_LIMIT_HTTP = {412, 429}
 RATE_LIMIT_CODES = {-412, -352}
 
 
-class RateLimited(Exception):
-    """Bilibili is limiting video_view requests; pause before trying again."""
-
-
 class ProviderStop(Exception):
     """The model provider refused for a reason retrying will not fix."""
 
@@ -44,7 +40,8 @@ class Snapshot:
     input_text: Optional[str] = None
     error: Optional[str] = None
     transient: bool = False  # a later try may succeed
-    tags_rate_limited: bool = False  # recorded as fetch_failed; resubmit the aid later
+    rate_limited: Optional[str] = None  # the endpoint the platform rate-limited, if any
+    retry_after: Optional[float] = None  # seconds the platform asked to wait, if it said
 
     @property
     def input_sha256(self) -> Optional[str]:
@@ -86,14 +83,14 @@ class AttemptLog:
             self._forward(record, body)
 
 
-def fetch_snapshot(service, log: AttemptLog, aid: int) -> Snapshot:
+def fetch_snapshot(service, log: AttemptLog, aid: int, on_call: Callable[[str, bool], None] = lambda e, l: None
+                   ) -> Snapshot:
     """Request view and tags through the shared Bilibili client.
 
-    Raises ``RateLimited`` when the platform limits video_view, so callers can
-    pause without recording a failure against the video. A rate-limited
-    video_tags call is common under load and does not mean the whole service
-    is blocked: the video is recorded as failed, without retrying in this job,
-    so a later request can fetch it again.
+    A call the platform still rate-limits after the client's own retries gives
+    a failed snapshot with ``rate_limited`` set to the endpoint; the caller
+    puts the job back for later. ``on_call(endpoint, limited)`` is told the
+    result of each logical call, so callers can watch the rate-limit ratio.
     """
     log.records = []
 
@@ -105,22 +102,27 @@ def fetch_snapshot(service, log: AttemptLog, aid: int) -> Snapshot:
     try:
         view = service.video_view(aid)
     except ApiError as exc:
+        on_call("video_view", _rate_limited(exc))
         if _rate_limited(exc):
-            raise RateLimited(f"video_view {exc.reason}") from None
+            return finish(Snapshot(aid, "failed", "rate_limited", view_code=exc.api_code, error=str(exc),
+                                   rate_limited="video_view", retry_after=exc.retry_after))
         if exc.reason == "unavailable":
             return finish(Snapshot(aid, "unavailable", "unavailable", view_code=exc.api_code))
         transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", exc.reason, view_code=exc.api_code,
                                error=str(exc), transient=transient))
+    on_call("video_view", False)
     try:
         tags = service.video_tags(aid)
     except ApiError as exc:
+        on_call("video_tags", _rate_limited(exc))
         if _rate_limited(exc):
             return finish(Snapshot(aid, "failed", "ok", "rate_limited", view_code=0, tags_code=exc.api_code,
-                                   error=str(exc), tags_rate_limited=True))
+                                   error=str(exc), rate_limited="video_tags", retry_after=exc.retry_after))
         transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", "ok", exc.reason, view_code=0, tags_code=exc.api_code,
                                error=str(exc), transient=transient))
+    on_call("video_tags", False)
     title, desc = view.get("title"), view.get("desc")
     names = [t.get("tag_name") if isinstance(t, dict) else None for t in tags]
     if not isinstance(title, str) or not isinstance(desc, str) or not all(isinstance(n, str) for n in names):

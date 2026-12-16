@@ -59,6 +59,16 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(len({r["ua_id"] for r in self.records}), 2)
         self.assertNotIn("Example-", json.dumps(self.records))
 
+    def test_retry_after_in_seconds_reaches_the_error(self):
+        self.transport.side_effect = [(429, b"busy", None, "120")] * 3 + [(429, b"busy", None, "soon")]
+        with self.assertRaises(ApiError) as caught:
+            self.service().video_tags(10)
+        self.assertIsNone(caught.exception.retry_after)  # the last answer gave no usable value
+        self.transport.side_effect = [(429, b"busy", None, " 90 ")] * 4
+        with self.assertRaises(ApiError) as caught:
+            self.service().video_tags(11)
+        self.assertEqual(caught.exception.retry_after, 90.0)
+
     def test_exhaustion_does_not_pause_other_calls(self):
         self.transport.side_effect = [(429, b"busy")] * 4 + [OK]
         client = self.service()
@@ -128,7 +138,7 @@ class RequestTests(unittest.TestCase):
                 self.transport.side_effect = send
                 with self.assertRaises(ApiError) as caught:
                     self.service().video_tags(1)
-                response.getheader.assert_called_with("X-Gleaner-Error")
+                response.getheader.assert_any_call("X-Gleaner-Error")
                 error = caught.exception
                 attempts = 4 if retry else 1
                 self.assertEqual((error.attempts, conn.call_count), (attempts, attempts))

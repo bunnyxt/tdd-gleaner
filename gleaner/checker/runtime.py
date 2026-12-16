@@ -17,7 +17,7 @@ from psycopg_pool import ConnectionPool
 from ..service import BilibiliService
 from . import store
 from .config import Config
-from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
+from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
 from .proxy import ProxyUnavailable
 
 LOG = logging.getLogger("gleaner.checker")
@@ -34,9 +34,11 @@ def make_pool(config: Config, size: int) -> ConnectionPool:
                           kwargs={"autocommit": True}, open=True)
 
 
-# This many rate-limited video_tags calls in a row, with no success between
-# them, pause all workers as a video_view rate limit does.
-TAGS_LIMITED_IN_A_ROW = 20
+# Global pause: over the last RATE_WINDOW logical calls to one endpoint, more
+# than RATE_PAUSE_RATIO were rate limited. A single limited video only waits.
+RATE_WINDOW = 100
+RATE_PAUSE_RATIO = 0.8
+RATE_ENDPOINTS = ("video_view", "video_tags")
 
 
 class Guards:
@@ -54,8 +56,8 @@ class Guards:
         self.model_calls = 0
         self.cost_usd = 0.0
         self.window = deque(maxlen=config.failure_window)
-        self.tags_limited_in_a_row = 0
-        self.tags_limited_total = 0
+        self.rate_windows = {e: deque(maxlen=RATE_WINDOW) for e in RATE_ENDPOINTS}
+        self.rate_limited_calls = {e: 0 for e in RATE_ENDPOINTS}
 
     def pause(self, key: str, detail: str) -> None:
         with self.lock:
@@ -68,31 +70,25 @@ class Guards:
             now = time.monotonic()
             return not self.reasons and now >= self.rate_until and now >= self.proxy_until
 
-    def rate_limited(self) -> None:
+    def fetch_call(self, endpoint: str, limited: bool) -> None:
+        """Record one logical Bilibili call. Pause all workers only when most
+        recent calls to the endpoint were rate limited, with backoff."""
         with self.lock:
+            window = self.rate_windows[endpoint]
+            window.append(limited)
+            if limited:
+                self.rate_limited_calls[endpoint] += 1
+            if len(window) < window.maxlen:
+                return
+            ratio = sum(window) / len(window)
+            if ratio <= RATE_PAUSE_RATIO:
+                self.rate_backoff = 0.0  # healthy again
+                return
+            window.clear()  # judge the next pause on fresh calls
             self.rate_backoff = min(max(30.0, self.rate_backoff * 2), 600.0)
             self.rate_until = time.monotonic() + self.rate_backoff
-            LOG.warning("rate limited by the platform; pausing %.0f s", self.rate_backoff)
-
-    def rate_ok(self) -> None:
-        with self.lock:
-            self.rate_backoff = 0.0
-
-    def tags_fetched(self, limited: bool) -> None:
-        """Count rate-limited video_tags calls. Each one only fails its video,
-        but a long unbroken run means tags are blocked outright, so pause as for
-        a video_view limit instead of failing every video in the queue."""
-        with self.lock:
-            if not limited:
-                self.tags_limited_in_a_row = 0
-                return
-            self.tags_limited_total += 1
-            self.tags_limited_in_a_row += 1
-            if self.tags_limited_in_a_row < TAGS_LIMITED_IN_A_ROW:
-                return
-            self.tags_limited_in_a_row = 0
-        LOG.warning("video_tags rate limited %d times in a row", TAGS_LIMITED_IN_A_ROW)
-        self.rate_limited()
+            LOG.warning("%s rate limited on %.0f%% of the last %d calls; pausing %.0f s",
+                        endpoint, ratio * 100, RATE_WINDOW, self.rate_backoff)
 
     def proxy_unavailable(self, detail: str) -> None:
         """The model proxy is down: wait and try again, with backoff. The refused
@@ -133,7 +129,10 @@ class Guards:
             return {"paused": dict(self.reasons), "emit": self.emit,
                     "rate_limited_for_s": max(0.0, round(self.rate_until - time.monotonic(), 1)),
                     "model_proxy_down_for_s": max(0.0, round(self.proxy_until - time.monotonic(), 1)),
-                    "tags_rate_limited": self.tags_limited_total,
+                    "rate_limits": {e: {"limited_calls": self.rate_limited_calls[e],
+                                        "recent_ratio": round(sum(w) / len(w), 4) if w else None,
+                                        "recent_calls": len(w)}
+                                    for e, w in self.rate_windows.items()},
                     "model_calls": self.model_calls, "cost_usd": round(self.cost_usd, 6),
                     "recent_failure_rate": round(sum(self.window) / len(self.window), 4) if self.window else None}
 
@@ -166,16 +165,7 @@ class Runtime:
             claim = store.claim(conn, self.config.lease_seconds)
         if claim is None:
             return False
-        try:
-            snapshot = fetch_snapshot(service, log, claim.aid)
-        except RateLimited:
-            self.guards.rate_limited()
-            with self.pool.connection() as conn:
-                store.release(conn, claim, 30)
-            return True
-        self.guards.rate_ok()
-        if snapshot.view_outcome == "ok":
-            self.guards.tags_fetched(snapshot.tags_rate_limited)
+        snapshot = fetch_snapshot(service, log, claim.aid, on_call=self.guards.fetch_call)
         judgment = None
         if snapshot.status == "ok":
             kwargs = {"transport": self.transport} if self.transport else {}
@@ -196,11 +186,11 @@ class Runtime:
                     store.release(conn, claim, 0)
                 return True
             self.guards.proxy_ok()
-        # A rate-limited tags call fails only its video and is counted on its own,
+        # A rate-limited fetch only delays its video and is counted on its own,
         # so a busy platform does not trip the failure-rate stop.
-        failed = (snapshot.status == "failed" and not snapshot.tags_rate_limited) or (
-            judgment is not None and judgment.status != "ok")
-        self.guards.after(judgment.cost_usd if judgment else None, failed)
+        if not snapshot.rate_limited:
+            failed = snapshot.status == "failed" or (judgment is not None and judgment.status != "ok")
+            self.guards.after(judgment.cost_usd if judgment else None, failed)
         with self.pool.connection() as conn:
             result = store.complete(conn, self.ctx, claim, snapshot, judgment)
         LOG.info("job %s aid %s: %s (snapshot %s, judgment %s)", claim.job_id, claim.aid, result,

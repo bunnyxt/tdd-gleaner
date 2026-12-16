@@ -17,7 +17,8 @@ from pathlib import Path
 
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
-from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
+from gleaner.checker.store.views import stats as store_stats
+from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
 from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
 
@@ -119,36 +120,54 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((ok.status, ok.attempts, ok.worker_ids), ("ok", 2, ["fake"]))
         self.assertEqual(json.loads(ok.input_text), {"title": "title", "desc": "d", "tags": ["t"]})
         self.assertEqual(fetch_snapshot(service, log, 2).status, "unavailable")
-        with self.assertRaises(RateLimited):
-            fetch_snapshot(service, log, 3)
+        limited = fetch_snapshot(service, log, 3)
+        self.assertEqual((limited.status, limited.view_outcome, limited.rate_limited, limited.transient),
+                         ("failed", "rate_limited", "video_view", False))
         failed = fetch_snapshot(service, log, 4)
         self.assertEqual((failed.status, failed.transient), ("failed", True))
 
-    def test_rate_limited_tags_fail_the_video_only(self):
-        log = AttemptLog()
-        service = FakeService({5: "title", 6: "title"}, log,
-                              tags={5: api_error("video_tags", "http_error", 412),
-                                    6: api_error("video_tags", "api_error", api_code=-352)})
-        for aid in (5, 6):
-            snap = fetch_snapshot(service, log, aid)
-            self.assertEqual((snap.status, snap.view_outcome, snap.tags_outcome, snap.transient, snap.tags_rate_limited),
-                             ("failed", "ok", "rate_limited", False, True))
+    def test_rate_limited_tags_and_reported_calls(self):
+        log, calls = AttemptLog(), []
+        error = api_error("video_tags", "http_error", 412)
+        error.retry_after = 600.0
+        service = FakeService({5: "title", 6: "title", 7: "title"}, log,
+                              tags={5: error, 6: api_error("video_tags", "api_error", api_code=-352)})
+        snaps = [fetch_snapshot(service, log, aid, on_call=lambda e, l: calls.append((e, l))) for aid in (5, 6, 7)]
+        self.assertEqual([(x.status, x.tags_outcome, x.rate_limited) for x in snaps],
+                         [("failed", "rate_limited", "video_tags")] * 2 + [("ok", "ok", None)])
+        self.assertEqual((snaps[0].retry_after, snaps[1].retry_after), (600.0, None))
+        self.assertEqual(calls, [("video_view", False), ("video_tags", True)] * 2
+                         + [("video_view", False), ("video_tags", False)])
 
-    def test_a_run_of_rate_limited_tags_pauses_workers(self):
-        from gleaner.checker.runtime import TAGS_LIMITED_IN_A_ROW, Guards
+    def test_rate_limit_delays(self):
+        from gleaner.checker.store.queue import RATE_LIMIT_DELAYS, rate_limit_delay
+        self.assertEqual(RATE_LIMIT_DELAYS, (300, 1800, 7200, 21600, 86400))
+        self.assertEqual([rate_limit_delay(n, rand=lambda: 0.5) for n in range(1, 6)], list(RATE_LIMIT_DELAYS))
+        self.assertAlmostEqual(rate_limit_delay(1, rand=lambda: 0.0), 270)
+        self.assertAlmostEqual(rate_limit_delay(1, rand=lambda: 1.0), 330)
+        self.assertEqual(rate_limit_delay(1, retry_after=900, rand=lambda: 0.5), 900)  # the platform's wait wins
+
+    def test_only_widespread_rate_limits_pause_workers(self):
+        from gleaner.checker.runtime import Guards
         with tempfile.TemporaryDirectory() as tmp:
             guards = Guards(load(write_config(tmp)), emit=False)
-        for _ in range(TAGS_LIMITED_IN_A_ROW - 1):
-            guards.tags_fetched(True)
-        guards.tags_fetched(False)  # one success resets the run
-        for _ in range(TAGS_LIMITED_IN_A_ROW - 1):
-            guards.tags_fetched(True)
-        self.assertTrue(guards.can_work())
-        guards.tags_fetched(True)
-        self.assertFalse(guards.can_work())
-        snap = guards.snapshot()
-        self.assertEqual(snap["tags_rate_limited"], 2 * TAGS_LIMITED_IN_A_ROW - 1)
-        self.assertGreater(snap["rate_limited_for_s"], 0)
+        for i in range(100):  # exactly 80% limited: not more than 80%
+            guards.fetch_call("video_tags", i < 80)
+            guards.fetch_call("video_view", True)  # each endpoint has its own window
+            if i == 98:
+                self.assertTrue(guards.can_work())  # the window is not full yet
+        stats = guards.snapshot()["rate_limits"]
+        self.assertEqual(stats["video_tags"], {"limited_calls": 80, "recent_ratio": 0.8, "recent_calls": 100})
+        self.assertEqual(stats["video_view"]["limited_calls"], 100)
+        self.assertFalse(guards.can_work())  # paused by video_view
+        self.assertEqual(guards.rate_backoff, 30.0)
+        self.assertEqual(guards.snapshot()["rate_limits"]["video_view"]["recent_calls"], 0)  # fresh window
+        for _ in range(100):
+            guards.fetch_call("video_view", True)
+        self.assertEqual(guards.rate_backoff, 60.0)  # still blocked: back off longer
+        for _ in range(100):
+            guards.fetch_call("video_view", False)
+        self.assertEqual(guards.rate_backoff, 0.0)  # healthy window resets the backoff
 
     def test_judge_retries_transient_errors(self):
         calls = []
@@ -623,24 +642,69 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
         self.assertEqual(self.emit(), 0)
 
-    def test_rate_limited_tags_are_recorded_and_can_be_resubmitted(self):
+    def job_row(self, aid):
+        return self.q("SELECT status, tries, rate_limits, not_before - now() FROM job WHERE aid = %s"
+                      " ORDER BY id DESC LIMIT 1", aid)[0]
+
+    def make_ready(self, aid):
+        self.admin.execute(f"UPDATE {self.schema}.job SET not_before = now() WHERE aid = %s AND status = 'pending'",
+                           (aid,))
+
+    def test_rate_limited_job_waits_then_finishes(self):
         self.video(65, 0.01, 0.01)
         self.service.tags[65] = api_error("video_tags", "http_error", 412)
         self.submit("stock:1", [65], mode="stock")
         self.drain()
-        self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 65"), [("none", "fetch_failed")])
-        self.assertEqual(self.q("SELECT status, view_outcome, tags_outcome FROM snapshot WHERE aid = 65"),
-                         [("failed", "ok", "rate_limited")])  # no retry inside the job
-        self.assertEqual(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 65"), [(None,)])
-        snap = self.runtime.guards.snapshot()
-        self.assertEqual((snap["tags_rate_limited"], snap["recent_failure_rate"], snap["rate_limited_for_s"]),
-                         (1, 0.0, 0.0))  # neither a failure-rate failure nor a pause
+        status, tries, limits, wait = self.job_row(65)
+        self.assertEqual((status, tries, limits), ("pending", 0, 1))  # no try used
+        self.assertTrue(269 <= wait.total_seconds() <= 330)
+        self.assertEqual(self.q("SELECT count(*) FROM decision WHERE aid = 65"), [(0,)])
+        self.assertEqual(self.q("SELECT tags_outcome FROM snapshot WHERE aid = 65"), [("rate_limited",)])
+        guards = self.runtime.guards.snapshot()
+        self.assertEqual((guards["recent_failure_rate"], guards["rate_limited_for_s"]), (None, 0.0))
+        self.assertEqual(guards["rate_limits"]["video_tags"]["limited_calls"], 1)
+        with self.runtime.pool.connection() as conn:
+            self.assertEqual(store_stats(conn)["rate_limited_jobs"],
+                             {"waiting": 1, "succeeded_after_wait": 0, "exhausted": 0})
         del self.service.tags[65]
-        _, again = self.submit("stock:2", [65], mode="stock")
-        self.assertEqual(again["queued"], 1)
+        self.make_ready(65)
         self.drain()
         self.emit()
         self.assertEqual(self.messages(), [(65, "untrack")])
+        self.assertEqual(self.q("SELECT stock_judged_at IS NOT NULL FROM video_state WHERE aid = 65"), [(True,)])
+        with self.runtime.pool.connection() as conn:
+            self.assertEqual(store_stats(conn)["rate_limited_jobs"],
+                             {"waiting": 0, "succeeded_after_wait": 1, "exhausted": 0})
+
+    def test_rate_limits_exhaust_after_the_last_wait(self):
+        self.video(66, 0.9, 0.9)
+        self.videos[66] = api_error("video_view", "http_error", 412)
+        self.submit("fetcher:1", [66])
+        for count, delay in enumerate((300, 1800, 7200, 21600, 86400), 1):
+            self.drain()
+            status, _, limits, wait = self.job_row(66)
+            self.assertEqual((status, limits), ("pending", count))
+            self.assertTrue(delay * 0.9 - 2 <= wait.total_seconds() <= delay * 1.1)
+            self.make_ready(66)
+        self.drain()
+        self.assertEqual(self.job_row(66)[:3], ("done", 1, 6))  # only the final claim used a try
+        self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 66"), [("none", "fetch_failed")])
+        with self.runtime.pool.connection() as conn:
+            self.assertEqual(store_stats(conn)["rate_limited_jobs"]["exhausted"], 1)
+        self.video(66, 0.9, 0.9)  # reachable again: a new request starts over
+        _, again = self.submit("fetcher:2", [66])
+        self.assertEqual(again["queued"], 1)
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(66, "include")])
+
+    def test_override_does_not_wait_for_rate_limits(self):
+        self.videos[67] = api_error("video_view", "http_error", 412)
+        self.submit("admin:1", [67], override="force_include")
+        self.drain()
+        self.emit()
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 67"), [("force_include",)])
+        self.assertEqual(self.messages(), [(67, "include")])
 
     def test_failed_decisions_are_not_reused(self):
         self.videos[63] = api_error("video_view", "timeout")
@@ -746,12 +810,14 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 82"), [("policy_include",)])
         self.assertEqual(self.runtime.guards.proxy_backoff, 0.0)
 
-    def test_rate_limit_releases_without_counting(self):
+    def test_one_rate_limited_video_does_not_pause_workers(self):
         self.videos[81] = api_error("video_view", "http_error", 412)
-        self.submit("k", [81])
-        self.assertTrue(self.runtime.work_once(self.service, self.log))
-        self.assertFalse(self.runtime.guards.can_work())
-        self.assertEqual(self.q("SELECT status, tries FROM job")[0], ("pending", 0))
+        self.video(82, 0.9, 0.9)
+        self.submit("k", [81, 82])
+        self.drain()
+        self.assertTrue(self.runtime.guards.can_work())
+        self.assertEqual(self.q("SELECT aid, status, tries, rate_limits FROM job ORDER BY aid"),
+                         [(81, "pending", 0, 1), (82, "done", 1, 0)])
 
     def test_http_api(self):
         from gleaner.checker.api import make_server

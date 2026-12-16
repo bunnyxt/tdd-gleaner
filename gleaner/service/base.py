@@ -37,6 +37,7 @@ class ApiError(Exception):
         self.detail = record.get("detail")
         self.http_status = record["http_status"]
         self.api_code = record["api_code"]
+        self.retry_after = record.get("retry_after")  # seconds, when the upstream said how long to wait
         super().__init__(f"{self.endpoint} {self.call_id} failed after {self.attempts} "
                          f"attempt(s): {self.reason} (HTTP {self.http_status}, code {self.api_code})")
 
@@ -58,15 +59,22 @@ def send(url, headers, timeout):
             # A bounded read can return a valid JSON prefix after a premature EOF.
             if len(body) <= LIMIT and response.length:
                 raise IncompleteRead(body, response.length)
-            return response.status, body, response.getheader("X-Gleaner-Error")
+            return response.status, body, response.getheader("X-Gleaner-Error"), response.getheader("Retry-After")
         except (OSError, HTTPException):
             if response.status >= 400:
-                return response.status, b"", None
+                return response.status, b"", None, response.getheader("Retry-After")
             raise
         finally:
             response.close()
     finally:
         connection.close()
+
+
+def _retry_after(value):
+    """Seconds from a Retry-After header given in seconds; None otherwise."""
+    if not isinstance(value, str) or not value.strip().isdigit():
+        return None
+    return float(min(int(value.strip()), 7 * 24 * 3600))
 
 
 def _reject_constant(_):
@@ -126,6 +134,9 @@ class BaseService:
         except (OSError, HTTPException):
             return "transport_error", True, None, None
         record["http_status"] = status
+        retry_after = _retry_after(extra[1] if len(extra) > 1 else None)
+        if retry_after is not None:
+            record["retry_after"] = retry_after
         if self._pool and status >= 400 and not body and extra:
             marker = extra[0]
             failure = WORKER_ERRORS.get(marker)
