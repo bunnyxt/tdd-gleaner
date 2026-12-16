@@ -1,23 +1,23 @@
 # Evaluation harness
 
-The evaluation commands turn a data bundle from the [experiment store](experiment-store.md) into a fixed dataset manifest, send each snapshot to Jev and OpenAI Decisions, keep every request and response, and compute reports offline. Like the store, they need Python 3.9 or later and nothing else.
+The `tdd-gl lab` evaluation commands turn a data bundle from the [experiment store](experiment-store.md) into a fixed dataset manifest, send each snapshot to Jev and OpenAI Decisions, keep every request and response, and compute reports offline. Like the store, they need Python 3.9 or later and nothing else.
 
 **Status: tested with synthetic responses only.** No real model request has been made with this code. The provider request and response formats follow the public documentation as read in November 2026, and real-world quality, cost and latency are unknown. Re-check the formats (see [Provider formats](#provider-formats)) before the first real run.
 
 ## Workflow
 
 ```bash
-gleaner dataset-manifest --bundle BUNDLE --selection selection.csv \
+tdd-gl lab dataset-manifest --bundle BUNDLE --selection selection.csv \
     --dataset-version NAME --seed SEED --acceptance-fraction 0.6 \
     --popular-group popular --out manifest.json
-gleaner eval-run --eval-dir EVAL --run-id RUN --manifest manifest.json \
+tdd-gl lab eval-run --eval-dir EVAL --run-id RUN --manifest manifest.json \
     --questions questions.json --provider jev --provider openai \
     --max-calls 1000 --max-calls-per-provider 500 --max-cost-usd 1 [--split dev]
-gleaner eval-status --eval-dir EVAL
-gleaner eval-select --eval-dir EVAL --run-id RUN --max-false-positive-rate 0.1 --out SELECTION_DIR
-gleaner eval-freeze --eval-dir EVAL --name NAME --thresholds SELECTION_DIR/thresholds.json
-gleaner eval-report --eval-dir EVAL --run-id RUN --split dev --thresholds SELECTION_DIR/thresholds.json --out REPORT_DIR
-gleaner eval-report --eval-dir EVAL --run-id RUN --split acceptance --frozen NAME --out REPORT_DIR
+tdd-gl lab eval-status --eval-dir EVAL
+tdd-gl lab eval-select --eval-dir EVAL --run-id RUN --max-false-positive-rate 0.1 --out SELECTION_DIR
+tdd-gl lab eval-freeze --eval-dir EVAL --name NAME --thresholds SELECTION_DIR/thresholds.json
+tdd-gl lab eval-report --eval-dir EVAL --run-id RUN --split dev --thresholds SELECTION_DIR/thresholds.json --out REPORT_DIR
+tdd-gl lab eval-report --eval-dir EVAL --run-id RUN --split acceptance --frozen NAME --out REPORT_DIR
 ```
 
 The evaluation directory is given with `--eval-dir` or `GLEANER_EVAL_DIR`. There is no default, and the commands refuse to write the evaluation directory, manifests, selections or reports inside a Git work tree unless `--allow-git-dir` is given.
@@ -131,7 +131,7 @@ Results describe the sample only. They are not a site-wide recall estimate, and 
 
 ## Provider formats
 
-Re-check these against current documentation before a real run, and update `gleaner/providers.py` if they changed.
+Re-check these against current documentation before a real run, and update `gleaner/lab/providers.py` if they changed.
 
 | | Jev (TypeSafe System One) | OpenAI Decisions |
 | --- | --- | --- |
@@ -150,15 +150,15 @@ Things not covered by the documentation and worth checking with a first authenti
 ```bash
 export GLEANER_DATA_DIR="$(mktemp -d)/data" GLEANER_EVAL_DIR="$(mktemp -d)/eval"
 WORK="$(mktemp -d)"
-python -m gleaner init
-python -m gleaner import-candidates examples/synthetic/candidates.csv
-python -m gleaner fetch --max-requests 20 --delay 0 --fixtures examples/synthetic/responses
-python -m gleaner export-bundle "$WORK/bundle"
-python -m gleaner dataset-manifest --bundle "$WORK/bundle" --selection examples/synthetic/selection.csv \
+python -m gleaner lab init
+python -m gleaner lab import-candidates examples/synthetic/candidates.csv
+python -m gleaner lab fetch --max-requests 20 --delay 0 --fixtures examples/synthetic/responses
+python -m gleaner lab export-bundle "$WORK/bundle"
+python -m gleaner lab dataset-manifest --bundle "$WORK/bundle" --selection examples/synthetic/selection.csv \
     --dataset-version synthetic-1 --seed example --acceptance-fraction 0.5 --popular-group popular --out "$WORK/manifest.json"
-python -m gleaner eval-run --run-id demo --manifest "$WORK/manifest.json" --questions examples/questions.example.json \
+python -m gleaner lab eval-run --run-id demo --manifest "$WORK/manifest.json" --questions examples/questions.example.json \
     --provider jev --provider openai --max-calls 20 --max-calls-per-provider 10 --max-cost-usd 0.01 --synthetic --delay 0
-python -m gleaner eval-status
+python -m gleaner lab eval-status
 ```
 
 The synthetic snapshots have no annotations, so a report would score nothing and count every item as unannotated; the walkthrough only shows the records and the flow.

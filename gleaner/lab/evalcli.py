@@ -11,7 +11,7 @@ from .evalstore import (CODE_REVISION_ENV, DEFAULT_REPEAT, EVAL_DIR_ENV, MAX_CON
 from .evaluate import build_report, freeze_thresholds, frozen, load_thresholds, select_thresholds, write_report
 from .providers import PROVIDERS, http_transport, synthetic_transport
 from .store import StoreError, resolve_data_dir
-from .util import parse_aid
+from ..util import parse_aid
 
 COMMANDS = {"dataset-manifest", "eval-run", "eval-status", "eval-select", "eval-freeze", "eval-report"}
 CREDENTIALS_ENV = "GLEANER_CREDENTIALS"

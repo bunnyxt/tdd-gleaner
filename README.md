@@ -8,16 +8,38 @@ tdd-gleaner is the video discovery, inclusion, and recheck project for [TianDian
 
 ## Current stage
 
-The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. Fetchers and the inclusion service are not implemented yet.
+The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) runs one independent fetcher per keyword, uploader list or set of ranking issues and writes private candidate files. The inclusion service is still planned.
 
 The first milestone is to manually label 50 pilot samples and compare Jev with OpenAI Decisions using the same titles, descriptions, and tags. Record classification errors, cost, latency, and failures, then expand the evaluation dataset.
 
+## Command line
+
+Install `tdd-gleaner` from a checkout with `python -m pip install .` and run
+`tdd-gl --help`. The `gleaner` and `tdd-gleaner` aliases and `python -m gleaner`
+accept the same command groups.
+
+- `tdd-gl fetcher --help` lists discovery and scheduling commands.
+- `tdd-gl lab --help` lists experiment storage, annotation and evaluation commands.
+
+When upgrading scripts, insert `lab` before the existing experiment options
+or commands. Existing data directories and environment variables still work.
+
+For discovery, install the optional dependencies
+with `python -m pip install '.[fetcher]'`. After configuring instances, run
+`tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
+covers finite runs, independent instance state and schedule history. Output stays in local files.
+
+The [shared API clients](docs/services.md) provide single-page Bilibili requests
+and direct ranking reads. Use the same `tdd-gl fetcher run` command for
+[publication windows](docs/discovery.md#publication-windows) and
+[explicit ranking issues](docs/discovery.md#ranking-issues).
+
 ## Experiment store
 
-The `gleaner` command (Python 3.9+, standard library only) imports candidate aids, acquires title, description, and tags into immutable input snapshots, exports and imports human annotations as CSV, and writes verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
+The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl lab` commands import candidate aids, acquire titles, descriptions, and tags into immutable input snapshots, export and import human annotations as CSV, and write verifiable data bundles. Experiment data lives in a data directory you choose explicitly, outside version control.
 
 ```bash
-python -m gleaner --data-dir /path/outside/the/repo init
+tdd-gl lab --data-dir /path/outside/the/repo init
 python -m unittest discover -s tests -t .
 ```
 
@@ -25,7 +47,7 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 
 ## Evaluation harness
 
-The same command builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
+`tdd-gl lab` builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
 
 ## Documentation
 

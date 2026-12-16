@@ -1,0 +1,84 @@
+"""Normalize video listing rows and audit publication-window coverage."""
+
+from ...util import parse_aid
+
+
+def listing(data, target, page, start, end, record, *, first_page_only=False):
+    """Check the source's own pagination before advancing a publication window."""
+    search = "keyword" in target
+    if search:
+        size, total = data["pagesize"], data["numResults"]
+        items = data.get("result", [] if total == 0 else None)
+    else:
+        meta = data["page"]
+        size, total = meta["size"], meta["total"]
+        items = data["archives"]
+    record.update(total=total, size=size, received=len(items))
+    errors = record["errors"]
+    offset = (page - 1) * size
+    expected = min(size, max(0, total - offset))
+    if not search and 0 < len(items) < expected:
+        # Archive responses can contain fewer entries than the reported size.
+        # Never treat a sparse page as proof of exhaustion.
+        record["short_page"] = True
+    elif len(items) != expected or (page > 1 and not items):
+        errors.append("inconsistent page length")
+    rows, dates = [], []
+    for pos, item in enumerate(items, 1):
+        try:
+            aid = str(parse_aid(item["aid"]))
+            published = item["pubdate"]
+            if type(published) is not int or published <= 0:
+                raise ValueError
+            if search and item.get("type", "video") != "video":
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            errors.append(f"invalid item at {pos}")
+            continue
+        publisher = item.get("upMid") or item.get("mid")
+        if not search:
+            owner = item.get("owner")
+            owner_mid = owner.get("mid") if isinstance(owner, dict) else None
+            identifiers = (item.get("upMid"), item.get("mid"), owner_mid)
+            if any(value is not None and str(value) != str(target["mid"]) for value in identifiers):
+                errors.append(f"unexpected publisher at {pos}")
+                continue
+            publisher = publisher or owner_mid
+        dates.append(published)
+        if start <= published < end:
+            origin = dict(target, source="keyword" if search else "uploader",
+                          page=page, position=pos, published_at=published)
+            if publisher:
+                origin["publisher_mid"] = str(publisher)
+            rows.append((aid, origin))
+        else:
+            record["filtered"] += 1
+            bucket = "before_start" if published < start else "at_or_after_end"
+            record[bucket] = record.get(bucket, 0) + 1
+    if len(dates) < len(items):
+        record["invalid_rows"] = len(items) - len(dates)
+    if dates:
+        record.update(oldest=min(dates), newest=max(dates))
+        if not search:
+            record["descending"] = all(a >= b for a, b in zip(dates, dates[1:]))
+    done = offset + size >= total
+    if search:
+        record["more_pages"] = not done
+        if first_page_only:
+            return rows, True
+        if done and total >= 1000:
+            errors.append("possible search cap; split window")
+        if not done and "numPages" in data and page >= data["numPages"]:
+            errors.append("truncated search")
+    elif record.get("short_page"):
+        if done:
+            errors.append("incomplete final archive page")
+        done = False
+    return rows, done
+
+
+def can_continue_backfill(record):
+    """Row errors leave the window incomplete, but pagination may still be valid."""
+    return (record.get("invalid_rows", 0) > 0
+            and len(record["errors"]) == record["invalid_rows"]
+            and record["page"] * record["size"] < record["total"])

@@ -1,0 +1,6 @@
+{
+  "search_video": "/x/web-interface/wbi/search/type",
+  "uploader_archives": "/x/series/recArchivesByKeywords",
+  "video_view": "/x/web-interface/view",
+  "video_tags": "/x/tag/archive/tags"
+}

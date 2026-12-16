@@ -1,0 +1,152 @@
+"""Exercise templates through the same service, publication and history paths."""
+
+import json
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from gleaner.fetcher.config import Instance, instances
+from gleaner.fetcher.execution.runner import run_instance
+from gleaner.fetcher.scheduling.history import History
+from tests.test_evocalrank import ranking
+
+
+def reply(data):
+    return 200, json.dumps(data).encode()
+
+
+def search(page, total, *items):
+    rows = [dict(aid=aid, pubdate=date) for aid, date in items]
+    return reply(dict(code=0, data=dict(page=page, pagesize=2, numResults=total, result=rows)))
+
+
+def archive(page, total, *items):
+    rows = [dict(aid=aid, pubdate=date) for aid, date in items]
+    meta = dict(num=page, size=2, total=total)
+    return reply(dict(code=0, data=dict(page=meta, archives=rows)))
+
+
+class DeliveryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = dict(workers=[dict(id="sample", url="https://worker.invalid")], max_attempts=1)
+        self.keyword = Instance("recent-keyword_example", "recent-keyword", True, "* * * * *",
+                                dict(keyword="Example", lookback_hours=[24, 1]), "digest")
+        self.uploader = Instance("recent-uploader_group", "recent-uploader", True, "* * * * *",
+                                 dict(mids=[5]), "digest")
+
+    def collect(self, instance, replies, **options):
+        self.send = Mock(side_effect=replies)
+        return run_instance(self.root, instance, transport=self.send, sleep=lambda _: None,
+                            config=self.config, **options)
+
+    def rows(self, result, name="outbox"):
+        directory = History(self.root).show(result["run_id"])["directory"]
+        return [json.loads(line) for line in (self.root / directory / f"{name}.jsonl").read_text().splitlines()]
+
+    def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
+        replies = [search(1, 3, (1, 108), (2, 105)), search(2, 3, (1, 100))]
+        result = self.collect(self.keyword, replies, window=(100, 109))
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["window"], {"start": 100, "end": 109})
+        self.assertIsNone(result["scheduled_at"])
+        self.assertEqual(len(result["windows"]), 1)
+        self.assertEqual(self.send.call_count, 2)
+        for number, call in enumerate(self.send.call_args_list, 1):
+            url = urlsplit(call.args[0])
+            self.assertEqual(url.path, "/x/web-interface/wbi/search/type")
+            query = parse_qs(url.query)
+            self.assertEqual(query["page"], [str(number)])
+            self.assertEqual(query["pubtime_begin_s"], ["100"])
+            self.assertEqual(query["pubtime_end_s"], ["108"])
+        rows = self.rows(result)
+        self.assertEqual([row["aid"] for row in rows], [1, 2])
+        self.assertTrue(all("force_include" not in row for row in rows))
+        self.assertEqual([o["request"] for o in rows[0]["metadata"]["origins"]], [1, 2])
+        recent = self.collect(self.keyword, [search(1, 1, (1, 99999))] * 2, scheduled=100000)
+        self.assertEqual(recent["locally_queued"], 0)
+        self.assertEqual(len(History(self.root).trace(1)), 2)
+
+    def test_interrupted_window_preserves_evidence_without_consuming_ids(self):
+        first = search(1, 3, (1, 108), (2, 105))
+        with self.assertRaises(KeyboardInterrupt):
+            self.collect(self.keyword, [first, KeyboardInterrupt()], window=(100, 109))
+        history = History(self.root)
+        row, = history.history(None, 0, 4000000000)
+        self.assertEqual((row["status"], row["requests"]), ("failed", 1))
+        staging, = (self.root / "data" / self.keyword.name / "runs").glob("*/.*")
+        self.assertTrue((staging / "README.md").exists())
+        self.assertIn("raw/1.bin", (staging / "CHECKSUMS.sha256").read_text())
+        self.assertEqual(json.loads((staging / "manifest.json").read_text())["error"], "interrupted")
+        self.assertEqual(history.trace(1), [])
+        result = self.collect(self.keyword, [first, search(2, 3, (3, 101))], window=(100, 109))
+        self.assertEqual(result["locally_queued"], 3)
+
+    def test_bad_bounds_and_page_limits_keep_valid_rows_and_mark_the_gap(self):
+        result = self.collect(self.keyword, [search(1, 3, (1, 99), (2, 109)),
+                                             search(2, 3, (3, 100))], window=(100, 109))
+        self.assertEqual((result["status"], result["error"]), ("partial", "search window mismatch"))
+        self.assertEqual([row["aid"] for row in self.rows(result)], [3])
+        limited = Instance("limited", "recent-keyword", True, "* * * * *",
+                           dict(self.keyword.params, pages=1), "digest")
+        result = self.collect(limited, [search(1, 3, (1, 107), (2, 106))], window=(100, 109))
+        self.assertEqual(result["error"], "search page limit reached")
+        self.assertEqual(result["locally_queued"], 2)
+        self.assertEqual(result["failed_attempts"], 0)
+
+    def test_invalid_rows_do_not_block_later_backfill_pages(self):
+        for instance, listing in ((self.keyword, search), (self.uploader, archive)):
+            with self.subTest(template=instance.template):
+                replies = [listing(1, 3, (None, 108), (1, 107)), listing(2, 3, (2, 104))]
+                result = self.collect(instance, replies, window=(100, 109))
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["attempts"][0]["invalid_rows"], 1)
+                self.assertEqual([row["aid"] for row in self.rows(result)], [1, 2])
+
+    def test_explicit_uploader_window_keeps_the_first_rolling_baseline(self):
+        result = self.collect(self.uploader, [archive(1, 3, (1, 99)), archive(2, 3, (2, 100))],
+                              window=(100, 109))
+        self.assertEqual(result["status"], "complete")
+        self.assertIsNone(result["windows"][0]["baseline"])
+        self.assertEqual([row["aid"] for row in self.rows(result)], [2])
+        recent = self.collect(self.uploader, [archive(1, 1, (2, 99999))], scheduled=100000)
+        self.assertTrue(recent["windows"][0]["baseline"])
+        self.assertEqual(recent["locally_queued"], 0)
+
+    def test_incomplete_last_archive_page_cannot_establish_a_baseline(self):
+        result = self.collect(self.uploader, [archive(1, 2, (2, 99999))], scheduled=100000)
+        self.assertEqual(result["status"], "partial")
+        self.assertIsNone(result["windows"][0]["baseline"])
+        self.assertEqual(result["locally_queued"], 1)
+        self.assertEqual(result["error"], "incomplete final archive page")
+
+    @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
+    def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):
+        folder = self.root / "fetchers"
+        folder.mkdir()
+        name = "evocalrank_example"
+        (folder / f"{name}.yaml").write_text(json.dumps(
+            dict(template="evocalrank", params={"issues": [1, 2]}, schedule="0 * * * *")))
+        instance = instances(self.root)[name]
+        self.config = None
+        with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG="unused"):
+            result = self.collect(instance, [reply(ranking(1, legacy=True)), reply(ranking(2))])
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["requests"], 2)
+            self.assertTrue(all(urlsplit(call.args[0]).hostname == "www.evocalrank.com"
+                                for call in self.send.call_args_list))
+            for name in ("candidates", "outbox"):
+                rows = self.rows(result, name)
+                self.assertEqual({row["aid"] for row in rows}, {10, 9007199254740993})
+                for row in rows:
+                    self.assertIs(row["force_include"], True)
+                    self.assertEqual([o["issue"] for o in row["metadata"]["origins"]], [1, 2])
+            replay = self.collect(instance, [])
+            self.assertEqual((replay["status"], replay["requests"], replay["locally_queued"]),
+                             ("complete", 0, 0))
+            self.send.assert_not_called()

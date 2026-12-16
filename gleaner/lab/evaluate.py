@@ -26,12 +26,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import __version__
+from .. import __version__
 from .dataset import model_items
 from .evalstore import DEFAULT_REPEAT, EvalStore
 from .providers import FLAGS, OK
 from .store import StoreError
-from .util import Clock, canonical_json, sha256_bytes, utc_now
+from ..util import Clock, canonical_json, sha256_bytes, utc_now
 
 THRESHOLDS_FORMAT = "gleaner-thresholds/1"
 REPORT_FORMAT = "gleaner-report/1"

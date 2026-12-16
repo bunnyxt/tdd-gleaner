@@ -1,0 +1,112 @@
+import sqlite3
+import unittest
+
+from gleaner.fetcher.templates.evocalrank import Evocalrank
+
+
+def ranking(issue, legacy=False, **updates):
+    data = dict(ranknum=issue, version=1.0 if legacy else "1.2",
+                pubdate=["example"] if legacy else "example",
+                main_rank=[dict(avid="av9007199254740993", rank="A", pubdate="original")],
+                second_rank=[], pick_up=[], ed=[], op=[], thanks_list=[dict(avid="av2")])
+    data["Vocaloid_pick_up" if legacy else "oth_pickup"] = [dict(avid="av10")]
+    data.update(updates)
+    return data
+
+
+class FakePages:
+    def __init__(self, replies):
+        self.replies = replies
+        self.attempts = []
+
+    def fetch_issue(self, issue):
+        data = self.replies[issue]
+        self.attempts.append(dict(issue=issue, sent=True, errors=[] if data else ["unavailable"],
+                                  discovered_at=len(self.attempts) + 100))
+        return data
+
+
+class EvocalrankTest(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+
+    def sample(self, issues, replies):
+        template = Evocalrank({"issues": issues})
+        template.initialize(self.db)
+        pages = FakePages(replies)
+        hits, windows = template.fetch(100, pages)
+        return template, hits, windows, pages.attempts
+
+    def test_only_explicit_distinct_issue_numbers(self):
+        for issues in (None, [], "1", [1, 1], [True], [0], [-1], [1.0], ["1"], [{}]):
+            with self.subTest(issues=issues), self.assertRaises(ValueError):
+                Evocalrank({"issues": issues})
+        for params in (None, {}, {"issues": [1], "extra": True}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                Evocalrank(params)
+
+    def test_keep_all_appearances_and_original_issue_metadata(self):
+        old = ranking(3, legacy=True, collect_start=1, generate_timestamp=2)
+        current = ranking(5, **{"history-1-year": [{"avid": "AV10"}]})
+        _, hits, windows, attempts = self.sample([3, 5], {3: old, 5: current})
+        self.assertEqual(set(hits), {"9007199254740993", "10"})
+        self.assertEqual([w["status"] for w in windows], ["complete", "complete"])
+        self.assertEqual([w["unique_count"] for w in windows], [2, 2])
+        self.assertEqual(attempts[0]["issue_metadata"],
+                         dict(version=1.0, pubdate=["example"], collect_start=1, generate_timestamp=2))
+        self.assertEqual(hits["9007199254740993"][0], dict(
+            source="evocalrank", issue=3, section="main_rank", position=1, rank="A",
+            avid="av9007199254740993", pubdate_raw="original", request=1, discovered_at=100))
+        self.assertEqual([o["section"] for o in hits["10"]],
+                         ["Vocaloid_pick_up", "history-1-year", "oth_pickup"])
+        self.assertEqual([o["request"] for o in hits["10"]], [1, 2, 2])
+        self.assertIsNone(hits["10"][0]["rank"])
+
+    def test_retry_partial_and_failed_issues_without_reexporting_known_aids(self):
+        broken = ranking(2, main_rank=[{}, {"avid": "av0"}, {"avid": "av20"}], extra=[])
+        del broken["ed"]
+        template, hits, windows, attempts = self.sample([1, 2, 3], {1: None, 2: broken, 3: ranking(3)})
+        self.assertEqual([w["status"] for w in windows], ["failed", "partial", "complete"])
+        self.assertEqual([w["unique_count"] for w in windows], [None, 2, 2])
+        self.assertEqual(attempts[1]["unknown_sections"], ["extra"])
+        self.assertIn("invalid section ed", attempts[1]["errors"])
+        self.assertIn("invalid avid at main_rank/2", attempts[1]["errors"])
+        self.assertEqual(hits["20"][0]["position"], 3)
+        with self.db:
+            template.on_exported(self.db, "first", template.select_new(self.db, hits))
+        self.assertEqual(self.sample([3, 1], {1: None})[2],
+                         [dict(issue=1, status="failed", attempts=1, unique_count=None)])
+        fixed = ranking(2, main_rank=[{"avid": "av20"}, {"avid": "av21"}])
+        template, hits, windows, _ = self.sample([1, 2, 3], {1: ranking(1), 2: fixed})
+        self.assertEqual([w["issue"] for w in windows], [1, 2])
+        self.assertEqual([o["issue"] for o in hits["10"]], [1, 2])
+        new = template.select_new(self.db, hits)
+        self.assertEqual(set(new), {"21"})
+        with self.db:
+            template.on_exported(self.db, "second", new)
+        self.assertEqual(self.sample([1, 2, 3], {})[1:], ({}, [], []))
+        template, hits, _, _ = self.sample([3, 4], {4: ranking(4)})
+        self.assertEqual(template.select_new(self.db, hits), {})
+        with self.db:
+            template.on_exported(self.db, "third", {})
+        self.assertEqual(self.sample([4], {})[1:], ({}, [], []))
+
+    def test_invalid_headers_and_empty_issues_cannot_be_completed(self):
+        for bad in (ranking(2), ranking(1, ranknum=True), ranking(1, pubdate=[" "]),
+                    ranking(1, version=9), ranking(1, main_rank=[], oth_pickup=[])):
+            with self.subTest(data=bad):
+                template, hits, windows, attempts = self.sample([1], {1: bad})
+                self.assertEqual(hits, {})
+                self.assertEqual(windows[0]["status"], "failed")
+                self.assertTrue(attempts[0]["errors"])
+                with self.db:
+                    template.on_exported(self.db, "failed", {})
+        self.assertTrue(self.sample([1], {1: ranking(1)})[1])
+
+    def test_issue_and_export_state_roll_back_together(self):
+        template, hits, _, _ = self.sample([1], {1: ranking(1)})
+        template.on_exported(self.db, "aborted", hits)
+        self.db.rollback()
+        template, again, _, _ = self.sample([1], {1: ranking(1)})
+        self.assertEqual(template.select_new(self.db, again), hits)
