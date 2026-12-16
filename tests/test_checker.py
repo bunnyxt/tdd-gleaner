@@ -17,7 +17,7 @@ from pathlib import Path
 
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
-from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, RateLimited, fetch_snapshot, judge
+from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
 from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
 
@@ -172,6 +172,134 @@ def write_config(directory, **overrides):
     return directory / "checker.json"
 
 
+class FakeSocksProxy:
+    """A one-connection-at-a-time SOCKS5 proxy that maps every name to 127.0.0.1."""
+
+    def __init__(self, refuse=False):
+        import socket
+        self.refuse = refuse  # answer CONNECT with "host unreachable", as when the exit is offline
+        self.names = []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        import socket
+        import struct
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            with client:
+                client.recv(3)
+                client.sendall(b"\x05\x00")
+                head = client.recv(5)
+                name = client.recv(head[4]).decode()
+                port = struct.unpack(">H", client.recv(2))[0]
+                self.names.append(name)
+                if self.refuse:
+                    client.sendall(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
+                    continue
+                upstream = socket.create_connection(("127.0.0.1", port))
+                client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack(">H", port))
+                self._pipe(client, upstream)
+
+    @staticmethod
+    def _pipe(a, b):
+        import select
+        with b:
+            while True:
+                ready, _, _ = select.select([a, b], [], [], 5)
+                if not ready:
+                    return
+                for src in ready:
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    (b if src is a else a).sendall(data)
+
+    def close(self):
+        self.server.close()
+
+
+class ProxyTest(unittest.TestCase):
+    def test_model_request_goes_through_the_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from gleaner.checker.proxy import socks_transport
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.headers["Host"], self.headers["Authorization"],
+                             self.rfile.read(int(self.headers["Content-Length"]))))
+                payload = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        proxy = FakeSocksProxy()
+        try:
+            send = socks_transport(f"socks5h://127.0.0.1:{proxy.port}")
+            port = server.server_address[1]
+            result = send(f"http://model.invalid:{port}/v1/ask", {"Authorization": "Bearer k"}, b"{}", 5)
+            self.assertEqual((result.status, result.body), (200, b'{"ok": true}'))
+            self.assertEqual(proxy.names, ["model.invalid"])  # the proxy resolved the name
+            self.assertEqual(seen, [(f"model.invalid:{port}", "Bearer k", b"{}")])
+        finally:
+            proxy.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_unreachable_proxy_raises(self):
+        import socket
+        from gleaner.checker.proxy import ProxyUnavailable, socks_transport
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            port = probe.getsockname()[1]
+        with self.assertRaises(ProxyUnavailable):  # nothing listens: connection refused
+            socks_transport(f"socks5h://127.0.0.1:{port}")("https://model.invalid/v1", {}, b"{}", 2)
+        proxy = FakeSocksProxy(refuse=True)
+        try:
+            with self.assertRaises(ProxyUnavailable):  # the proxy cannot reach the provider
+                socks_transport(f"socks5h://127.0.0.1:{proxy.port}")("https://model.invalid/v1", {}, b"{}", 2)
+        finally:
+            proxy.close()
+
+    def test_shadow_reports_provider_and_proxy_errors(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from gleaner.checker import cli
+        from gleaner.checker.pipeline import Snapshot
+        from gleaner.checker.proxy import ProxyUnavailable
+        snapshot = Snapshot(5, "ok", "ok", "ok", input_text="{}")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(write_config(tmp))
+            for error in (ProviderStop("config_error: http_451"), ProxyUnavailable("refused")):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "k"}), \
+                        mock.patch("gleaner.checker.pipeline.fetch_snapshot", return_value=snapshot), \
+                        mock.patch("gleaner.checker.pipeline.judge", side_effect=error), \
+                        contextlib.redirect_stderr(err):
+                    code = cli.main(["--config", path, "shadow", "5"])
+                self.assertEqual(code, 4)
+                self.assertIn("error:", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+
+    def test_region_block_stops_the_provider(self):
+        def blocked(url, headers, body, timeout):
+            return HttpResult(451, b'{"title": "not available in your region", "status": 451}', {})
+        with self.assertRaises(ProviderStop):
+            judge(_spec(), "k", "{}", transport=blocked, sleep=lambda s: None)
+
+
 class ConfigTest(unittest.TestCase):
     def test_load_and_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +307,13 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual((cfg.schema, cfg.message_table, cfg.threads), ("tdd_gleaner", "public.tdd_video_track_message", 1))
             with self.assertRaises(ConfigError):
                 load(write_config(tmp, message_table="tdd_video_track_message"))
+            self.assertIsNone(cfg.checker.model_proxy)
+            checker = {"name": "jev-1.14.0/test", "model": "jev-1.14.0", "questions": "questions.json"}
+            proxied = load(write_config(tmp, checker=dict(checker, model_proxy="socks5h://127.0.0.1:1080")))
+            self.assertEqual(proxied.checker.model_proxy, "socks5h://127.0.0.1:1080")
+            for bad in ("http://127.0.0.1:1080", "socks5h://127.0.0.1", "socks5h://127.0.0.1:0", 1080):
+                with self.assertRaises(ConfigError):
+                    load(write_config(tmp, checker=dict(checker, model_proxy=bad)))
             with self.assertRaises(ConfigError):
                 load(write_config(tmp, policies={"new": {"name": "x", "type": "stop", "uses_voicebank": 0.1,
                                                          "is_vocal_work": 0.1},
@@ -465,6 +600,28 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(store.complete(conn, self.runtime.ctx, stale, snap, None), "lost")
             self.assertEqual(store.complete(conn, self.runtime.ctx, fresh, snap, None), "done")
         self.assertEqual(self.q("SELECT count(*) FROM decision")[0][0], 1)
+
+    def test_proxy_outage_pauses_without_using_tries(self):
+        from gleaner.checker.proxy import ProxyUnavailable
+
+        def down(url, headers, body, timeout):
+            raise ProxyUnavailable("ConnectionRefusedError")
+
+        self.video(82, 0.9, 0.9)
+        self.submit("k", [82])
+        self.runtime.transport = down
+        self.assertTrue(self.runtime.work_once(self.service, self.log))
+        self.assertFalse(self.runtime.guards.can_work())  # everyone waits for the proxy
+        self.assertEqual(self.q("SELECT status, tries FROM job")[0], ("pending", 0))
+        self.assertEqual(self.q("SELECT count(*) FROM decision")[0][0], 0)
+        self.assertEqual(self.runtime.guards.model_calls, 0)  # the refused attempt is not a call
+        # The proxy comes back: the job is judged normally.
+        self.runtime.transport = lambda *a: model_transport(self.probabilities)(*a)
+        self.runtime.guards.proxy_until = 0.0
+        self.q("UPDATE job SET not_before = now() RETURNING id")
+        self.drain()
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 82"), [("policy_include",)])
+        self.assertEqual(self.runtime.guards.proxy_backoff, 0.0)
 
     def test_rate_limit_releases_without_counting(self):
         self.videos[81] = api_error("video_view", "http_error", 412)

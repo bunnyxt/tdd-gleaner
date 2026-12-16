@@ -42,7 +42,8 @@ def parser(prog):
 
 def cmd_shadow(args) -> int:
     from ..service import BilibiliService
-    from .pipeline import AttemptLog, RateLimited, fetch_snapshot, judge
+    from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
+    from .proxy import ProxyUnavailable
 
     config = load(args.config)
     aid = parse_aid(args.aid)
@@ -57,7 +58,21 @@ def cmd_shadow(args) -> int:
            "snapshot": {"status": snapshot.status, "attempts": snapshot.attempts, "error": snapshot.error,
                         "input_text": snapshot.input_text}}
     if snapshot.status == "ok":
-        j = judge(config.checker, api_key(config), snapshot.input_text)
+        kwargs = {}
+        if config.checker.model_proxy:
+            from .proxy import socks_transport
+            kwargs["transport"] = socks_transport(config.checker.model_proxy)
+        try:
+            j = judge(config.checker, api_key(config), snapshot.input_text, **kwargs)
+        except ProviderStop as exc:
+            print(f"error: the model provider refused ({exc})", file=sys.stderr)
+            return 4
+        except ProxyUnavailable as exc:
+            print(f"error: the model proxy is unavailable ({exc})", file=sys.stderr)
+            return 4
+        except BudgetExhausted as exc:  # shadow sets no budget; kept for completeness
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
         out["judgment"] = {"status": j.status, "probabilities": j.probabilities, "returned_model": j.returned_model,
                            "input_tokens": j.input_tokens, "latency_ms": j.latency_ms, "error": j.error}
         if j.status == "ok":
