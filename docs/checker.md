@@ -166,8 +166,12 @@ version control. Relative paths are resolved from the file's directory.
 
 - `GLEANER_CHECKER_DSN` overrides `database.dsn`. Keep the password in a libpq
   password file, not in the configuration.
-- `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080`, sends
-  model requests, and only those, through a SOCKS5 proxy. Use it when the
+- `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080` or a
+  list of such addresses, sends model requests, and only those, through a
+  SOCKS5 proxy. Each worker thread keeps one connection open and reuses it, and
+  threads are spread across the listed proxies in turn. Over a long or busy
+  path, several proxies (for example one SSH tunnel each) carry more traffic
+  than one. Use it when the
   host cannot reach the provider directly, for example with a tunnel opened
   from another machine by `ssh -N -R 127.0.0.1:1080 <host>`. The proxy resolves
   names and TLS runs end to end, so the proxy does not see the key. Bilibili

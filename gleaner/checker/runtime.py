@@ -238,4 +238,7 @@ class Runtime:
         self.stop.set()
         for thread in self.threads_started:
             thread.join(timeout=30)
+        close = getattr(self.transport, "close", None)
+        if close:
+            close()  # kept model connections
         self.pool.close()
