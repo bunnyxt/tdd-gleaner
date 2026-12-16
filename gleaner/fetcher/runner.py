@@ -1,6 +1,7 @@
 """Run a single instance and publish an immutable, file-only candidate batch."""
 
 import json
+import os
 import sqlite3
 import time
 import uuid
@@ -9,9 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..discovery_runtime import AlreadyRunning, runtime
-from ..discovery_worker import discovery_transport
 from ..util import canonical_json, sha256_file
 from .history import History
+from .pages import Pages
 
 
 def write_rows(path, manifest, rows):
@@ -54,14 +55,17 @@ def publish_pending(db, home, history):
             db.execute("DELETE FROM pending_exports WHERE directory=?", (relative,))
 
 
-def collect(instance, manifest, staging, transport, agents, sleep, db):
+def collect(instance, manifest, staging, transport, config, sleep, db, deadline):
     template = instance.build()
     with db:
         template.initialize(db)
-    if transport is None:
-        transport = discovery_transport({})
-    candidates, attempts, windows = template.fetch(
-        staging, manifest["started_at"], transport, agents, sleep=sleep)
+    if config is None:
+        config = os.environ.get("GLEANER_BILIBILI_CONFIG")
+        if not config:
+            raise ValueError("set GLEANER_BILIBILI_CONFIG to a private service configuration file")
+    pages = Pages(staging, config, transport=transport, sleep=sleep, deadline=deadline)
+    candidates, windows = template.fetch(manifest["scheduled_at"] or manifest["started_at"], pages)
+    attempts = pages.attempts
     states = {window["status"] for window in windows}
     status = "partial"
     if states == {"complete"}:
@@ -70,16 +74,17 @@ def collect(instance, manifest, staging, transport, agents, sleep, db):
         status = "failed"
     errors = [error for attempt in attempts for error in attempt["errors"]]
     errors.extend(w["error"] for w in windows if w.get("error"))
-    manifest.update(status=status, attempts=attempts, windows=windows, requests=len(attempts),
-                    failed_attempts=sum(bool(a["errors"]) for a in attempts),
+    manifest.update(status=status, attempts=attempts, windows=windows,
+                    requests=sum(a["sent"] for a in attempts),
+                    failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts),
                     error=errors[-1] if errors and status != "complete" else None)
     new = template.select_new(db, candidates)
     seal(staging, manifest, candidates, new)
     return template, new
 
 
-def run_instance(root: Path, instance, scheduled=None, *, transport=None, agents=None,
-                 sleep=time.sleep):
+def run_instance(root: Path, instance, scheduled=None, *, transport=None, config=None,
+                 sleep=time.sleep, deadline=None):
     if not instance.enabled:
         raise ValueError("instance is disabled")
     history = History(root)
@@ -99,8 +104,7 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, agents
         with runtime(root / "data", owner), closing(sqlite3.connect(home / "state.sqlite")) as db:
             db.execute("CREATE TABLE IF NOT EXISTS pending_exports (directory TEXT PRIMARY KEY)")
             publish_pending(db, home, history)
-            template, new = collect(instance, manifest, staging, transport,
-                                    agents or ["Gleaner/0.1"], sleep, db)
+            template, new = collect(instance, manifest, staging, transport, config, sleep, db, deadline)
             with db:
                 template.on_exported(db, run_id, new)
                 db.execute("INSERT INTO pending_exports VALUES (?)",

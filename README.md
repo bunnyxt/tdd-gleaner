@@ -23,8 +23,8 @@ with `python -m pip install '.[fetcher]'`. See the [file-only trial guide](docs/
 for `tdd-gl fetcher`, independent instance state, and schedule history.
 
 The [shared API clients](docs/services.md) provide single-page Bilibili requests
-and direct ranking reads. The existing discovery and evaluation commands still
-use their original transports.
+and direct ranking reads. Both scheduled templates use the Bilibili client.
+Standalone discovery and evaluation commands retain their original transports.
 
 ## Experiment store
 

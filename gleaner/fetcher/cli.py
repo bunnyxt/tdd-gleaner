@@ -34,6 +34,7 @@ def parser(prog):
     run = commands.add_parser("run", help="run a single instance once")
     run.add_argument("id")
     run.add_argument("--scheduled-at", type=int, help=argparse.SUPPRESS)
+    run.add_argument("--deadline", type=int, help=argparse.SUPPRESS)
     run.add_argument("--config-sha256", help=argparse.SUPPRESS)
     plan = commands.add_parser("apply", help="prepare a finite local cron plan")
     plan.add_argument("--hours", type=int, required=True)
@@ -59,11 +60,7 @@ def execute(root, args):
         instance = instances(root, args.id)[args.id]
         if args.config_sha256 and args.config_sha256 != instance.digest:
             raise ValueError("configuration changed since the plan was prepared")
-        agents = json.loads(os.environ.get("GLEANER_USER_AGENTS", '["Gleaner/0.1"]'))
-        if not isinstance(agents, list) or not agents or not all(
-                isinstance(a, str) and a.strip() and a.isascii() and a.isprintable() for a in agents):
-            raise ValueError("expected a JSON list of user agents")
-        result = run_instance(root, instance, args.scheduled_at, agents=agents)
+        result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline)
         return {k: v for k, v in result.items() if k not in ("attempts", "params")}
     if command == "apply":
         return apply(root, args.hours, args.timezone)

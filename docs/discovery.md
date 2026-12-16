@@ -20,12 +20,12 @@ schedule: "*/10 * * * *"
 params:
   keyword: "Example song"
   lookback_hours: [24, 12, 1]
-  retries: 3
-  delay_seconds: 3
 ```
 
-Use the [listing worker configuration](#transport-and-upstream-limits).
-Optionally set `GLEANER_USER_AGENTS` to a JSON array of header values.
+Set `GLEANER_BILIBILI_CONFIG` to a private [service JSON file](services.md).
+When migrating an instance, move `delay_seconds` to the service and replace
+`retries` with `max_attempts` equal to the old retries plus one. Move agent
+lists to the same file. Use workers serving the four original API paths.
 Configuration checks and history queries require no worker access.
 
 ```sh
@@ -50,8 +50,12 @@ cutoff. Publication times are filtered locally to each half-open window.
 An aid found in several windows retains every origin. The manifest shows
 each window's unique count, contribution beyond preceding windows, whether
 more pages were reported, and any failed attempts. A complete sample can
-have additional pages. A failed window leaves other windows usable. Only
-timeouts and gateway errors (502/504) are retried, up to `retries` extra times.
+have additional pages. A failed window leaves other windows usable.
+The shared client handles retries. Each send records its call ID, attempt,
+worker and agent IDs, response hash when available, and outcome. Scheduled
+runs use the planned time as the cutoff and limit the request budget to
+the next slot for the same instance or the trial end. An unsent page has
+`sent: false` and does not count as an HTTP attempt.
 
 The template owns its keyword binding and deduplication in
 `data/<id>/state.sqlite`. Published packages live under
@@ -87,8 +91,6 @@ params:
   mids: ["10001", "10002"]
   lookback_hours: 24
   pages: 4
-  retries: 3
-  delay_seconds: 3
 ```
 
 Each invocation visits every listed author. Use distinct positive decimal IDs.
@@ -207,7 +209,7 @@ implemented. Other run modes do not write to this queue.
 
 ## Transport and upstream limits
 
-For listings, set the trusted HTTPS endpoint in the runtime environment via
+For standalone discovery listings, set the trusted HTTPS endpoint via
 `DISCOVERY_WORKER_URL`. Existing private configs with a `worker` object also work.
 Each request is a GET with the original listing query parameters and selected
 User-Agent. The client reads the HTTP status and response bytes directly.

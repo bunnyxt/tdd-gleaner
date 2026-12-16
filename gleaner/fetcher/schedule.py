@@ -82,6 +82,11 @@ def trial(root):
         previous = history.history(None, plan["start"], plan["end"])
         started = {(r["fetcher_id"], r["scheduled_at"]) for r in previous if r["run_id"]}
         children = {}
+        deadlines = {}
+        upcoming = {}
+        for name, due in reversed(plan["slots"]):
+            deadlines[name, due] = upcoming.get(name, plan["end"])
+            upcoming[name] = due
         for name, due in plan["slots"]:
             if (name, due) in started:
                 continue
@@ -90,6 +95,7 @@ def trial(root):
                 continue  # Keep a missing slot visible instead of backdating a new search.
             command = [sys.executable, "-I", "-m", "gleaner", "fetcher", "--root", str(root),
                        "run", name, "--scheduled-at", str(due),
+                       "--deadline", str(deadlines[name, due]),
                        "--config-sha256", plan["instances"][name]["config_sha256"]]
             children[subprocess.Popen(command, cwd=root)] = (name, due)
         wait_until(plan["end"], children, history)

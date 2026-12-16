@@ -1,33 +1,27 @@
 """First-page WBI keyword samples with independent, per-instance export state."""
 
 import sqlite3
-import time
-from pathlib import Path
 
-from ..discover import fetch_page
 from .exports import ExportedAids
 
 
 class RecentKeyword(ExportedAids):
     def __init__(self, params):
-        allowed = {"keyword", "lookback_hours", "retries", "delay_seconds"}
+        if isinstance(params, dict) and params.keys() & {"retries", "delay_seconds"}:
+            raise ValueError("move retries and delay_seconds to the service config "
+                             "as max_attempts (retries + 1) and delay_seconds")
+        allowed = {"keyword", "lookback_hours"}
         if not isinstance(params, dict) or params.keys() - allowed:
             raise ValueError("unexpected recent-keyword parameters")
         self.keyword = params.get("keyword")
         if (not isinstance(self.keyword, str) or not self.keyword.strip()
-                or self.keyword != self.keyword.strip()
+                or self.keyword != self.keyword.strip() or self.keyword.strip("\ufeff") != self.keyword
                 or len(self.keyword.encode("utf-16-le")) > 200):
             raise ValueError("expected one keyword of at most 100 UTF-16 units")
         hours = params.get("lookback_hours")
         if not isinstance(hours, list) or not hours or any(type(h) is not int or h <= 0 for h in hours):
             raise ValueError("lookback_hours must be a nonempty list of positive integers")
         self.lookback_hours = tuple(hours)
-        self.retries = params.get("retries", 3)
-        self.delay_seconds = params.get("delay_seconds", 3)
-        if type(self.retries) is not int or self.retries < 0:
-            raise ValueError("retries must be a nonnegative integer")
-        if type(self.delay_seconds) is not int or self.delay_seconds < 2:
-            raise ValueError("delay_seconds must be an integer of at least 2")
 
     def initialize(self, db: sqlite3.Connection):
         db.execute("""CREATE TABLE IF NOT EXISTS recent_keyword (
@@ -39,25 +33,18 @@ class RecentKeyword(ExportedAids):
             raise ValueError("instance already bound to another keyword")
         super().initialize(db)
 
-    def fetch(self, directory: Path, end: int, transport, user_agents: list, sleep=time.sleep):
+    def fetch(self, end: int, pages):
         """Sample every configured window against a common, exclusive cutoff."""
         if type(end) is not int or end <= max(self.lookback_hours) * 3600:
             raise ValueError("window must start after the Unix epoch")
-        if not user_agents:
-            raise ValueError("expected at least one user agent")
-        attempts, windows, candidates = [], [], {}
+        windows, candidates = [], {}
         target = {"keyword": self.keyword, "search_api": "wbi"}
-        for index, hours in enumerate(self.lookback_hours):
+        for hours in self.lookback_hours:
             start = end - hours * 3600
-            agent = user_agents[index % len(user_agents)]
             hits = {}
-            for retry in range(self.retries + 1):
-                sleep(self.delay_seconds * (1 + retry))
-                fetch_page(directory, attempts, target, 1, start, end, agent, transport, hits)
-                record = attempts[-1]
-                record.update(retry=retry, lookback_hours=hours)
-                if not record.get("timed_out") and record.get("status") not in (502, 504):
-                    break
+            first = len(pages.attempts)
+            pages.fetch(target, 1, start, end, hours, hits)
+            record = pages.attempts[-1]
 
             status = "complete"
             if record["errors"]:
@@ -73,10 +60,11 @@ class RecentKeyword(ExportedAids):
             windows.append(dict(
                 start=start, end=end, lookback_hours=hours, status=status,
                 unique_count=len(hits) if status != "failed" else None,
-                added_count=added_count, more_pages=more_pages, attempts=retry + 1,
+                added_count=added_count, more_pages=more_pages,
+                attempts=sum(a["sent"] for a in pages.attempts[first:]),
             ))
             for aid, origins in hits.items():
                 for origin in origins:
                     origin.update(lookback_hours=hours, start=start, end=end)
                 candidates.setdefault(aid, []).extend(origins)
-        return candidates, attempts, windows
+        return candidates, windows

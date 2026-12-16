@@ -1,17 +1,17 @@
 """Sample recent uploads for every configured author on each invocation."""
 
 import sqlite3
-import time
-from pathlib import Path
 
-from ..discover import fetch_page
 from ..util import parse_aid
 from .exports import ExportedAids
 
 
 class RecentUploader(ExportedAids):
     def __init__(self, params):
-        allowed = {"mids", "lookback_hours", "pages", "retries", "delay_seconds"}
+        if isinstance(params, dict) and params.keys() & {"retries", "delay_seconds"}:
+            raise ValueError("move retries and delay_seconds to the service config "
+                             "as max_attempts (retries + 1) and delay_seconds")
+        allowed = {"mids", "lookback_hours", "pages"}
         if not isinstance(params, dict) or params.keys() - allowed:
             raise ValueError("unexpected recent-uploader parameters")
         mids = params.get("mids")
@@ -26,12 +26,10 @@ class RecentUploader(ExportedAids):
             raise ValueError("duplicate mid")
         self.lookback_hours = params.get("lookback_hours", 24)
         self.pages = params.get("pages", 2)
-        self.retries = params.get("retries", 3)
-        self.delay_seconds = params.get("delay_seconds", 3)
-        for name, minimum in (("lookback_hours", 1), ("pages", 1), ("retries", 0), ("delay_seconds", 2)):
-            value = getattr(self, name)
-            if type(value) is not int or value < minimum:
-                raise ValueError(f"{name} must be an integer of at least {minimum}")
+        if type(self.lookback_hours) is not int or self.lookback_hours < 1:
+            raise ValueError("lookback_hours must be a positive integer")
+        if type(self.pages) is not int or self.pages < 1:
+            raise ValueError("pages must be a positive integer")
         self.known_mids = set()
         self.completed = set()
 
@@ -51,24 +49,15 @@ class RecentUploader(ExportedAids):
             ((mid, run_id) for mid in self.completed - self.known_mids),
         )
 
-    def _sample(self, directory, mid, start, end, transport, user_agents, sleep, attempts):
+    def _sample(self, mid, start, end, pages):
         hits = {}
-        first = len(attempts)
+        first = len(pages.attempts)
         status = "partial"
         window_error = None
         sparse_tail = None
         for page in range(1, self.pages + 1):
-            agent = user_agents[len(attempts) % len(user_agents)]
-            for retry in range(self.retries + 1):
-                sleep(self.delay_seconds * (1 + retry))
-                done = fetch_page(directory, attempts, {"mid": mid}, page, start, end,
-                                  agent, transport, hits)
-                record = attempts[-1]
-                record.update(retry=retry, lookback_hours=self.lookback_hours)
-                if (not record.get("timed_out") and record.get("status") not in (502, 504)
-                        and record.get("code") != -504):
-                    break
-
+            done = pages.fetch({"mid": mid}, page, start, end, self.lookback_hours, hits)
+            record = pages.attempts[-1]
             if record["errors"]:
                 if page == 1 and not hits:
                     status = "failed"
@@ -102,26 +91,26 @@ class RecentUploader(ExportedAids):
         baseline = mid not in self.known_mids
         if baseline and status != "complete":
             baseline = None  # Still waiting for the first complete observation.
+        sent = [attempt for attempt in pages.attempts[first:] if attempt["sent"]]
         window = dict(mid=mid, start=start, end=end, lookback_hours=self.lookback_hours,
-                      status=status, baseline=baseline, pages=page, attempts=len(attempts) - first,
+                      status=status, baseline=baseline, pages=len({a["page"] for a in sent}),
+                      attempts=len(sent),
                       unique_count=len(hits) if status != "failed" else None)
         if window_error:
             window["error"] = window_error
         return hits, window
 
-    def fetch(self, directory: Path, end: int, transport, user_agents: list, sleep=time.sleep):
+    def fetch(self, end: int, pages):
         if type(end) is not int or end <= self.lookback_hours * 3600:
             raise ValueError("window must start after the Unix epoch")
-        if not user_agents:
-            raise ValueError("expected at least one user agent")
         self.completed.clear()
         start = end - self.lookback_hours * 3600
-        attempts, windows, candidates = [], [], {}
+        windows, candidates = [], {}
         for mid in self.mids:
-            hits, window = self._sample(directory, mid, start, end, transport, user_agents, sleep, attempts)
+            hits, window = self._sample(mid, start, end, pages)
             windows.append(window)
             for aid, origins in hits.items():
                 for origin in origins:
                     origin.update(start=start, end=end, baseline=window["baseline"])
                 candidates.setdefault(aid, []).extend(origins)
-        return candidates, attempts, windows
+        return candidates, windows

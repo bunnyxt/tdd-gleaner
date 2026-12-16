@@ -21,17 +21,21 @@ class RunnerTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.instance = Instance("example", "recent-keyword", True, "*/5 * * * *", PARAMS, "digest")
+        self.config = {"workers": [{"id": "example", "url": "https://example.invalid"}]}
         clock = patch("time.time", return_value=END)
         clock.start()
         self.addCleanup(clock.stop)
 
     def run_sample(self):
-        transport = Mock(side_effect=[page((1, 12)), (412, b"unavailable"), page((1, 12), (2, 18))])
-        return run_instance(self.root, self.instance, transport=transport, sleep=lambda _: None)
+        transport = Mock(side_effect=[page((1, 12))] + [(412, b"unavailable")] * 4 +
+                         [page((1, 12), (2, 18))])
+        return run_instance(self.root, self.instance, config=self.config, transport=transport, sleep=lambda _: None)
 
     def test_partial_batch_is_sealed_and_replay_does_not_duplicate(self):
         first = self.run_sample()
         self.assertEqual(first["status"], "partial")
+        self.assertEqual((first["requests"], first["failed_attempts"]), (6, 4))
+        self.assertNotIn("example.invalid", json.dumps(first))
         self.assertEqual((first["locally_queued"], first["submitted"]), (2, 0))
         history = History(self.root)
         directory = self.root / history.show(first["run_id"])["directory"]
@@ -61,9 +65,9 @@ class RunnerTest(unittest.TestCase):
 
     def test_no_response_is_distinct_from_an_empty_sample(self):
         failure = run_instance(self.root, self.instance, transport=Mock(return_value=(412, b"")),
-                               sleep=lambda _: None)
+                               config=self.config, sleep=lambda _: None)
         empty = run_instance(self.root, self.instance, transport=Mock(return_value=page()),
-                             sleep=lambda _: None)
+                             config=self.config, sleep=lambda _: None)
         self.assertEqual((failure["status"], failure["candidates"]), ("failed", None))
         self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
 
@@ -71,7 +75,7 @@ class RunnerTest(unittest.TestCase):
         instance = Instance("authors", "recent-uploader", True, "*/10 * * * *",
                             dict(mids=[1, 2], pages=1), "digest")
         replies = [archive(post(1), post(2), total=3), archive(post(4))]
-        result = run_instance(self.root, instance, transport=Mock(side_effect=replies),
+        result = run_instance(self.root, instance, config=self.config, transport=Mock(side_effect=replies),
                               sleep=lambda _: None)
         self.assertEqual(result["status"], "partial")
         self.assertEqual((result["requests"], result["failed_attempts"]), (2, 0))
@@ -80,6 +84,20 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["windows"][0]["error"], result["error"])
         self.assertIsNone(result["windows"][0]["baseline"])
         self.assertTrue(result["windows"][1]["baseline"])
+
+    def test_deadline_preserves_completed_windows_and_counts_only_sends(self):
+        config = self.root / "api.json"
+        config.write_text(json.dumps(self.config))
+        transport = Mock(return_value=page((1, 12)))
+        with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(config)):
+            result = run_instance(self.root, self.instance, END - 1, deadline=END + 1, transport=transport)
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual([w["attempts"] for w in result["windows"]], [1, 0, 0])
+        self.assertEqual(result["windows"][0]["end"], END - 1)
+        self.assertEqual((result["requests"], result["failed_attempts"]), (1, 0))
+        self.assertEqual(result["locally_queued"], 1)
+        self.assertEqual(result["error"], "deadline")
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_file_registration_and_finite_cron_plan(self):

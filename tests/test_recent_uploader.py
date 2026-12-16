@@ -3,9 +3,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from gleaner.fetcher.pages import Pages
 from gleaner.fetcher.recent_uploader import RecentUploader
 
 
@@ -26,7 +27,7 @@ class RecentUploaderTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
 
-    def sample(self, mids, replies, **options):
+    def sample(self, mids, replies, max_attempts=4, deadline=None, **options):
         self.template = RecentUploader(dict(mids=mids, **options))
         with self.db:
             self.template.initialize(self.db)
@@ -34,7 +35,12 @@ class RecentUploaderTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         directory = Path(temp.name)
         (directory / "raw").mkdir()
-        return self.template.fetch(directory, END, Mock(side_effect=replies), ["Example/1"], Mock())
+        self.transport = Mock(side_effect=replies)
+        config = dict(workers=[{"id": "sample", "url": "https://worker.invalid"}],
+                      user_agents=["Example/1"], max_attempts=max_attempts)
+        pages = Pages(directory, config, transport=self.transport, sleep=Mock(), deadline=deadline)
+        hits, windows = self.template.fetch(END, pages)
+        return hits, pages.attempts, windows
 
     def export(self, hits, run_id):
         with self.db:
@@ -44,13 +50,14 @@ class RecentUploaderTest(unittest.TestCase):
 
     def test_baselines_are_per_author_and_empty_successes_count(self):
         mids = [10, "20", 30]
-        hits, attempts, windows = self.sample(mids, [
-            archive(post(1)), (412, b"unavailable"), archive(),
-        ])
+        hits, attempts, windows = self.sample(
+            mids, [archive(post(1))] + [(412, b"unavailable")] * 4 + [archive()],
+        )
         self.assertEqual([w["status"] for w in windows], ["complete", "failed", "complete"])
         self.assertEqual([w["baseline"] for w in windows], [True, None, True])
         self.assertEqual([w["unique_count"] for w in windows], [1, None, 0])
-        self.assertEqual([a["target"]["mid"] for a in attempts], ["10", "20", "30"])
+        self.assertEqual([a["target"]["mid"] for a in attempts], ["10"] + ["20"] * 4 + ["30"])
+        self.assertEqual([w["attempts"] for w in windows], [1, 4, 1])
         self.assertTrue(hits["1"][0]["baseline"])
         self.assertEqual(self.export(hits, "run-a"), {"1"})
 
@@ -77,10 +84,35 @@ class RecentUploaderTest(unittest.TestCase):
         self.assertEqual(hits["3"][0]["end"], END)
         self.assertTrue(attempts[3]["short_page"])
         self.assertEqual(attempts[2]["retry"], 1)
-        for attempt in attempts:
-            query = parse_qs(urlsplit(attempt["url"]).query)
+        for attempt, request in zip(attempts, self.transport.call_args_list):
+            query = parse_qs(urlsplit(request.args[0]).query, keep_blank_values=True)
             self.assertEqual(query["mid"], [attempt["target"]["mid"]])
             self.assertEqual(query["pn"], [str(attempt["page"])])
+            self.assertEqual(query["keywords"], [""])
+
+    def test_retry_can_recover_one_author_without_repeating_earlier_authors(self):
+        hits, attempts, windows = self.sample(
+            [1, 2], [archive(post(1)), (412, b"unavailable"), archive(post(2))],
+        )
+        self.assertEqual([w["status"] for w in windows], ["complete", "complete"])
+        self.assertEqual([a["attempt"] for a in attempts], [1, 1, 2])
+        self.assertEqual(attempts[1]["call_id"], attempts[2]["call_id"])
+        self.assertEqual(hits["2"][0]["request"], 3)
+        self.assertTrue(hits["2"][0]["baseline"])
+
+    def test_deadline_preserves_the_first_page_and_counts_only_sent_requests(self):
+        with patch("gleaner.fetcher.pages.time.time", return_value=END - 1), \
+                patch("gleaner.service._http.time.monotonic", return_value=10.0):
+            hits, attempts, windows = self.sample(
+                [1, 2], [archive(post(1), post(2), total=4)], deadline=END,
+            )
+        self.assertEqual(set(hits), {"1", "2"})
+        self.assertEqual([a["sent"] for a in attempts], [True, False, False])
+        self.assertEqual([w["status"] for w in windows], ["partial", "failed"])
+        self.assertEqual([w["attempts"] for w in windows], [1, 0])
+        self.assertEqual([w["pages"] for w in windows], [1, 0])
+        self.assertEqual([w["baseline"] for w in windows], [None, None])
+        self.transport.assert_called_once()
 
     def test_sparse_window_crossing_needs_confirmation_on_the_next_page(self):
         def sparse(page, *items):
@@ -104,7 +136,7 @@ class RecentUploaderTest(unittest.TestCase):
         hits, _, windows = self.sample([1, 2, 3], [
             archive(post(1), post(2), total=4), (504, b"timeout"),
             archive(post(2), {"aid": 3}), archive(post(4, 100000), post(5, 95000), total=8),
-        ], retries=0)
+        ], max_attempts=1)
         self.assertEqual([w["status"] for w in windows], ["partial", "partial", "complete"])
         self.assertEqual([o["mid"] for o in hits["2"]], ["1", "2"])
         self.assertIsNone(hits["1"][0]["baseline"])
@@ -143,6 +175,9 @@ class RecentUploaderTest(unittest.TestCase):
         self.assertEqual([a["retry"] for a in attempts], [0, 1, 0, 0])
 
     def test_invalid_parameters(self):
+        for old in ({"retries": 3}, {"delay_seconds": 3}):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "service.*max_attempts"):
+                RecentUploader(dict(mids=[1], **old))
         for mids in [None, [], "12", [1, "01"], [True], [1.1], [" 1"], ["-1"], [0]]:
             with self.subTest(mids=mids), self.assertRaises(ValueError):
                 RecentUploader({"mids": mids})

@@ -3,9 +3,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from gleaner.fetcher.pages import Pages
 from gleaner.fetcher.recent_keyword import RecentKeyword
 
 
@@ -21,7 +22,7 @@ def page(*rows, total=None):
 
 
 class RecentKeywordTest(unittest.TestCase):
-    def sample(self, replies, **overrides):
+    def sample(self, replies, deadline=None, **overrides):
         template = RecentKeyword(dict(PARAMS, **overrides))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -29,7 +30,11 @@ class RecentKeywordTest(unittest.TestCase):
         (self.directory / "raw").mkdir()
         self.transport = Mock(side_effect=replies)
         self.sleep = Mock()
-        return template.fetch(self.directory, END, self.transport, ["Example/1", "Example/2"], self.sleep)
+        config = dict(workers=[{"id": "sample", "url": "https://worker.invalid"}],
+                      user_agents=["Example/1", "Example/2"], max_attempts=4, delay_seconds=3)
+        pages = Pages(self.directory, config, transport=self.transport, sleep=self.sleep, deadline=deadline)
+        hits, windows = template.fetch(END, pages)
+        return hits, pages.attempts, windows
 
     def test_union_uses_a_single_cutoff_and_keeps_each_origin(self):
         candidates, attempts, windows = self.sample([
@@ -44,8 +49,11 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual([w["added_count"] for w in windows], [2, 1, 1])
         self.assertEqual([w["more_pages"] for w in windows], [True, False, False])
         self.assertEqual([a["filtered"] for a in attempts], [1, 1, 0])
-        for hours, attempt, origin in zip(PARAMS["lookback_hours"], attempts, candidates["2"]):
-            url = urlsplit(attempt["url"])
+        calls = self.transport.call_args_list
+        self.assertEqual(len(calls), 3)
+        for hours, request, origin in zip(PARAMS["lookback_hours"], calls, candidates["2"]):
+            url = urlsplit(request.args[0])
+            self.assertEqual(url.hostname, "worker.invalid")
             query = parse_qs(url.query)
             self.assertEqual(url.path, "/x/web-interface/wbi/search/type")
             self.assertEqual(query["keyword"], ["Example song"])
@@ -55,17 +63,22 @@ class RecentKeywordTest(unittest.TestCase):
             self.assertEqual((origin["start"], origin["end"]), (END - hours * 3600, END))
 
     def test_failed_partial_and_empty_windows_remain_distinct(self):
-        candidates, attempts, windows = self.sample([
-            (412, b"unavailable"), page((11, 100), (False, 100)), page(),
-        ])
+        candidates, attempts, windows = self.sample(
+            [(412, b"unavailable")] * 4 + [page((11, 100), (False, 100)), page()],
+        )
         self.assertEqual(list(candidates), ["11"])
         self.assertEqual([w["status"] for w in windows], ["failed", "partial", "complete"])
         self.assertEqual([w["unique_count"] for w in windows], [None, 1, 0])
         self.assertEqual([w["added_count"] for w in windows], [None, None, None])
         self.assertEqual(attempts[0]["status"], 412)
+        self.assertEqual([w["attempts"] for w in windows], [4, 1, 1])
+        self.assertEqual([a["attempt"] for a in attempts[:4]], [1, 2, 3, 4])
+        self.assertEqual(len({a["call_id"] for a in attempts[:4]}), 1)
+        self.assertEqual(candidates["11"][0]["request"], 5)
         self.assertEqual((self.directory / "raw/1.bin").read_bytes(), b"unavailable")
 
-    def test_transient_retry_keeps_attempt_order_and_continues_other_windows(self):
+    @patch("gleaner.service._http.time.monotonic", return_value=10.0)
+    def test_transient_retry_keeps_attempt_order_and_continues_other_windows(self, _clock):
         candidates, attempts, windows = self.sample(
             [TimeoutError(), (504, b"late"), page((42, 60)), (502, b"failed")] +
             [TimeoutError()] * 3 + [page((43, 60))],
@@ -74,7 +87,21 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual([w["attempts"] for w in windows], [3, 4, 1])
         self.assertEqual([attempt["retry"] for attempt in attempts], [0, 1, 2, 0, 1, 2, 3, 0])
         self.assertEqual([candidates[k][0]["request"] for k in ("42", "43")], [3, 8])
-        self.assertEqual(self.sleep.call_args_list, [call(n) for n in (3, 6, 9, 3, 6, 9, 12, 3)])
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [3, 6, 3, 3, 6, 9, 3])
+
+    def test_legacy_request_policy_must_move_to_the_service(self):
+        for old in ({"retries": 3}, {"delay_seconds": 3}):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "service.*max_attempts"):
+                RecentKeyword(dict(PARAMS, **old))
+
+    def test_expired_windows_are_missing_samples_without_requests(self):
+        hits, attempts, windows = self.sample([], deadline=0)
+        self.assertEqual(hits, {})
+        self.assertEqual([a["sent"] for a in attempts], [False] * 3)
+        self.assertEqual([w["status"] for w in windows], ["failed"] * 3)
+        self.assertEqual([w["attempts"] for w in windows], [0] * 3)
+        self.assertEqual([w["unique_count"] for w in windows], [None] * 3)
+        self.transport.assert_not_called()
 
     def test_exports_are_local_transactional_and_bound_to_the_keyword(self):
         template = RecentKeyword(PARAMS)
@@ -101,6 +128,7 @@ class RecentKeywordTest(unittest.TestCase):
     def test_rejects_invalid_parameters_before_sending_requests(self):
         for invalid in [
             None, {}, {"keyword": "Example"}, dict(PARAMS, keyword=" "),
+            dict(PARAMS, keyword="\ufeffExample"),
             dict(PARAMS, lookback_hours=1), dict(PARAMS, lookback_hours=[]),
             dict(PARAMS, lookback_hours=[1, 0]), dict(PARAMS, lookback_hours=[True]),
             dict(PARAMS, retries=-1), dict(PARAMS, delay_seconds=1), dict(PARAMS, typo=True),

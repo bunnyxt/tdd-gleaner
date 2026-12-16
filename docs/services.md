@@ -2,8 +2,9 @@
 
 Use one synchronous client per calling process. Each method reads one page,
 video, tag list or ranking. The caller owns pagination, row validation, local
-deduplication, archiving and content decisions. Existing discovery and
-evaluation commands still use their original transports.
+deduplication, archiving and content decisions. The scheduled keyword and
+uploader templates use this client. Standalone discovery and evaluation
+commands still use their original transports.
 
 ## Configuration
 
