@@ -44,10 +44,10 @@ async function gcp(path, query, method = "GET", ua = agent, payload = "") {
   return { statusCode: res.statusCode, body: res.body, headers };
 }
 
-function upstream(t, statusCode, chunks) {
+function upstream(t, statusCode, chunks, extra = {}) {
   return t.mock.method(https, "get", (options, respond) => {
     const stream = Readable.from(chunks);
-    const headers = { location: "https://other.invalid/", "x-gleaner-error": "timeout" };
+    const headers = { location: "https://other.invalid/", "x-gleaner-error": "timeout", ...extra };
     respond(Object.assign(stream, { statusCode, headers }));
     return new EventEmitter();
   });
@@ -119,6 +119,16 @@ for (const invoke of [aws, gcp]) {
       const get = upstream(t, statusCode, [body]);
       assert.deepEqual(await invoke(uploads, author), { statusCode, body, headers: {} });
       assert.equal(get.mock.callCount(), 1);
+      get.mock.restore();
+    }
+  });
+
+  test(`${invoke.name} passes back only a Retry-After in seconds`, async t => {
+    for (const [value, expected] of [["1200", { "retry-after": "1200" }], [" 30 ", { "retry-after": "30" }],
+      ["Wed, 21 Oct 2026 07:28:00 GMT", {}], ["-1", {}], ["12345678", {}]]) {
+      const body = Buffer.from("busy");
+      const get = upstream(t, 412, [body], { "retry-after": value });
+      assert.deepEqual(await invoke(tags, "aid=7"), { statusCode: 412, body, headers: expected }, value);
       get.mock.restore();
     }
   });

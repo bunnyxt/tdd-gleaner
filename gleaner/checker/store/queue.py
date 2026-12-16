@@ -7,7 +7,7 @@ from typing import Optional
 from psycopg.types.json import Jsonb
 
 from ..decide import FAILURE_REASONS, State, decide
-from ..pipeline import Judgment, Snapshot
+from ..pipeline import RATE_LIMIT_DELAYS, Judgment, Snapshot, rate_limit_delay
 from .context import Context
 
 
@@ -33,7 +33,7 @@ def claim(conn, lease_seconds: int) -> Optional[Claim]:
 
 
 def release(conn, c: Claim, delay_seconds: float, count_try: bool = False) -> None:
-    """Put a claimed job back, for example while the platform is rate limiting."""
+    """Put a claimed job back, for example while the model proxy is down."""
     with conn.transaction():
         conn.execute("UPDATE job SET status = 'pending', claim_token = NULL, lease_until = NULL,"
                      " not_before = now() + make_interval(secs => %s), tries = tries - %s, updated_at = now()"
@@ -85,6 +85,16 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
         kind, override, policy_id, status, token, tries = job
         if status != "running" or str(token) != c.token:
             return "lost"  # the lease expired and another worker took the job; keep the archive only
+        if snapshot.rate_limited and kind != "override":  # an override decides at once, as for any failed fetch
+            count = conn.execute("UPDATE job SET rate_limits = rate_limits + 1 WHERE id = %s RETURNING rate_limits",
+                                 (c.job_id,)).fetchone()[0]
+            if count <= len(RATE_LIMIT_DELAYS):
+                # Not the video's fault: wait without using a try, while workers move on.
+                conn.execute("UPDATE job SET status = 'pending', claim_token = NULL, lease_until = NULL,"
+                             " snapshot_id = %s, judgment_id = %s, tries = tries - 1,"
+                             " not_before = now() + make_interval(secs => %s), updated_at = now() WHERE id = %s",
+                             (snapshot_id, judgment_id, rate_limit_delay(count, snapshot.retry_after), c.job_id))
+                return "rate_limited"
         transient = (snapshot.status == "failed" and snapshot.transient) or (
             judgment is not None and judgment.status in ("rate_limited", "timeout", "transport_error", "server_error"))
         if transient and tries < ctx.config.max_tries and kind != "override":

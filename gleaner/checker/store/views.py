@@ -2,6 +2,9 @@
 
 from typing import Any, Dict, Optional
 
+from ..decide import FAILURE_REASONS
+from ..pipeline import RATE_LIMIT_DELAYS
+
 
 def _rows(conn, query, params):
     cur = conn.execute(query, params)
@@ -53,5 +56,12 @@ def stats(conn) -> Dict[str, Any]:
     ready = conn.execute("SELECT count(*) FROM job WHERE status = 'pending' AND not_before <= now()").fetchone()[0]
     queue = conn.execute("SELECT count(*) FROM emission_queue").fetchone()[0]
     cost = conn.execute("SELECT count(*), coalesce(sum(cost_usd), 0) FROM judgment").fetchone()
+    limited = conn.execute(
+        "SELECT count(*) FILTER (WHERE j.status = 'pending'),"
+        " count(*) FILTER (WHERE j.status = 'done' AND d.reason <> ALL(%s)),"
+        " count(*) FILTER (WHERE j.status = 'done' AND j.rate_limits > %s)"
+        " FROM job j LEFT JOIN decision d ON d.id = j.decision_id WHERE j.rate_limits > 0",
+        (list(FAILURE_REASONS), len(RATE_LIMIT_DELAYS))).fetchone()
     return {"jobs": jobs, "jobs_ready": ready, "emission_queue": queue,
-            "judgments": cost[0], "judgment_cost_usd": float(cost[1])}
+            "judgments": cost[0], "judgment_cost_usd": float(cost[1]),
+            "rate_limited_jobs": {"waiting": limited[0], "succeeded_after_wait": limited[1], "exhausted": limited[2]}}

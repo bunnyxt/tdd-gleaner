@@ -42,17 +42,16 @@ def parser(prog):
 
 def cmd_shadow(args) -> int:
     from ..service import BilibiliService
-    from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
+    from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
     from .proxy import ProxyUnavailable
 
     config = load(args.config)
     aid = parse_aid(args.aid)
     log = AttemptLog()
     service = BilibiliService(json.loads(config.bilibili.read_text(encoding="utf-8")), on_attempt=log)
-    try:
-        snapshot = fetch_snapshot(service, log, aid)
-    except RateLimited as exc:
-        print(f"error: rate limited ({exc})", file=sys.stderr)
+    snapshot = fetch_snapshot(service, log, aid)
+    if snapshot.rate_limited:
+        print(f"error: rate limited ({snapshot.error})", file=sys.stderr)
         return 3
     out = {"aid": aid, "checker": config.checker.name,
            "snapshot": {"status": snapshot.status, "attempts": snapshot.attempts, "error": snapshot.error,

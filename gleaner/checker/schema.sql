@@ -107,6 +107,7 @@ CREATE TABLE job (
     lease_until timestamptz,
     not_before timestamptz NOT NULL DEFAULT now(),
     tries integer NOT NULL DEFAULT 0,
+    rate_limits integer NOT NULL DEFAULT 0,  -- fetches the platform rate-limited; see RATE_LIMIT_DELAYS
     snapshot_id bigint REFERENCES snapshot (id),
     judgment_id bigint REFERENCES judgment (id),
     decision_id bigint,
