@@ -24,6 +24,14 @@ class ProxyError(OSError):
     """The SOCKS5 proxy refused or broke the connection."""
 
 
+class ProxyUnavailable(Exception):
+    """No stream to the provider could be opened through the proxy.
+
+    Raised instead of returning a failed result: the request never reached the
+    provider, so it says nothing about the video and must not use up its tries.
+    """
+
+
 def parse_proxy(value: str) -> Tuple[str, int]:
     match = PROXY_PATTERN.fullmatch(value)
     if not match or not 0 < int(match.group(2)) < 65536:
@@ -79,12 +87,15 @@ def socks_transport(proxy_url: str) -> Transport:
         host = parts.hostname or ""
         port = parts.port or (443 if secure else 80)
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        connection = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             sock = open_tunnel(proxy, host, port, timeout)
+        except OSError as exc:  # refused, unreachable, handshake or CONNECT failure, timeout
+            raise ProxyUnavailable(f"{type(exc).__name__}: {exc}") from None
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            connection.sock = sock  # closed in finally even if the TLS handshake fails
             if secure:
-                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-            connection.sock = sock
+                connection.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
             connection.request("POST", path, body=body, headers=headers)
             response = connection.getresponse()
             return HttpResult(response.status, response.read(), _kept(response.headers))

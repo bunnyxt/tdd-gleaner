@@ -172,6 +172,9 @@ version control. Relative paths are resolved from the file's directory.
   from another machine by `ssh -N -R 127.0.0.1:1080 <host>`. The proxy resolves
   names and TLS runs end to end, so the proxy does not see the key. Bilibili
   requests do not use it.
+  If the proxy cannot be reached, or cannot reach the provider, workers put
+  the job back without using one of its tries and wait (30 s, doubling to
+  10 minutes), then carry on once the proxy works again.
 - The model key comes from `TYPESAFE_API_KEY`, or from a `jev` entry in the
   `credentials` file.
 - `bilibili` is a [shared client configuration](services.md). Each worker

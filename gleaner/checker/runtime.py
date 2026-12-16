@@ -18,6 +18,7 @@ from ..service import BilibiliService
 from . import store
 from .config import Config
 from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
+from .proxy import ProxyUnavailable
 
 LOG = logging.getLogger("gleaner.checker")
 
@@ -43,6 +44,8 @@ class Guards:
         self.emit = emit
         self.rate_until = 0.0
         self.rate_backoff = 0.0
+        self.proxy_until = 0.0
+        self.proxy_backoff = 0.0
         self.model_calls = 0
         self.cost_usd = 0.0
         self.window = deque(maxlen=config.failure_window)
@@ -55,7 +58,8 @@ class Guards:
 
     def can_work(self) -> bool:
         with self.lock:
-            return not self.reasons and time.monotonic() >= self.rate_until
+            now = time.monotonic()
+            return not self.reasons and now >= self.rate_until and now >= self.proxy_until
 
     def rate_limited(self) -> None:
         with self.lock:
@@ -66,6 +70,19 @@ class Guards:
     def rate_ok(self) -> None:
         with self.lock:
             self.rate_backoff = 0.0
+
+    def proxy_unavailable(self, detail: str) -> None:
+        """The model proxy is down: wait and try again, with backoff. The refused
+        attempt never reached the provider, so it does not count as a call."""
+        with self.lock:
+            self.model_calls = max(0, self.model_calls - 1)
+            self.proxy_backoff = min(max(30.0, self.proxy_backoff * 2), 600.0)
+            self.proxy_until = time.monotonic() + self.proxy_backoff
+            LOG.warning("model proxy unavailable (%s); pausing %.0f s", detail, self.proxy_backoff)
+
+    def proxy_ok(self) -> None:
+        with self.lock:
+            self.proxy_backoff = 0.0
 
     def before_model_call(self) -> bool:
         with self.lock:
@@ -92,6 +109,7 @@ class Guards:
         with self.lock:
             return {"paused": dict(self.reasons), "emit": self.emit,
                     "rate_limited_for_s": max(0.0, round(self.rate_until - time.monotonic(), 1)),
+                    "model_proxy_down_for_s": max(0.0, round(self.proxy_until - time.monotonic(), 1)),
                     "model_calls": self.model_calls, "cost_usd": round(self.cost_usd, 6),
                     "recent_failure_rate": round(sum(self.window) / len(self.window), 4) if self.window else None}
 
@@ -139,12 +157,19 @@ class Runtime:
                 # Every HTTP attempt, retries included, counts against the call cap.
                 judgment = judge(self.config.checker, self.api_key, snapshot.input_text,
                                  allow_call=self.guards.before_model_call, **kwargs)
+            except ProxyUnavailable as exc:
+                # Not the video's fault: put the job back without using a try, and wait.
+                self.guards.proxy_unavailable(str(exc))
+                with self.pool.connection() as conn:
+                    store.release(conn, claim, 30)
+                return True
             except (ProviderStop, BudgetExhausted) as exc:
                 if isinstance(exc, ProviderStop):
                     self.guards.pause("provider", str(exc))
                 with self.pool.connection() as conn:
                     store.release(conn, claim, 0)
                 return True
+            self.guards.proxy_ok()
         failed = snapshot.status == "failed" or (judgment is not None and judgment.status != "ok")
         self.guards.after(judgment.cost_usd if judgment else None, failed)
         with self.pool.connection() as conn:
