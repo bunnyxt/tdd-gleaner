@@ -5,7 +5,9 @@ from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
-from gleaner.fetcher.config import Instance, instances, read_instance
+from gleaner.fetcher.cli import execute, parser
+from gleaner.fetcher.config import Fetcher, Instance, Runner, instances, read_instance
+from gleaner.fetcher.scheduling.scheduler import Scheduler
 from gleaner.util import canonical_json, sha256_bytes
 
 
@@ -20,6 +22,24 @@ class InstanceTest(unittest.TestCase):
         self.assertEqual(keyword.timeout_seconds, 240)
         self.assertEqual(authors.timeout_seconds, 540)
 
+    def test_uploaders_keep_their_fetcher_ids_when_reassigned(self):
+        params = dict(mids=["0012", 34], pages=3, lookback_hours=6)
+        group = Instance("authors", "recent-uploader", True, SCHEDULE, params, "digest")
+        self.assertIsInstance(group, Runner)
+        self.assertEqual(group.runner_id, group.name)
+        first, second = group.fetchers
+        self.assertEqual(first, Fetcher("recent-uploader_12", group.template, dict(params, mids=["12"])))
+        self.assertEqual(second.build().mids, ["34"])
+        self.assertEqual(group.params["mids"], ["0012", 34])
+        moved = Runner("another", group.template, True, "0 * * * *", {"mids": [12]}, "digest")
+        self.assertEqual(moved.fetchers[0].fetcher_id, first.fetcher_id)
+
+    def test_other_templates_keep_the_runner_id_as_their_only_fetcher(self):
+        for template, params in (("recent-keyword", KEYWORD), ("evocalrank", {"issues": [1, 2]})):
+            runner = Runner("example", template, True, SCHEDULE, params, "digest")
+            self.assertEqual(runner.fetchers, (Fetcher("example", template, params),))
+            self.assertIsInstance(runner.fetchers[0].build(), type(runner.build()))
+
 
 @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
 class ConfigTest(unittest.TestCase):
@@ -30,7 +50,7 @@ class ConfigTest(unittest.TestCase):
         example = registered[name]
         self.assertFalse(example.enabled)
         self.assertEqual(example.schedule, "*/10 * * * *")
-        self.assertEqual(example.params, dict(keyword="Example song", lookback_hours=[24, 12, 1]))
+        self.assertEqual(example.params, dict(keyword="Example song", lookback_hours=[24, 1]))
 
     def test_local_registry_replaces_bundled_examples_even_when_empty(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -74,3 +94,54 @@ class ConfigTest(unittest.TestCase):
                         self.load(timeout_seconds=241),
                         self.load(template="recent-uploader", timeout_seconds=240, params={"mids": [1]})):
             self.assertNotEqual(original.schedule_digest, changed.schedule_digest)
+
+
+@unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
+class RegistryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.folder = self.root / "fetchers"
+        self.folder.mkdir()
+        self.cli = parser("tdd-gl")
+
+    def group(self, name, mids, enabled=True):
+        data = dict(template="recent-uploader", params=dict(mids=mids), enabled=enabled, schedule=SCHEDULE)
+        (self.folder / f"{name}.yaml").write_text(json.dumps(data))
+
+    def test_only_enabled_runners_must_have_disjoint_uploader_lists(self):
+        self.group("alpha", [12, 34])
+        self.group("beta", ["0012"], enabled=False)
+        rows = execute(self.root, self.cli.parse_args(["list"]))
+        self.assertEqual([row["runner_id"] for row in rows], ["alpha", "beta"])
+        self.assertEqual(rows[0]["name"], "alpha")
+        self.assertEqual(rows[0]["params"]["mids"], [12, 34])
+        self.assertEqual(rows[0]["fetcher_ids"], ["recent-uploader_12", "recent-uploader_34"])
+        self.assertEqual(rows[1]["fetcher_ids"], ["recent-uploader_12"])
+        self.assertEqual(execute(self.root, self.cli.parse_args(["validate", "alpha"])), rows[:1])
+        self.group("beta", ["0012"])
+        with self.assertRaisesRegex(ValueError, "recent-uploader_12.*alpha.*beta"):
+            execute(self.root, self.cli.parse_args(["validate", "alpha"]))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            Scheduler(self.root, 120)
+
+    def test_numeric_uploader_runner_ids_are_reserved(self):
+        self.group("recent-uploader_0012", [34], enabled=False)
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            instances(self.root)
+
+    def test_one_scheduled_child_reads_only_its_runner(self):
+        self.group("alpha", [12, 34])
+        with patch("gleaner.fetcher.scheduling.scheduler.Popen") as spawn, patch("time.time", return_value=120):
+            Scheduler(self.root, 120).tick()
+        spawn.assert_called_once()
+        args = self.cli.parse_args(spawn.call_args.args[0][5:])
+        self.assertEqual(args.id, "alpha")
+        (self.folder / "other.yaml").write_text("invalid")
+        with patch.object(Path, "iterdir", side_effect=AssertionError("registry scan")), \
+                patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
+            execute(self.root, args)
+        self.assertEqual(len(run.call_args.args[1].fetchers), 2)
+        with self.assertRaisesRegex(ValueError, "instance ID"):
+            instances(self.root, "../alpha")

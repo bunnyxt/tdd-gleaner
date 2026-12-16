@@ -97,8 +97,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["locally_queued"], 3)
         self.assertEqual(result["error"], "uploader page limit reached")
         self.assertEqual(result["windows"][0]["error"], result["error"])
-        self.assertIsNone(result["windows"][0]["baseline"])
-        self.assertTrue(result["windows"][1]["baseline"])
+        self.assertEqual([w["status"] for w in result["windows"]], ["partial", "complete"])
+        self.assertEqual([w["stop_reason"] for w in result["windows"]], ["page_limit", "last_page"])
 
     def test_deadline_preserves_completed_windows_and_counts_only_sends(self):
         config = self.root / "api.json"

@@ -1,1 +1,1 @@
-"""Single-instance execution, process locks and candidate file delivery."""
+"""Runner execution, process locks and candidate file delivery."""

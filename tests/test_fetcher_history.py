@@ -29,6 +29,102 @@ class HistoryTest(unittest.TestCase):
         self.history.finish(manifest, path)
         return manifest, path
 
+    def batch(self, runner, scheduled, run_id, observations):
+        path = self.root / runner / run_id
+        path.mkdir(parents=True)
+        fetchers, hits, queued = [], [], []
+        for owner, aids, new in observations:
+            meta = dict(runner_id=runner, run_id=run_id, fetcher_id=owner)
+            hits.extend(dict(aid=aid, metadata=meta) for aid in aids or [])
+            queued.extend(dict(aid=aid, metadata=meta) for aid in new)
+            fetchers.append(dict(fetcher_id=owner, status="failed" if aids is None else "complete",
+                                 requests=2, failed_attempts=2 if aids is None else 0,
+                                 candidates=None if aids is None else len(aids), locally_queued=len(new),
+                                 error="unavailable" if aids is None else None))
+        for name, rows in (("candidates", hits), ("outbox", queued)):
+            (path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        failures = sum(f["failed_attempts"] for f in fetchers)
+        started = (scheduled or 400) + 1
+        manifest = dict(runner_id=runner, run_id=run_id, started_at=started, scheduled_at=scheduled,
+                        finished_at=started + 2, status="partial" if failures else "complete",
+                        requests=2 * len(fetchers), failed_attempts=failures, candidates=len(hits),
+                        locally_queued=len(queued), fetchers=fetchers)
+        (path / "manifest.json").write_text(json.dumps(manifest))
+        self.history.finish(manifest, path)
+        return manifest, path
+
+    def test_logical_history_follows_a_fetcher_across_runners(self):
+        first, second = "recent-uploader_101", "recent-uploader_102"
+        alpha, beta = "recent-uploader_a-001", "recent-uploader_b-002"
+        self.history.start(alpha, "one", 101, 100)
+        manifest, path = self.batch(alpha, 100, "one", [(first, [41], [41]), (second, [41, 42], [])])
+        self.history.finish(manifest, path)
+        self.batch(beta, 200, "two", [(first, None, []), (second, [43], [43])])
+        self.batch(beta, None, "three", [(first, [41, 44], [44])])
+        history = History(self.root)
+        rows = history.history(first, 0, 500)
+        self.assertEqual([r["runner_id"] for r in rows], [beta, beta, alpha])
+        self.assertEqual([r["fetcher_id"] for r in rows], [first] * 3)
+        self.assertEqual([r["candidates"] for r in rows], [2, None, 1])
+        self.assertEqual((rows[1]["status"], rows[1]["error"]), ("failed", "unavailable"))
+        self.assertEqual(rows[0]["trigger"], "manual")
+        summary = history.status(first, 0, 500)
+        self.assertEqual(summary["instances"][first]["unique_aids"], 2)
+        self.assertEqual(summary["totals"]["candidates"], 3)
+        self.assertEqual(summary["totals"]["requests"], 6)
+        self.assertEqual(summary["totals"]["failed_attempts"], 2)
+        self.assertEqual(summary["totals"]["manual"], 1)
+        self.assertEqual(history.status(first, 200, 400)["totals"]["unique_aids"], 0)
+        self.assertEqual(history.status(alpha, 0, 500)["totals"]["unique_aids"], 2)
+        self.assertEqual(history.history(beta, 200, 300)[0]["status"], "partial")
+        self.assertEqual(history.status(None, 0, 500)["totals"]["unique_aids"], 4)
+        self.assertEqual(history.show("one")["fetchers"], manifest["fetchers"])
+        trace = history.trace(41)
+        self.assertEqual([(r["fetcher_id"], r["runner_id"], r["run_id"], r["locally_queued"]) for r in trace],
+                         [(first, alpha, "one", True), (second, alpha, "one", False),
+                          (first, beta, "three", False)])
+
+    def test_empty_runner_and_legacy_hits_remain_visible(self):
+        self.archive("legacy", 100, "one", [41], [41])
+        self.batch("empty", 200, "two", [])
+        history = History(self.root)
+        self.assertEqual(history.history("empty", 0, 300)[0]["runner_id"], "empty")
+        self.assertEqual(history.status("empty", 0, 300)["instances"]["empty"]["complete"], 1)
+        self.assertEqual(history.show("two")["fetchers"], [])
+        self.assertEqual(history.show("one")["runner_id"], "legacy")
+        hit, = history.trace(41)
+        self.assertEqual((hit["runner_id"], hit["fetcher_id"], hit["locally_queued"]), ("legacy", "legacy", True))
+
+    def test_replay_rejects_wrong_owner_even_if_aid_and_counts_match(self):
+        first, second = "recent-uploader_101", "recent-uploader_102"
+        manifest, path = self.batch("alpha", 100, "one", [(first, [41], [41]), (second, [42], [42])])
+        outbox = path / "outbox.jsonl"
+        rows = [json.loads(line) for line in outbox.read_text().splitlines()]
+        rows[0]["aid"], rows[1]["aid"] = 42, 41
+        outbox.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with self.assertRaisesRegex(ValueError, "unobserved"):
+            self.history.finish(manifest, path)
+        rows[0]["metadata"]["runner_id"] = "other"
+        outbox.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.history.finish(manifest, path)
+        self.assertEqual(self.history.trace(41)[0]["fetcher_id"], first)
+
+    def test_replay_checks_counts_per_fetcher_and_rejects_duplicate_observations(self):
+        first, second = "recent-uploader_101", "recent-uploader_102"
+        manifest, path = self.batch("alpha", 100, "one", [(first, [41], [41]), (second, [41], [])])
+        left, right = manifest["fetchers"]
+        swapped = [dict(left, locally_queued=0), dict(right, locally_queued=1)]
+        with self.assertRaisesRegex(ValueError, "locally_queued"):
+            self.history.finish(dict(manifest, fetchers=swapped), path)
+        with self.assertRaisesRegex(ValueError, "duplicate fetcher"):
+            self.history.finish(dict(manifest, fetchers=[left, left]), path)
+        candidates = path / "candidates.jsonl"
+        candidates.write_text((candidates.read_text().splitlines()[0] + "\n") * 2)
+        with self.assertRaisesRegex(ValueError, "duplicate observation"):
+            self.history.finish(manifest, path)
+        self.assertEqual([r["locally_queued"] for r in self.history.trace(41)], [True, False])
+
     def test_manual_and_skipped_runs_do_not_hide_missed_slots(self):
         slots = [("alpha", 100), ("alpha", 200), ("beta", 200), ("alpha", 290), ("beta", 300)]
         self.history.plan(slots)

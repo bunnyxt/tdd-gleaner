@@ -50,9 +50,10 @@ class ServiceEndpointsTest(unittest.TestCase):
             lambda: self.bili.uploader_archives("44", 3), data, "/x/series/recArchivesByKeywords",
             dict(mid="44", ps="30", pn="3", keywords="", orderby="senddate"),
         )
-        empty = dict(page=dict(num=1, size=30, total=0), archives=[])
-        self.send.return_value = reply({"code": 0, "data": empty})
-        self.assertEqual(self.bili.uploader_archives(44), empty)
+        for total in (0, 60):
+            empty = dict(page=dict(num=1, size=30, total=total), archives=[])
+            self.send.return_value = reply({"code": 0, "data": empty})
+            self.assertEqual(self.bili.uploader_archives(44), empty)
 
     def test_view_and_tags_preserve_native_fields(self):
         data = {"aid": 9007199254740993, "owner": {"mid": 11}, "pages": [{"title": "Example"}]}
@@ -101,7 +102,8 @@ class ServiceEndpointsTest(unittest.TestCase):
                 dict(search, pagesize=False, result=[]), dict(search, numPages=-1, result=[]),
             ]),
             (self.bili.uploader_archives, (1,), [
-                {}, {"page": 1}, dict(page=archive, archives={}), dict(page=archive, archives=[]),
+                {}, {"page": 1}, dict(page=archive), dict(page=archive, archives={}),
+                dict(page=archive, archives=None),
                 dict(page=dict(archive, num=2), archives=[]), dict(page=dict(archive, total=-1), archives=[]),
             ]),
             (self.bili.video_view, (1,), [[], {}, {"aid": True}, {"aid": 2}]),

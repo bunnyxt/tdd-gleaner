@@ -11,12 +11,12 @@ def _integer(value, minimum=1):
     return type(value) is int and minimum <= value <= MAX_AID
 
 
-def _validate_listing(current, size, total, items, requested):
+def _validate_listing(current, size, total, items, requested, *, sparse=False):
     if not _integer(current) or current != requested:
         raise InvalidResponse("page_mismatch")
     if not _integer(size) or not _integer(total, 0):
         raise InvalidResponse("invalid_pagination")
-    if not isinstance(items, list) or (not items and total > (current - 1) * size):
+    if not isinstance(items, list) or (not sparse and not items and total > (current - 1) * size):
         raise InvalidResponse("invalid_listing")
 
 
@@ -64,7 +64,7 @@ class BilibiliService(BaseService):
                 raise InvalidResponse("invalid_archives")
             meta = data["page"]
             _validate_listing(meta.get("num"), meta.get("size"), meta.get("total"),
-                              data.get("archives"), page)
+                              data.get("archives"), page, sparse=True)
 
         query = dict(mid=parse_aid(mid), ps=30, pn=page, keywords="", orderby="senddate")
         return self._get("uploader_archives", query, validate)

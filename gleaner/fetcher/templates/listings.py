@@ -3,7 +3,24 @@
 from ...util import parse_aid
 
 
-def listing(data, target, page, start, end, record, *, first_page_only=False):
+def parse_mid(value):
+    if type(value) is not int and not (isinstance(value, str) and value.isascii() and value.isdecimal()):
+        raise ValueError("expected a positive integer or decimal string for each mid")
+    return str(parse_aid(value))
+
+
+def _archive_publisher(item):
+    """The publisher can differ from the queried MID on a shared upload."""
+    owner = item.get("owner")
+    owner_mid = owner.get("mid") if isinstance(owner, dict) else None
+    identifiers = (item.get("upMid"), item.get("mid"), owner_mid)
+    publishers = {parse_mid(value) for value in identifiers if value is not None}
+    if len(publishers) > 1:
+        raise ValueError("conflicting publisher IDs")
+    return next(iter(publishers), None)
+
+
+def listing(data, target, page, start, end, record, *, rolling=False):
     """Check the source's own pagination before advancing a publication window."""
     search = "keyword" in target
     if search:
@@ -17,9 +34,8 @@ def listing(data, target, page, start, end, record, *, first_page_only=False):
     errors = record["errors"]
     offset = (page - 1) * size
     expected = min(size, max(0, total - offset))
-    if not search and 0 < len(items) < expected:
-        # Archive responses can contain fewer entries than the reported size.
-        # Never treat a sparse page as proof of exhaustion.
+    if not search and len(items) < expected:
+        # Archive pagination counts positions. Even an entire page can be hidden.
         record["short_page"] = True
     elif len(items) != expected or (page > 1 and not items):
         errors.append("inconsistent page length")
@@ -35,15 +51,14 @@ def listing(data, target, page, start, end, record, *, first_page_only=False):
         except (TypeError, KeyError, ValueError):
             errors.append(f"invalid item at {pos}")
             continue
-        publisher = item.get("upMid") or item.get("mid")
-        if not search:
-            owner = item.get("owner")
-            owner_mid = owner.get("mid") if isinstance(owner, dict) else None
-            identifiers = (item.get("upMid"), item.get("mid"), owner_mid)
-            if any(value is not None and str(value) != str(target["mid"]) for value in identifiers):
-                errors.append(f"unexpected publisher at {pos}")
+        if search:
+            publisher = item.get("upMid") or item.get("mid")
+        else:
+            try:
+                publisher = _archive_publisher(item)
+            except ValueError:
+                errors.append(f"invalid publisher at {pos}")
                 continue
-            publisher = publisher or owner_mid
         dates.append(published)
         if start <= published < end:
             origin = dict(target, source="keyword" if search else "uploader",
@@ -58,22 +73,15 @@ def listing(data, target, page, start, end, record, *, first_page_only=False):
     if len(dates) < len(items):
         record["invalid_rows"] = len(items) - len(dates)
     if dates:
-        record.update(oldest=min(dates), newest=max(dates))
-        if not search:
-            record["descending"] = all(a >= b for a, b in zip(dates, dates[1:]))
+        record.update(oldest=min(dates), newest=max(dates),
+                      descending=all(a >= b for a, b in zip(dates, dates[1:])))
     done = offset + size >= total
     if search:
         record["more_pages"] = not done
-        if first_page_only:
-            return rows, True
-        if done and total >= 1000:
+        if not rolling and done and total >= 1000:
             errors.append("possible search cap; split window")
         if not done and "numPages" in data and page >= data["numPages"]:
             errors.append("truncated search")
-    elif record.get("short_page"):
-        if done:
-            errors.append("incomplete final archive page")
-        done = False
     return rows, done
 
 

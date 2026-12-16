@@ -3,4 +3,4 @@ enabled: false
 schedule: "*/10 * * * *"
 params:
   keyword: Example song
-  lookback_hours: [24, 12, 1]
+  lookback_hours: [24, 1]

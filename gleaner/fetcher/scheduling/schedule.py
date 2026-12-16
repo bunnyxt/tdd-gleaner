@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+DEFAULT_ZONE = "Asia/Shanghai"
+
 
 @contextmanager
 def scheduler_lock(root):
@@ -23,6 +25,17 @@ def ticks(expression, zone, after):
     iterator = croniter(expression, datetime.fromtimestamp(after, ZoneInfo(zone)))
     while True:
         yield int(iterator.get_next(float))
+
+
+def planned_interval(expression, zone, at):
+    """Seconds between the last two configured slots at or before the cutoff."""
+    from croniter import croniter
+
+    # get_prev is exclusive. Include this slot even at an exact minute boundary.
+    iterator = croniter(expression, datetime.fromtimestamp(at + 1, ZoneInfo(zone)))
+    latest = int(iterator.get_prev(float))
+    previous = int(iterator.get_prev(float))
+    return latest - previous
 
 
 def missed_slots(history, now):

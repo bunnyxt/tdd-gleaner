@@ -12,7 +12,7 @@ from typing import Optional
 from ..config import instances
 from ..execution.runner import preserve_interrupted, recover_interrupted
 from .history import History
-from .schedule import missed_slots, scheduler_lock, ticks
+from .schedule import DEFAULT_ZONE, missed_slots, scheduler_lock, ticks
 
 
 DRAIN_SECONDS = 30
@@ -53,15 +53,17 @@ class Child:
 
 
 class Scheduler:
-    def __init__(self, root, now, hours=None, zone="Asia/Shanghai"):
+    def __init__(self, root, now, hours=None, zone=DEFAULT_ZONE):
         if hours is not None and hours <= 0:
             raise ValueError("expected a positive duration in hours")
         self.root = root
+        self.zone = zone
         self.end = None if hours is None else now + hours * 3600
         self.children = {}
         self.stopping = False
-        self.configs = {name: c for name, c in instances(root).items() if c.enabled}
-        self.ticks = {name: ticks(c.schedule, zone, now - 1) for name, c in self.configs.items()}
+        # Only runners own cron slots. Their fetchers execute in the same child.
+        self.runners = {name: runner for name, runner in instances(root).items() if runner.enabled}
+        self.ticks = {name: ticks(runner.schedule, zone, now - 1) for name, runner in self.runners.items()}
         self.upcoming = {}
         for name in self.ticks:
             self.advance(name)
@@ -70,10 +72,10 @@ class Scheduler:
         self.interrupted = self.history.unfinished()
         self.reconcile()
         slots = list(missed_slots(self.history, now)) + list(self.upcoming.items())
-        schedules = [(name, self.configs[name].schedule, zone, self.end) for name in self.upcoming]
+        schedules = [(name, self.runners[name].schedule, zone, self.end) for name in self.upcoming]
         self.history.replace_upcoming(now - 1, slots, schedules)
-        if not self.configs:
-            raise ValueError("no enabled fetcher instances")
+        if not self.runners:
+            raise ValueError("no enabled runners")
 
     def reconcile(self):
         # An orphan may still be holding its instance lock after a parent crash.
@@ -94,11 +96,11 @@ class Scheduler:
         if self.stopping or now >= due + 60 or (self.end is not None and now >= self.end):
             return
         if name in self.children:
-            self.history.record_outcome(name, due, now, "skipped", "instance already running")
+            self.history.record_outcome(name, due, now, "skipped", "runner already active")
             return
 
-        config = self.configs[name]
-        budget = config.timeout_seconds
+        runner = self.runners[name]
+        budget = runner.timeout_seconds
         if self.end is not None:
             budget = min(budget, self.end - now)
         # Let the worker publish partial results before the hard process limit.
@@ -107,8 +109,8 @@ class Scheduler:
         run_id = uuid.uuid4().hex
         self.history.start(name, run_id, now, due)
         command = [sys.executable, "-I", "-m", "gleaner", "fetcher", "--root", str(self.root),
-                   "run", name, "--scheduled-at", str(due), "--deadline", str(deadline),
-                   "--run-id", run_id, "--schedule-sha256", config.schedule_digest]
+                   "run", name, "--timezone", self.zone, "--scheduled-at", str(due), "--deadline", str(deadline),
+                   "--run-id", run_id, "--schedule-sha256", runner.schedule_digest]
         try:
             process = Popen(command, cwd=self.root, start_new_session=True)
         except OSError as exc:
@@ -123,7 +125,7 @@ class Scheduler:
                 continue
             del self.children[name]
             if child.reason or code:
-                error = {"timed_out": "instance timeout", "failed": "scheduler shutdown"}.get(
+                error = {"timed_out": "runner timeout", "failed": "scheduler shutdown"}.get(
                     child.reason, f"child exited with status {code}")
                 self.history.record_outcome(name, child.due, int(time.time()), child.reason or "failed", error)
                 if child.reason or code < 0:
@@ -162,7 +164,7 @@ class Scheduler:
                 time.sleep(0.2)
 
 
-def start(root, hours=None, zone="Asia/Shanghai"):
+def start(root, hours=None, zone=DEFAULT_ZONE):
     with scheduler_lock(root):
         scheduler = Scheduler(root, int(time.time()), hours, zone)
         handlers = {sig: signal.signal(sig, scheduler.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -178,4 +180,4 @@ def start(root, hours=None, zone="Asia/Shanghai"):
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)
-        return dict(instances=len(scheduler.configs), stopped_at=int(time.time()))
+        return dict(instances=len(scheduler.runners), stopped_at=int(time.time()))
