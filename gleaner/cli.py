@@ -43,7 +43,7 @@ def build_parser(prog: str = "tdd-gl") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Experiment store and annotation tools.",
-        epilog="For scheduled discovery commands, see %(prog)s fetcher --help.",
+        epilog="For scheduled discovery commands, see %(prog)s fetcher --help. For the checker service, see %(prog)s checker --help.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--data-dir", help="experiment data directory (or set GLEANER_DATA_DIR); required")
@@ -148,6 +148,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv[:1] == ["fetcher"]:
         from .fetcher.cli import main as fetcher_main
         return fetcher_main(argv[1:], prog=prog)
+    if argv[:1] == ["checker"]:
+        from .checker.cli import main as checker_main
+        return checker_main(argv[1:], prog=prog)
     args = build_parser(prog).parse_args(argv)
     try:
         return run(args)
