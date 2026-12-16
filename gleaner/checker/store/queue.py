@@ -1,6 +1,5 @@
 """Job queue: claim with a lease, release, and record the outcome."""
 
-import random
 import uuid
 from dataclasses import dataclass
 from typing import Optional
@@ -8,19 +7,8 @@ from typing import Optional
 from psycopg.types.json import Jsonb
 
 from ..decide import FAILURE_REASONS, State, decide
-from ..pipeline import Judgment, Snapshot
+from ..pipeline import RATE_LIMIT_DELAYS, Judgment, Snapshot, rate_limit_delay
 from .context import Context
-
-
-# Delay before the next try after the platform rate-limits a job's fetch for the
-# 1st, 2nd, ... time. One more rate limit after the last records fetch_failed.
-RATE_LIMIT_DELAYS = (300, 1800, 7200, 6 * 3600, 24 * 3600)
-RATE_LIMIT_JITTER = 0.1  # +/- this share of the delay, so jobs limited together spread out
-
-
-def rate_limit_delay(count: int, retry_after=None, rand=random.random) -> float:
-    base = RATE_LIMIT_DELAYS[count - 1] * (1 - RATE_LIMIT_JITTER + 2 * RATE_LIMIT_JITTER * rand())
-    return max(base, retry_after or 0.0)
 
 
 @dataclass

@@ -5,6 +5,7 @@ so a shadow run sees exactly what the service would.
 """
 
 import json
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -17,6 +18,17 @@ from .config import FLAGS, CheckerSpec
 # Upstream signals that the platform is limiting requests.
 RATE_LIMIT_HTTP = {412, 429}
 RATE_LIMIT_CODES = {-412, -352}
+
+
+# Delay before the next try after the platform rate-limits a job's fetch for the
+# 1st, 2nd, ... time. One more rate limit after the last records fetch_failed.
+RATE_LIMIT_DELAYS = (300, 1800, 7200, 6 * 3600, 24 * 3600)
+RATE_LIMIT_JITTER = 0.1  # +/- this share of the delay, so jobs limited together spread out
+
+
+def rate_limit_delay(count: int, retry_after: Optional[float] = None, rand=random.random) -> float:
+    base = RATE_LIMIT_DELAYS[count - 1] * (1 - RATE_LIMIT_JITTER + 2 * RATE_LIMIT_JITTER * rand())
+    return max(base, retry_after or 0.0)
 
 
 class ProviderStop(Exception):

@@ -17,6 +17,9 @@ LIMIT = 4 * 1024 * 1024
 LOG = logging.getLogger("gleaner.service")
 TRANSIENT_HTTP = {408, 412, 429, 500, 502, 503, 504}
 TRANSIENT_CODES = {-352, -412, -500, -502, -503, -504}
+# A Retry-After up to this many seconds is waited out before the next attempt;
+# a longer one ends the call, and ApiError.retry_after tells the caller.
+MAX_INLINE_RETRY_AFTER = 30
 # Expected HTTP status, outcome, retry. Oversized error responses keep their original status.
 WORKER_ERRORS = {
     "invalid_request": (400, "invalid_request", False),
@@ -175,9 +178,11 @@ class BaseService:
         rule = self._rules[endpoint]
         target = (path or self.paths[endpoint]) + ("?" + urlencode(query) if query else "")
         call_id = uuid.uuid4().hex
+        asked = 0.0  # the wait the upstream asked for before this call's next attempt
         for number in range(1, rule.max_attempts + 1):
             if self._last_finish is not None:
-                remaining = rule.delay * max(1, number - 1) - (time.monotonic() - self._last_finish)
+                wait = max(rule.delay * max(1, number - 1), asked)
+                remaining = wait - (time.monotonic() - self._last_finish)
                 if remaining > 0:
                     self._sleep(remaining)
             worker_id, base = "direct", self.base_url
@@ -190,7 +195,9 @@ class BaseService:
                           started_at=utc_now(), http_status=None, api_code=None)
             outcome, transient, data, body = self._attempt(record, base + target, agent, rule.timeout, validate)
             self._last_finish = time.monotonic()
-            retry = transient and number < rule.max_attempts
+            asked = record.get("retry_after") or 0.0
+            # A long wait is not spent blocking here: the error carries it to the caller.
+            retry = transient and number < rule.max_attempts and asked <= MAX_INLINE_RETRY_AFTER
             record.update(finished_at=utc_now(), outcome=outcome, retry=retry)
             self._report(record.copy(), body)
             if outcome == "ok":

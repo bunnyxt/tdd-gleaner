@@ -3,7 +3,7 @@
 from typing import Any, Dict, Optional
 
 from ..decide import FAILURE_REASONS
-from .queue import RATE_LIMIT_DELAYS
+from ..pipeline import RATE_LIMIT_DELAYS
 
 
 def _rows(conn, query, params):

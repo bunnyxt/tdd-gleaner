@@ -83,7 +83,8 @@ and all fields required for model input.
 
 Invalid input or configuration raises `ValueError` before sending. A failed
 call raises `ApiError` with `call_id`, `endpoint`, `attempts`, `http_status`,
-`api_code`, `reason` and optional `detail`. Only the view codes -404 and
+`api_code`, `reason`, optional `detail` and `retry_after` (seconds from an
+upstream `Retry-After`, or `None`). Only the view codes -404 and
 62002 have reason `unavailable`. A verification challenge has reason
 `verification_required`. Neither case produces a content label.
 
@@ -91,7 +92,10 @@ The client retries transport errors, timeouts, upstream HTTP 408, 412, 429, 500,
 503 and 504, and Bilibili codes -352, -412, -500, -502, -503 and -504.
 Verification challenges, malformed data and other errors end that call.
 `max_attempts` includes the first send. With the defaults the three retries
-wait at least 3, 6 and 9 seconds after the preceding attempt. The delay also
+wait at least 3, 6 and 9 seconds after the preceding attempt. When a response
+carries `Retry-After` in seconds, the next attempt waits at least that long if
+it is 30 seconds or less; a longer value ends the call at once, and
+`ApiError.retry_after` tells the caller how long to wait. The delay also
 paces consecutive calls on this client. No state is shared between processes.
 
 The default INFO log has one record per attempt with call ID, endpoint,
@@ -133,8 +137,9 @@ The Python client still chooses the sort, page size and time window, including
 the order of the bounds. Worker acceptance alone says nothing about which
 combinations the upstream API supports.
 
-The worker returns complete upstream status codes and bodies without copying
-upstream headers. For its own failures it sends an empty body and a fixed
+The worker returns complete upstream status codes and bodies. The only
+upstream header it copies is `Retry-After`, and only as whole seconds (up to
+seven digits). For its own failures it sends an empty body and a fixed
 `X-Gleaner-Error` header. The client stores the marker with a `worker_` prefix
 in the attempt's `detail` and in the final `ApiError.detail` if the call fails.
 

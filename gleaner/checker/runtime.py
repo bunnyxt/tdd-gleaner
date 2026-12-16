@@ -49,8 +49,8 @@ class Guards:
         self.lock = threading.Lock()
         self.reasons: Dict[str, str] = {}  # pause reason key -> detail
         self.emit = emit
-        self.rate_until = 0.0
-        self.rate_backoff = 0.0
+        self.rate_until = 0.0  # workers wait until then; the latest pause of any endpoint
+        self.rate_backoff = {e: 0.0 for e in RATE_ENDPOINTS}  # each endpoint backs off on its own
         self.proxy_until = 0.0
         self.proxy_backoff = 0.0
         self.model_calls = 0
@@ -82,13 +82,13 @@ class Guards:
                 return
             ratio = sum(window) / len(window)
             if ratio <= RATE_PAUSE_RATIO:
-                self.rate_backoff = 0.0  # healthy again
+                self.rate_backoff[endpoint] = 0.0  # this endpoint is healthy again
                 return
             window.clear()  # judge the next pause on fresh calls
-            self.rate_backoff = min(max(30.0, self.rate_backoff * 2), 600.0)
-            self.rate_until = time.monotonic() + self.rate_backoff
+            backoff = self.rate_backoff[endpoint] = min(max(30.0, self.rate_backoff[endpoint] * 2), 600.0)
+            self.rate_until = max(self.rate_until, time.monotonic() + backoff)
             LOG.warning("%s rate limited on %.0f%% of the last %d calls; pausing %.0f s",
-                        endpoint, ratio * 100, RATE_WINDOW, self.rate_backoff)
+                        endpoint, ratio * 100, RATE_WINDOW, backoff)
 
     def proxy_unavailable(self, detail: str) -> None:
         """The model proxy is down: wait and try again, with backoff. The refused
@@ -131,7 +131,7 @@ class Guards:
                     "model_proxy_down_for_s": max(0.0, round(self.proxy_until - time.monotonic(), 1)),
                     "rate_limits": {e: {"limited_calls": self.rate_limited_calls[e],
                                         "recent_ratio": round(sum(w) / len(w), 4) if w else None,
-                                        "recent_calls": len(w)}
+                                        "recent_calls": len(w), "backoff_s": self.rate_backoff[e]}
                                     for e, w in self.rate_windows.items()},
                     "model_calls": self.model_calls, "cost_usd": round(self.cost_usd, 6),
                     "recent_failure_rate": round(sum(self.window) / len(self.window), 4) if self.window else None}

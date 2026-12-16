@@ -59,15 +59,21 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(len({r["ua_id"] for r in self.records}), 2)
         self.assertNotIn("Example-", json.dumps(self.records))
 
-    def test_retry_after_in_seconds_reaches_the_error(self):
-        self.transport.side_effect = [(429, b"busy", None, "120")] * 3 + [(429, b"busy", None, "soon")]
-        with self.assertRaises(ApiError) as caught:
-            self.service().video_tags(10)
-        self.assertIsNone(caught.exception.retry_after)  # the last answer gave no usable value
-        self.transport.side_effect = [(429, b"busy", None, " 90 ")] * 4
+    def test_short_retry_after_is_waited_out_before_the_next_attempt(self):
+        self.transport.side_effect = [(429, b"busy", None, "20"), (429, b"busy", None, "soon"), OK]
+        self.assertEqual(self.service(delay_seconds=3).video_tags(10), [])
+        waits = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(len(waits), 2)
+        self.assertTrue(19 < waits[0] <= 20)  # the upstream's 20 s, not the usual 3 s
+        self.assertTrue(waits[1] <= 6)  # an unusable value falls back to the usual delay
+
+    def test_long_retry_after_ends_the_call_and_reaches_the_error(self):
+        self.transport.side_effect = [(412, b"busy", None, "1200"), OK]
         with self.assertRaises(ApiError) as caught:
             self.service().video_tags(11)
-        self.assertEqual(caught.exception.retry_after, 90.0)
+        self.assertEqual((caught.exception.attempts, caught.exception.retry_after), (1, 1200.0))
+        self.assertEqual(self.transport.call_count, 1)
+        self.sleep.assert_not_called()
 
     def test_exhaustion_does_not_pause_other_calls(self):
         self.transport.side_effect = [(429, b"busy")] * 4 + [OK]

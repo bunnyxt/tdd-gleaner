@@ -41,6 +41,12 @@ function allowed(path, query) {
   return Object.entries(rules).every(([key, check]) => check(q[key]));
 }
 
+// The only upstream header passed back: a Retry-After in whole seconds.
+function passed(response) {
+  const value = response.headers?.["retry-after"];
+  return typeof value === "string" && /^[0-9]{1,7}$/.test(value.trim()) ? { "Retry-After": value.trim() } : {};
+}
+
 function failure(statusCode, error) {
   return { statusCode, body: Buffer.alloc(0), headers: error ? { "X-Gleaner-Error": error } : {} };
 }
@@ -73,7 +79,7 @@ exports.forward = async function forward(method, path, query, headers, hasBody) 
       if (size > maxBytes) return failure(upstreamError ?? 502, "response_too_large");
       chunks.push(chunk);
     }
-    return { statusCode: response.statusCode, body: Buffer.concat(chunks, size), headers: {} };
+    return { statusCode: response.statusCode, body: Buffer.concat(chunks, size), headers: passed(response) };
   } catch (error) {
     // A known upstream rejection remains authoritative even if its body was interrupted.
     if (upstreamError) return failure(upstreamError);

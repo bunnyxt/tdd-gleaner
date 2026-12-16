@@ -101,12 +101,14 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                              (aid, override, request_id))
                 conn.execute("UPDATE video_state SET override = %s, updated_at = now() WHERE aid = %s", (override, aid))
                 # An open override job takes the latest value; an open new job becomes the
-                # override job (the override decides anyway). A stock job is left alone:
-                # it sees the override when it finishes and records no change.
+                # override job (the override decides anyway) and stops waiting out a rate
+                # limit or retry delay. A stock job is left alone: it sees the override when
+                # it finishes and records no change.
                 job = jobs.get("override") or jobs.get("new")
                 if job:
                     conn.execute("UPDATE job SET kind = 'override', override = %s, policy_id = %s,"
-                                 " updated_at = now() WHERE id = %s", (override, policy_id, job))
+                                 " not_before = least(not_before, now()), updated_at = now() WHERE id = %s",
+                                 (override, policy_id, job))
                     plan.append((aid, meta, "coalesced", job, None))
                 else:
                     new_jobs.append(aid)

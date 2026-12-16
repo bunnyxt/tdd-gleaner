@@ -68,16 +68,21 @@ Bilibili client's own retries (HTTP 412 or 429, code -412 or -352), the job
 goes back to the queue and the worker moves on. The job waits 5 minutes after
 the first rate limit, then 30 minutes, 2 hours, 6 hours and 24 hours, each
 with up to 10% random offset, or longer when the platform sent a
-`Retry-After` in seconds. A sixth rate limit records `fetch_failed`. Waiting
+`Retry-After` in seconds (the Bilibili client waits out one of up to 30
+seconds itself and hands a longer one to the checker). A sixth rate limit
+records `fetch_failed`. Waiting
 does not use a try, produce a verdict or mark the stock check as done; each
 attempt is archived as a snapshot. New and stock jobs are handled the same
 way. An override job does not wait: like any failed fetch, it is decided by
-the override at once.
+the override at once. A waiting new job that receives an override becomes
+the override job and is ready immediately.
 
 Each endpoint keeps the outcome of its last 100 calls. Only when that window
 is full and more than 80% of it was rate limited do all workers pause: 30
-seconds, doubling on each further pause up to 10 minutes. A later full
-window at or under 80% resets the backoff. Rate-limited calls do not count
+seconds, doubling on each further pause of that endpoint up to 10 minutes.
+Each endpoint keeps its own backoff, reset when a later full window of that
+endpoint is at or under 80%, so healthy details calls do not cut short the
+backoff for blocked tags calls. Rate-limited calls do not count
 toward the failure-rate stop.
 
 ## HTTP API

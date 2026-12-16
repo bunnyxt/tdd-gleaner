@@ -17,7 +17,6 @@ from pathlib import Path
 
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
-from gleaner.checker.store.views import stats as store_stats
 from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
 from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
@@ -140,13 +139,14 @@ class PipelineTest(unittest.TestCase):
                          + [("video_view", False), ("video_tags", False)])
 
     def test_rate_limit_delays(self):
-        from gleaner.checker.store.queue import RATE_LIMIT_DELAYS, rate_limit_delay
+        from gleaner.checker.pipeline import RATE_LIMIT_DELAYS, rate_limit_delay
         self.assertEqual(RATE_LIMIT_DELAYS, (300, 1800, 7200, 21600, 86400))
         self.assertEqual([rate_limit_delay(n, rand=lambda: 0.5) for n in range(1, 6)], list(RATE_LIMIT_DELAYS))
         self.assertAlmostEqual(rate_limit_delay(1, rand=lambda: 0.0), 270)
         self.assertAlmostEqual(rate_limit_delay(1, rand=lambda: 1.0), 330)
         self.assertEqual(rate_limit_delay(1, retry_after=900, rand=lambda: 0.5), 900)  # the platform's wait wins
 
+    @unittest.skipUnless(HAVE_PSYCOPG, "install the checker extra")
     def test_only_widespread_rate_limits_pause_workers(self):
         from gleaner.checker.runtime import Guards
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,17 +157,33 @@ class PipelineTest(unittest.TestCase):
             if i == 98:
                 self.assertTrue(guards.can_work())  # the window is not full yet
         stats = guards.snapshot()["rate_limits"]
-        self.assertEqual(stats["video_tags"], {"limited_calls": 80, "recent_ratio": 0.8, "recent_calls": 100})
+        self.assertEqual(stats["video_tags"], {"limited_calls": 80, "recent_ratio": 0.8, "recent_calls": 100,
+                                               "backoff_s": 0.0})
         self.assertEqual(stats["video_view"]["limited_calls"], 100)
         self.assertFalse(guards.can_work())  # paused by video_view
-        self.assertEqual(guards.rate_backoff, 30.0)
+        self.assertEqual(guards.rate_backoff["video_view"], 30.0)
         self.assertEqual(guards.snapshot()["rate_limits"]["video_view"]["recent_calls"], 0)  # fresh window
         for _ in range(100):
             guards.fetch_call("video_view", True)
-        self.assertEqual(guards.rate_backoff, 60.0)  # still blocked: back off longer
+        self.assertEqual(guards.rate_backoff["video_view"], 60.0)  # still blocked: back off longer
         for _ in range(100):
             guards.fetch_call("video_view", False)
-        self.assertEqual(guards.rate_backoff, 0.0)  # healthy window resets the backoff
+        self.assertEqual(guards.rate_backoff["video_view"], 0.0)  # healthy window resets the backoff
+
+    @unittest.skipUnless(HAVE_PSYCOPG, "install the checker extra")
+    def test_a_healthy_endpoint_does_not_reset_another_endpoints_backoff(self):
+        # Every details call succeeds while every tags call is rate limited.
+        from gleaner.checker.runtime import Guards
+        with tempfile.TemporaryDirectory() as tmp:
+            guards = Guards(load(write_config(tmp)), emit=False)
+        pauses = []
+        for _ in range(300):
+            guards.fetch_call("video_view", False)
+            before = guards.rate_backoff["video_tags"]
+            guards.fetch_call("video_tags", True)
+            if guards.rate_backoff["video_tags"] != before:
+                pauses.append(guards.rate_backoff["video_tags"])
+        self.assertEqual(pauses, [30.0, 60.0, 120.0])
 
     def test_judge_retries_transient_errors(self):
         calls = []
@@ -642,6 +658,11 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
         self.assertEqual(self.emit(), 0)
 
+    @staticmethod
+    def store_stats(conn):
+        from gleaner.checker.store.views import stats
+        return stats(conn)
+
     def job_row(self, aid):
         return self.q("SELECT status, tries, rate_limits, not_before - now() FROM job WHERE aid = %s"
                       " ORDER BY id DESC LIMIT 1", aid)[0]
@@ -664,7 +685,7 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual((guards["recent_failure_rate"], guards["rate_limited_for_s"]), (None, 0.0))
         self.assertEqual(guards["rate_limits"]["video_tags"]["limited_calls"], 1)
         with self.runtime.pool.connection() as conn:
-            self.assertEqual(store_stats(conn)["rate_limited_jobs"],
+            self.assertEqual(self.store_stats(conn)["rate_limited_jobs"],
                              {"waiting": 1, "succeeded_after_wait": 0, "exhausted": 0})
         del self.service.tags[65]
         self.make_ready(65)
@@ -673,7 +694,7 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.messages(), [(65, "untrack")])
         self.assertEqual(self.q("SELECT stock_judged_at IS NOT NULL FROM video_state WHERE aid = 65"), [(True,)])
         with self.runtime.pool.connection() as conn:
-            self.assertEqual(store_stats(conn)["rate_limited_jobs"],
+            self.assertEqual(self.store_stats(conn)["rate_limited_jobs"],
                              {"waiting": 0, "succeeded_after_wait": 1, "exhausted": 0})
 
     def test_rate_limits_exhaust_after_the_last_wait(self):
@@ -690,13 +711,29 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.job_row(66)[:3], ("done", 1, 6))  # only the final claim used a try
         self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 66"), [("none", "fetch_failed")])
         with self.runtime.pool.connection() as conn:
-            self.assertEqual(store_stats(conn)["rate_limited_jobs"]["exhausted"], 1)
+            self.assertEqual(self.store_stats(conn)["rate_limited_jobs"]["exhausted"], 1)
         self.video(66, 0.9, 0.9)  # reachable again: a new request starts over
         _, again = self.submit("fetcher:2", [66])
         self.assertEqual(again["queued"], 1)
         self.drain()
         self.emit()
         self.assertEqual(self.messages(), [(66, "include")])
+
+    def test_override_wakes_a_job_waiting_out_rate_limits(self):
+        self.videos[68] = api_error("video_view", "http_error", 412)
+        self.submit("evocalrank:1", [68])
+        for _ in range(4):
+            self.drain()
+            self.make_ready(68)
+        self.drain()  # rate limit 5: waits about a day
+        self.assertEqual(self.job_row(68)[2], 5)
+        self.assertGreater(self.job_row(68)[3].total_seconds(), 20 * 3600)
+        _, forced = self.submit("admin:1", [68], override="force_include")
+        self.assertEqual(forced["coalesced"], 1)
+        self.drain()
+        self.emit()
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 68"), [("force_include",)])
+        self.assertEqual(self.messages(), [(68, "include")])
 
     def test_override_does_not_wait_for_rate_limits(self):
         self.videos[67] = api_error("video_view", "http_error", 412)
