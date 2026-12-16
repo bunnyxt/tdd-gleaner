@@ -2,9 +2,9 @@
 
 Use one synchronous client per calling process. Each method reads one page,
 video, tag list or ranking. The caller owns pagination, row validation, local
-deduplication, archiving and content decisions. The scheduled keyword and
-uploader templates use this client. Standalone discovery and evaluation
-commands still use their original transports.
+deduplication, archiving and content decisions. Keyword and uploader instances use
+`BilibiliService`. Ranking instances use `EvocalrankService`. The evaluation
+commands retain their own transports.
 
 ## Configuration
 
@@ -106,7 +106,7 @@ bodyless GET with the original path and query. Each makes at most one HTTPS
 request to the fixed API host, with a 15-second deadline and no redirects.
 The handler forwards only the supplied user agent and fixed request headers.
 It has no built-in authentication. Anyone who can reach it can invoke the
-allowed paths. The older discovery worker uses a different protocol.
+allowed paths. Check access and cost controls before deployment.
 
 Run the offline checks with `python -m unittest tests.test_service_http tests.test_service_endpoints`
 and `node --test tests/service-worker.test.mjs`.

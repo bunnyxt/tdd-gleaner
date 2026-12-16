@@ -1,6 +1,5 @@
 """Run one foreground cron scheduler per runtime, with independent child budgets."""
 
-import json
 import os
 import signal
 import sys
@@ -13,7 +12,7 @@ from typing import Optional
 from .config import instances
 from .history import History
 from .runner import preserve_interrupted, recover_interrupted
-from .schedule import missed_slots, ticks, trial_lock
+from .schedule import missed_slots, scheduler_lock, ticks
 
 
 DRAIN_SECONDS = 30
@@ -57,9 +56,6 @@ class Scheduler:
     def __init__(self, root, now, hours=None, zone="Asia/Shanghai"):
         if hours is not None and hours <= 0:
             raise ValueError("expected a positive duration in hours")
-        plan = root / "plan.json"
-        if plan.exists() and json.loads(plan.read_text(encoding="utf-8"))["end"] > now:
-            raise ValueError("an unexpired trial plan already exists")
         self.root = root
         self.end = None if hours is None else now + hours * 3600
         self.children = {}
@@ -167,7 +163,7 @@ class Scheduler:
 
 
 def start(root, hours=None, zone="Asia/Shanghai"):
-    with trial_lock(root):
+    with scheduler_lock(root):
         scheduler = Scheduler(root, int(time.time()), hours, zone)
         handlers = {sig: signal.signal(sig, scheduler.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:

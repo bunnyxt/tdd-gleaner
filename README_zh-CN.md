@@ -17,11 +17,11 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 在项目目录运行 `python -m pip install .` 安装 `tdd-gleaner`，然后用 `tdd-gl --help` 查看命令。
 为兼容已有脚本，仍保留 `gleaner` 和 `tdd-gleaner` 两个命令。开发时也可以用 `python -m gleaner`。
 
-定时搜索和查询 UP 主近期投稿需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
+候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
 配置实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
 了解限时运行、实例独立状态和调度记录。候选仅写入本地文件。
 
-[共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。两种定时模板都使用 B 站客户端。独立发现和评测命令仍使用各自原有的请求实现。
+[共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[按指定期号读取榜单](docs/discovery.md#ranking-issues)。
 
 ## 实验资料库
 

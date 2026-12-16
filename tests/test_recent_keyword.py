@@ -80,7 +80,7 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual([w["status"] for w in windows], ["failed", "partial", "complete"])
         self.assertEqual([w["unique_count"] for w in windows], [None, 1, 0])
         self.assertEqual([w["added_count"] for w in windows], [None, None, None])
-        self.assertEqual(attempts[0]["status"], 412)
+        self.assertEqual(attempts[0]["http_status"], 412)
         self.assertEqual([w["attempts"] for w in windows], [4, 1, 1])
         self.assertEqual([a["attempt"] for a in attempts[:4]], [1, 2, 3, 4])
         self.assertEqual(len({a["call_id"] for a in attempts[:4]}), 1)
@@ -95,14 +95,9 @@ class RecentKeywordTest(unittest.TestCase):
         )
         self.assertEqual([w["status"] for w in windows], ["complete", "failed", "complete"])
         self.assertEqual([w["attempts"] for w in windows], [3, 4, 1])
-        self.assertEqual([attempt["retry"] for attempt in attempts], [0, 1, 2, 0, 1, 2, 3, 0])
+        self.assertEqual([attempt["attempt"] for attempt in attempts], [1, 2, 3, 1, 2, 3, 4, 1])
         self.assertEqual([candidates[k][0]["request"] for k in ("42", "43")], [3, 8])
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [3, 6, 3, 3, 6, 9, 3])
-
-    def test_legacy_request_policy_must_move_to_the_service(self):
-        for old in ({"retries": 3}, {"delay_seconds": 3}):
-            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "service.*max_attempts"):
-                RecentKeyword(dict(PARAMS, **old))
 
     def test_expired_windows_are_missing_samples_without_requests(self):
         hits, attempts, windows = self.sample([], deadline=0)
@@ -141,7 +136,8 @@ class RecentKeywordTest(unittest.TestCase):
             dict(PARAMS, keyword="\ufeffExample"),
             dict(PARAMS, lookback_hours=1), dict(PARAMS, lookback_hours=[]),
             dict(PARAMS, lookback_hours=[1, 0]), dict(PARAMS, lookback_hours=[True]),
-            dict(PARAMS, retries=-1), dict(PARAMS, delay_seconds=1), dict(PARAMS, typo=True),
+            dict(PARAMS, pages=True), dict(PARAMS, pages=0),
+            dict(PARAMS, retries=3), dict(PARAMS, delay_seconds=1), dict(PARAMS, typo=True),
         ]:
             with self.subTest(params=invalid), self.assertRaises(ValueError):
                 RecentKeyword(invalid)

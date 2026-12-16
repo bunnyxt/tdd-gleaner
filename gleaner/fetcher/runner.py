@@ -9,10 +9,11 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..discovery_runtime import AlreadyRunning, instance_lock, runtime
+from ..service import BilibiliService, EvocalrankService
 from ..util import canonical_json, sha256_file
 from .history import History
 from .pages import Pages
+from .runtime import AlreadyRunning, instance_lock, runtime
 
 
 def write_rows(path, manifest, rows):
@@ -20,7 +21,10 @@ def write_rows(path, manifest, rows):
         for aid, origins in rows.items():
             metadata = dict(fetcher_id=manifest["fetcher_id"], run_id=manifest["run_id"],
                             origins=origins)
-            print(canonical_json(dict(aid=int(aid), metadata=metadata)), file=stream)
+            item = dict(aid=int(aid), metadata=metadata)
+            if manifest["template"] == "evocalrank":
+                item["force_include"] = True
+            print(canonical_json(item), file=stream)
 
 
 def seal(directory, manifest, candidates, new):
@@ -88,24 +92,36 @@ def collect(instance, manifest, staging, transport, config, sleep, db, deadline)
     template = instance.build()
     with db:
         template.initialize(db)
+    if instance.template == "evocalrank":
+        client_type = EvocalrankService
+        if config is None:
+            config = {}
+    else:
+        client_type = BilibiliService
     if config is None:
         config = os.environ.get("GLEANER_BILIBILI_CONFIG")
         if not config:
             raise ValueError("set GLEANER_BILIBILI_CONFIG to a private service configuration file")
-    pages = Pages(staging, config, transport=transport, sleep=sleep, deadline=deadline)
-    candidates, windows = template.fetch(manifest["scheduled_at"] or manifest["started_at"], pages)
+    pages = Pages(staging, config, client_type=client_type, transport=transport, sleep=sleep, deadline=deadline)
     attempts = pages.attempts
+    try:
+        if "window" in manifest:
+            bounds = manifest["window"]
+            candidates, windows = template.fetch(bounds["end"], pages, start=bounds["start"])
+        else:
+            candidates, windows = template.fetch(manifest["scheduled_at"] or manifest["started_at"], pages)
+    finally:
+        manifest.update(attempts=attempts, requests=sum(a["sent"] for a in attempts),
+                        failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts))
     states = {window["status"] for window in windows}
     status = "partial"
-    if states == {"complete"}:
+    if not states or states == {"complete"}:
         status = "complete"
     elif states == {"failed"}:
         status = "failed"
     errors = [error for attempt in attempts for error in attempt["errors"]]
     errors.extend(w["error"] for w in windows if w.get("error"))
-    manifest.update(status=status, attempts=attempts, windows=windows,
-                    requests=sum(a["sent"] for a in attempts),
-                    failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts),
+    manifest.update(status=status, windows=windows,
                     error=errors[-1] if errors and status != "complete" else None)
     new = template.select_new(db, candidates)
     seal(staging, manifest, candidates, new)
@@ -113,9 +129,12 @@ def collect(instance, manifest, staging, transport, config, sleep, db, deadline)
 
 
 def run_instance(root: Path, instance, scheduled=None, *, transport=None, config=None,
-                 sleep=time.sleep, deadline=None, run_id=None):
+                 sleep=time.sleep, deadline=None, run_id=None, window=None):
     if not instance.enabled:
         raise ValueError("instance is disabled")
+    if window is not None and (scheduled is not None or instance.template == "evocalrank"
+                               or not 0 < window[0] < window[1]):
+        raise ValueError("expected a manual video listing window with positive ordered bounds")
     history = History(root)
     if run_id is None:
         started = int(time.time())
@@ -135,6 +154,8 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
     manifest = dict(owner, run_id=run_id, scheduled_at=scheduled, started_at=started,
                     config_sha256=instance.digest, params=instance.params,
                     requests=0, failed_attempts=0, windows=[], attempts=[], error=None)
+    if window is not None:
+        manifest["window"] = dict(start=window[0], end=window[1])
     try:
         with runtime(root / "data", owner), closing(sqlite3.connect(home / "state.sqlite")) as db:
             db.execute("CREATE TABLE IF NOT EXISTS pending_exports (directory TEXT PRIMARY KEY)")
@@ -146,6 +167,14 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
                            (str(directory.relative_to(home)),))
             publish_pending(db, home, history)
             return manifest
+    except KeyboardInterrupt:
+        now = int(time.time())
+        history.interrupted(run_id, now, manifest["requests"], manifest["failed_attempts"])
+        if staging.is_dir() and not (staging / "CHECKSUMS.sha256").exists():
+            manifest.update(status="failed", error="interrupted", finished_at=now)
+            (staging / "manifest.json").write_text(canonical_json(manifest) + "\n", encoding="utf-8")
+            preserve_interrupted(root, manifest)
+        raise
     except AlreadyRunning:
         manifest.update(status="skipped", error="instance already running")
     except (OSError, ValueError, sqlite3.Error) as exc:

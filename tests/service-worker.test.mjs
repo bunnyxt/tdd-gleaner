@@ -64,7 +64,7 @@ for (const invoke of [aws, gcp]) {
       [tags, "aid=1", "GET", null], [tags, "aid=1", "GET", "bad\r\nheader"],
       [tags, "aid=1", "GET", "x".repeat(513)], [tags, "aid=1", "GET", " "],
       ["https://other.invalid" + view, "aid=1"], ["//other.invalid", "aid=1"],
-      ["/other/.." + view, "aid=1"], [view + "/", "aid=1"], ["/search-wbi", window],
+      ["/other/.." + view, "aid=1"], [view + "/", "aid=1"], ["/unknown", window],
       [view, "aid=1&url=https%3A%2F%2Fother.invalid"], [tags, "aid=1&aid=2"],
       [tags, "aid=1&%61id=2"], [view, "aid=1#fragment"], [view, "aid=1?x=2"],
       [view, author], [tags, ""], [view, "aid=0"], [tags, "aid=12345678901234567890"],

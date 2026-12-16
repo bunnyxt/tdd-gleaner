@@ -5,11 +5,10 @@ from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gleaner.discovery_runtime import runtime
 from gleaner.fetcher.config import Instance, instances
 from gleaner.fetcher.history import History
 from gleaner.fetcher.runner import run_instance
-from gleaner.fetcher.schedule import make_plan, trial
+from gleaner.fetcher.runtime import runtime
 from gleaner.util import sha256_file
 from tests.test_recent_keyword import END, PARAMS, page
 from tests.test_recent_uploader import archive, post
@@ -112,8 +111,6 @@ class RunnerTest(unittest.TestCase):
             dict(template="recent-uploader", schedule="*/10 * * * *", params=dict(mids=[1]))))
         registered = instances(self.root)
         self.assertEqual(set(registered), {name, authors})
-        self.assertEqual(make_plan(registered, 3600, 1, "UTC")["slots"][:2],
-                         [(name, 3600), (authors, 3600)])
         self.instance = registered[name]
         first = self.run_sample()
         self.assertEqual(first["fetcher_id"], name)
@@ -136,38 +133,12 @@ class RunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "instance ID"):
                     instances(self.root, name)
 
-    def test_trial_records_launch_and_early_exit_failures_without_losing_other_slots(self):
-        names = ["alpha", "beta"]
-        plan = dict(start=END, end=END + 60, slots=[[name, END] for name in names],
-                    instances={name: {"config_sha256": "digest"} for name in names})
-        (self.root / "plan.json").write_text(json.dumps(plan))
-        child = Mock(returncode=2)
-        child.wait.return_value = 2
-        with patch("gleaner.fetcher.schedule.wait_until"), \
-                patch("subprocess.Popen", side_effect=[OSError("launch failed"), child]) as spawn:
-            trial(self.root)
-            trial(self.root)
-        self.assertEqual(spawn.call_count, 2)
-        rows = History(self.root).history(None, END, END + 61)
-        self.assertEqual({r["fetcher_id"]: r["status"] for r in rows}, {"alpha": "failed", "beta": "failed"})
-
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
-    def test_file_registration_and_finite_cron_plan(self):
+    def test_duplicate_registration_across_file_extensions_is_rejected(self):
         folder = self.root / "fetchers"
         folder.mkdir()
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
         (folder / "alpha.yaml").write_text(json.dumps(config))
-        (folder / "beta.yml").write_text(json.dumps(dict(config, schedule="1 * * * *")))
-        (folder / "idle.yaml").write_text(json.dumps(dict(config, enabled=False)))
-        plan = make_plan(instances(self.root), 3600, 1, "UTC")
-        self.assertEqual(len(plan["slots"]), 13)
-        self.assertEqual(plan["slots"][:2], [("alpha", 3600), ("beta", 3660)])
-        self.assertEqual(plan["slots"][-1], ("alpha", 6900))
-        (self.root / "plan.json").write_text(json.dumps(plan))
-        with patch("subprocess.Popen") as spawn:
-            trial(self.root)
-            spawn.assert_not_called()
-        self.assertEqual(History(self.root).status(None, 3600, END)["totals"]["missing"], 13)
         (folder / "alpha.yml").write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, "duplicate"):
             instances(self.root)

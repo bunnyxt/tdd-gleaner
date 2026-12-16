@@ -138,13 +138,16 @@ class History:
             db.execute("""INSERT INTO runs(fetcher_id, run_id, started_at, scheduled_at)
                           VALUES (?, ?, ?, ?)""", (fetcher_id, run_id, started, scheduled))
 
-    def child_exited(self, fetcher_id, scheduled_at, finished_at, returncode):
-        """A trial child can exit before registering its run."""
-        self.record_outcome(fetcher_id, scheduled_at, finished_at, "failed", f"interrupted (exit {returncode})")
+    def interrupted(self, run_id, now, requests, failed_attempts):
+        """Manual runs have no scheduled slot. Close only the interrupted run."""
+        with self._connect() as db:
+            db.execute("""UPDATE runs SET status='failed', finished_at=?, error='interrupted',
+                          requests=?, failed_attempts=? WHERE run_id=? AND status='running'""",
+                       (now, requests, failed_attempts, run_id))
 
     def record_outcome(self, fetcher_id: str, scheduled_at: int, now: int,
                        status: str, error: str) -> None:
-        """Record a scheduler outcome even when a child never reached start()."""
+        """Close a reserved run or record a skip without overwriting a finished result."""
         if status not in ("skipped", "timed_out", "failed") or scheduled_at is None:
             raise ValueError("expected a scheduled skip, timeout or failure")
         with self._connect() as db:

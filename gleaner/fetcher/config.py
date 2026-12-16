@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Optional
 
 from ..util import canonical_json, sha256_bytes
+from .evocalrank import Evocalrank
 from .recent_keyword import RecentKeyword
 from .recent_uploader import RecentUploader
 
-TEMPLATES = {"recent-keyword": RecentKeyword, "recent-uploader": RecentUploader}
+TEMPLATES = {"recent-keyword": RecentKeyword, "recent-uploader": RecentUploader, "evocalrank": Evocalrank}
 
 
 @dataclass(frozen=True)

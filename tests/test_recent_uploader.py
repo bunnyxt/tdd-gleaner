@@ -83,7 +83,7 @@ class RecentUploaderTest(unittest.TestCase):
         self.assertEqual(hits["3"][0]["start"], END - 3600)
         self.assertEqual(hits["3"][0]["end"], END)
         self.assertTrue(attempts[3]["short_page"])
-        self.assertEqual(attempts[2]["retry"], 1)
+        self.assertEqual(attempts[2]["attempt"], 2)
         for attempt, request in zip(attempts, self.transport.call_args_list):
             query = parse_qs(urlsplit(request.args[0]).query, keep_blank_values=True)
             self.assertEqual(query["mid"], [attempt["target"]["mid"]])
@@ -182,12 +182,9 @@ class RecentUploaderTest(unittest.TestCase):
         ], lookback_hours=1)
         self.assertEqual(set(hits), {"1", "3", "4", "5"})
         self.assertEqual([w["pages"] for w in windows], [1, 2])
-        self.assertEqual([a["retry"] for a in attempts], [0, 1, 0, 0])
+        self.assertEqual([a["attempt"] for a in attempts], [1, 2, 1, 1])
 
     def test_invalid_parameters(self):
-        for old in ({"retries": 3}, {"delay_seconds": 3}):
-            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "service.*max_attempts"):
-                RecentUploader(dict(mids=[1], **old))
         for mids in [None, [], "12", [1, "01"], [True], [1.1], [" 1"], ["-1"], [0]]:
             with self.subTest(mids=mids), self.assertRaises(ValueError):
                 RecentUploader({"mids": mids})

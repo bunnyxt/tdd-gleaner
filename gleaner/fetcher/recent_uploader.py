@@ -4,15 +4,13 @@ import sqlite3
 
 from ..util import parse_aid
 from .exports import ExportedAids
+from .listings import can_continue_backfill
 
 
 class RecentUploader(ExportedAids):
     default_timeout_seconds = 540
 
     def __init__(self, params):
-        if isinstance(params, dict) and params.keys() & {"retries", "delay_seconds"}:
-            raise ValueError("move retries and delay_seconds to the service config "
-                             "as max_attempts (retries + 1) and delay_seconds")
         allowed = {"mids", "lookback_hours", "pages"}
         if not isinstance(params, dict) or params.keys() - allowed:
             raise ValueError("unexpected recent-uploader parameters")
@@ -51,16 +49,21 @@ class RecentUploader(ExportedAids):
             ((mid, run_id) for mid in self.completed - self.known_mids),
         )
 
-    def _sample(self, mid, start, end, pages):
+    def _sample(self, mid, start, end, pages, hours):
         hits = {}
         first = len(pages.attempts)
         status = "partial"
         window_error = None
         sparse_tail = None
+        incomplete = False
         for page in range(1, self.pages + 1):
-            done = pages.fetch({"mid": mid}, page, start, end, self.lookback_hours, hits)
+            done = pages.fetch({"mid": mid}, page, start, end, hours, hits)
             record = pages.attempts[-1]
             if record["errors"]:
+                if hours is None and can_continue_backfill(record):
+                    incomplete = True
+                    sparse_tail = None
+                    continue
                 if page == 1 and not hits:
                     status = "failed"
                 break
@@ -80,17 +83,19 @@ class RecentUploader(ExportedAids):
             else:
                 sparse_tail = None
             if done:
-                status = "complete"
-                self.completed.add(mid)
+                if not incomplete:
+                    status = "complete"
+                if hours is not None:
+                    self.completed.add(mid)
                 break
         else:
             window_error = "uploader page limit reached"
 
-        baseline = mid not in self.known_mids
+        baseline = mid not in self.known_mids if hours is not None else None
         if baseline and status != "complete":
             baseline = None  # Still waiting for the first complete observation.
         sent = [attempt for attempt in pages.attempts[first:] if attempt["sent"]]
-        window = dict(mid=mid, start=start, end=end, lookback_hours=self.lookback_hours,
+        window = dict(mid=mid, start=start, end=end, lookback_hours=hours,
                       status=status, baseline=baseline, pages=len({a["page"] for a in sent}),
                       attempts=len(sent),
                       unique_count=len(hits) if status != "failed" else None)
@@ -98,14 +103,16 @@ class RecentUploader(ExportedAids):
             window["error"] = window_error
         return hits, window
 
-    def fetch(self, end: int, pages):
-        if type(end) is not int or end <= self.lookback_hours * 3600:
-            raise ValueError("window must start after the Unix epoch")
+    def fetch(self, end: int, pages, *, start=None):
+        hours = self.lookback_hours if start is None else None
+        if start is None:
+            start = end - self.lookback_hours * 3600
+        if not 0 < start < end:
+            raise ValueError("expected a positive publication window")
         self.completed.clear()
-        start = end - self.lookback_hours * 3600
         windows, candidates = [], {}
         for mid in self.mids:
-            hits, window = self._sample(mid, start, end, pages)
+            hits, window = self._sample(mid, start, end, pages, hours)
             windows.append(window)
             for aid, origins in hits.items():
                 for origin in origins:

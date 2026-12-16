@@ -7,11 +7,11 @@ from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gleaner.discovery_runtime import instance_lock
 from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import instances
 from gleaner.fetcher.history import History
-from gleaner.fetcher.schedule import apply, trial_lock
+from gleaner.fetcher.runtime import instance_lock
+from gleaner.fetcher.schedule import scheduler_lock
 from gleaner.fetcher.scheduler import Scheduler, start
 from gleaner.util import sha256_file
 
@@ -165,20 +165,21 @@ class SchedulerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reservation"):
             execute(self.root, args)
 
-    def test_trial_switch_keeps_previous_missing_slots(self):
-        Scheduler(self.root, BASE)
-        self.now += 910
-        apply(self.root, 1, "UTC")
-        totals = self.history.status(None, BASE, self.now + 1)["totals"]
-        self.assertEqual((totals["missing"], totals["pending"]), (3, 1))
-        self.assertFalse(self.history.previous_schedules())
-
     def test_sleep_through_bounded_end_accounts_for_all_slots(self):
+        self.configure("beta", schedule="1 * * * *")
+        self.configure("disabled", enabled=False)
         self.now += 1
         with patch("gleaner.fetcher.scheduler.time.sleep", side_effect=lambda _: setattr(self, "now", BASE + 7200)):
             start(self.root, 1)
         self.spawn.assert_not_called()
-        self.assertEqual(self.history.status(None, BASE, self.now)["totals"]["missing"], 12)
+        status = self.history.status(None, BASE, self.now)
+        self.assertEqual(status["totals"]["missing"], 13)
+        self.assertEqual(status["instances"]["alpha"]["missing"], 12)
+        self.assertEqual(status["instances"]["beta"]["missing"], 1)
+        self.assertNotIn("disabled", status["instances"])
+        # Restart after the bound. The gap ends at the original session end.
+        Scheduler(self.root, self.now)
+        self.assertEqual(self.history.status(None, BASE, self.now)["totals"], status["totals"])
 
     def test_graceful_shutdown_waits_before_signaling_and_forcing_exit(self):
         scheduler = Scheduler(self.root, BASE)
@@ -214,6 +215,7 @@ class SchedulerTest(unittest.TestCase):
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             execute(self.root, args)
             latest = run.call_args.args[1]
+            self.assertIsNone(run.call_args.kwargs["window"])
             self.assertNotEqual(original.digest, latest.digest)
             self.assertEqual(latest.params["lookback_hours"], [1, 24])
             self.configure(schedule="*/2 * * * *")
@@ -221,23 +223,58 @@ class SchedulerTest(unittest.TestCase):
                 execute(self.root, args)
             run.assert_called_once()
 
-    def test_failure_before_child_registration_does_not_stop_other_runs(self):
+    def test_manual_window_for_keyword_and_uploader(self):
+        self.configure("beta", template="recent-uploader", params=dict(mids=[1]))
+        cli = parser("tdd-gl")
+        with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
+            for name in ("alpha", "beta"):
+                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101"]))
+                self.assertEqual(run.call_args.kwargs["window"], (100, 101))
+                self.assertIsNone(run.call_args.args[2])
+            execute(self.root, cli.parse_args(["run", "alpha"]))
+            self.assertIsNone(run.call_args.kwargs["window"])
+
+    def test_manual_window_rejects_invalid_bounds_and_scheduled_options(self):
+        cli = parser("tdd-gl")
+        valid = ["--start", "100", "--end", "200"]
+        cases = [
+            (["--start", "100"], "together"),
+            (["--end", "200"], "together"),
+            (["--start", "0", "--end", "200"], "positive"),
+            (["--start", "-1", "--end", "200"], "positive"),
+            (["--start", "200", "--end", "200"], "before"),
+            (["--start", "201", "--end", "200"], "before"),
+        ]
+        for flag in ("--scheduled-at", "--deadline", "--run-id", "--schedule-sha256"):
+            cases.append((valid + [flag, "300"], "scheduled"))
+        with patch("gleaner.fetcher.cli.run_instance") as run:
+            for options, message in cases:
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    execute(self.root, cli.parse_args(["run", "alpha"] + options))
+            with patch("gleaner.fetcher.cli.instances", return_value={"other": Mock(template="other")}):
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    execute(self.root, cli.parse_args(["run", "other"] + valid))
+            run.assert_not_called()
+
+    def test_launch_and_early_exit_failures_are_recorded_for_each_reserved_slot(self):
         self.configure("beta")
         self.spawn.side_effect = [OSError("launch failure"), Mock(poll=Mock(return_value=2))]
         scheduler = Scheduler(self.root, BASE)
         self.tick(scheduler, 0)
         self.tick(scheduler, 1)
-        self.assertEqual(self.history.status(None, BASE, BASE + 2)["totals"]["failed"], 2)
+        rows = self.history.history(None, BASE, BASE + 2)
+        self.assertEqual([r["status"] for r in rows], ["failed", "failed"])
+        self.assertIn("launch failure", rows[0]["error"])
+        self.assertIn("status 2", rows[1]["error"])
+        self.tick(Scheduler(self.root, BASE), 1)
+        self.assertEqual(self.spawn.call_count, 2)
 
-    def test_lock_and_unexpired_trial_are_respected(self):
-        with trial_lock(self.root):
+    def test_scheduler_lock_and_duration_are_enforced(self):
+        with scheduler_lock(self.root):
             with self.assertRaisesRegex(ValueError, "already active"):
                 start(self.root)
         with self.assertRaisesRegex(ValueError, "positive"):
             start(self.root, hours=0)
-        apply(self.root, 1, "UTC")
-        with self.assertRaisesRegex(ValueError, "trial plan"):
-            start(self.root)
 
     def test_hours_limit_and_stopping_prevent_new_work(self):
         scheduler = Scheduler(self.root, BASE, 1)

@@ -86,10 +86,10 @@ class HistoryTest(unittest.TestCase):
 
     def test_child_exit_only_marks_unfinished_runs(self):
         self.history.start("alpha", "first", 101, 100)
-        self.history.child_exited("alpha", 100, 110, -9)
+        self.history.record_outcome("alpha", 100, 110, "failed", "child exited with status -9")
         self.assertEqual(self.history.show("first")["status"], "failed")
         self.archive("alpha", 100, "first", [41], [41])
-        self.history.child_exited("alpha", 100, 111, 1)
+        self.history.record_outcome("alpha", 100, 111, "failed", "late child exit")
         self.assertEqual(self.history.show("first")["status"], "complete")
 
     def test_scheduler_outcomes_without_a_child_are_idempotent(self):
@@ -118,7 +118,7 @@ class HistoryTest(unittest.TestCase):
         self.history.start("alpha", "first", 103, 100)
         self.assertTrue(self.history.has_run("alpha", 100))
         self.history.record_outcome("alpha", 100, 180, "timed_out", "deadline")
-        self.history.child_exited("alpha", 100, 181, -9)
+        self.history.record_outcome("alpha", 100, 181, "failed", "late child exit")
         self.archive("alpha", 200, "second", [41], [41])
         self.history.record_outcome("alpha", 200, 210, "timed_out", "late notification")
         detail = self.history.show("first")
