@@ -9,10 +9,10 @@ from unittest.mock import Mock, patch
 
 from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import instances
-from gleaner.fetcher.history import History
-from gleaner.fetcher.runtime import instance_lock
-from gleaner.fetcher.schedule import scheduler_lock
-from gleaner.fetcher.scheduler import Scheduler, start
+from gleaner.fetcher.execution.runtime import instance_lock
+from gleaner.fetcher.scheduling.history import History
+from gleaner.fetcher.scheduling.schedule import scheduler_lock
+from gleaner.fetcher.scheduling.scheduler import Scheduler, start
 from gleaner.util import sha256_file
 
 
@@ -32,9 +32,9 @@ class SchedulerTest(unittest.TestCase):
         self.elapsed = 0
         self.wall = self.mock("time.time", side_effect=lambda: self.now)
         self.clock = self.mock("time.monotonic", side_effect=lambda: self.elapsed)
-        self.spawn = self.mock("gleaner.fetcher.scheduler.Popen")
+        self.spawn = self.mock("gleaner.fetcher.scheduling.scheduler.Popen")
         self.spawn.side_effect = lambda *a, **k: Mock(pid=self.spawn.call_count, poll=Mock(return_value=None))
-        self.kill = self.mock("gleaner.fetcher.scheduler.os.killpg")
+        self.kill = self.mock("gleaner.fetcher.scheduling.scheduler.os.killpg")
         self.history = History(self.root)
 
     def mock(self, target, **kwargs):
@@ -169,7 +169,8 @@ class SchedulerTest(unittest.TestCase):
         self.configure("beta", schedule="1 * * * *")
         self.configure("disabled", enabled=False)
         self.now += 1
-        with patch("gleaner.fetcher.scheduler.time.sleep", side_effect=lambda _: setattr(self, "now", BASE + 7200)):
+        with patch("gleaner.fetcher.scheduling.scheduler.time.sleep",
+                   side_effect=lambda _: setattr(self, "now", BASE + 7200)):
             start(self.root, 1)
         self.spawn.assert_not_called()
         status = self.history.status(None, BASE, self.now)
@@ -194,7 +195,7 @@ class SchedulerTest(unittest.TestCase):
             if self.elapsed == 36:
                 process.poll.return_value = -9
 
-        with patch("gleaner.fetcher.scheduler.time.sleep", side_effect=wait):
+        with patch("gleaner.fetcher.scheduling.scheduler.time.sleep", side_effect=wait):
             scheduler.drain()
         self.assertEqual([call.args[1] for call in self.kill.call_args_list], [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(self.history.history("alpha", BASE, BASE + 1)[0]["error"], "scheduler shutdown")

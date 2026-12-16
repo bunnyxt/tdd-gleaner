@@ -1,4 +1,4 @@
-const { forward } = require("./forward");
+const { forward } = require("./shared/forward");
 
 // Lambda Function URL, payload format 2.0.
 exports.handler = async function handler(event) {

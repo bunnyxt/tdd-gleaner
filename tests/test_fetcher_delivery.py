@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.config import Instance, instances
-from gleaner.fetcher.history import History
-from gleaner.fetcher.runner import run_instance
+from gleaner.fetcher.execution.runner import run_instance
+from gleaner.fetcher.scheduling.history import History
 from tests.test_evocalrank import ranking
 
 

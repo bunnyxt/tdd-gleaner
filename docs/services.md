@@ -14,7 +14,7 @@ retain their own transports.
 Set `GLEANER_BILIBILI_CONFIG` to the path of a private JSON file outside
 version control. Treat both worker URLs and User-Agent values as sensitive.
 Keep them out of commits, logs and pull requests. Every enabled worker serves
-all four paths in [routes.json](../gleaner/service/bilibili/workers/routes.json).
+all four paths in [shared/routes.json](../gleaner/service/bilibili/workers/shared/routes.json).
 Replace the synthetic origins and agents below before use.
 
 ```json
@@ -102,12 +102,21 @@ SHA-256 and a truncation flag. Archive them separately from logs.
 
 ## Bilibili worker
 
-The [worker directory](../gleaner/service/bilibili/workers) contains the
-shared Node.js handler, route file and two entry points. Keep the four files
-together. Use `aws.handler` for a Lambda Function URL v2 event or the
-`bilibili` export from `index.js` for an HTTP function. Both accept a
-bodyless GET with the original path and query. Each makes at most one HTTPS
-request to the fixed API host, with a 15-second deadline and no redirects.
+Use the [worker directory](../gleaner/service/bilibili/workers) as the source
+root for either platform. Both entry points load the same `shared/forward.js`
+and `shared/routes.json`. Include the entire `shared/` folder and exclude
+local `node_modules/` from uploads.
+
+- **AWS Lambda** — Zip the directory contents with `aws.js` at the archive
+  root. Select `aws.handler` for Function URL v2 events. The handler uses only
+  built-in Node.js modules and the bundled files.
+- **Google Cloud Run functions** — Deploy the directory as a Node.js 22 HTTP
+  function with entry point `bilibili`. The build installs the Functions
+  Framework declared in `package.json` and loads `index.js`.
+
+Both accept a bodyless GET with the original path and query. Each makes at
+most one HTTPS request to the fixed API host, with a 15-second deadline and
+no redirects.
 The handler forwards only the supplied user agent and fixed request headers.
 It has no built-in authentication. Anyone who can reach it can invoke the
 allowed paths. Check access and cost controls before deployment.

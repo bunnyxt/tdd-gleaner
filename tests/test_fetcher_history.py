@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gleaner.fetcher.history import History
+from gleaner.fetcher.scheduling.history import History
 
 
 class HistoryTest(unittest.TestCase):

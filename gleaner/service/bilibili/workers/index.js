@@ -1,4 +1,4 @@
-const { forward } = require("./forward");
+const { forward } = require("./shared/forward");
 
 // HTTP function. Use the raw target so the framework cannot collapse duplicate keys.
 exports.bilibili = async function bilibili(req, res) {

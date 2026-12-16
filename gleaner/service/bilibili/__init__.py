@@ -23,7 +23,9 @@ def _validate_listing(current, size, total, items, requested):
 class BilibiliService(BaseService):
     enveloped = True
     unavailable_codes = {"video_view": {-404, 62002}}
-    paths = json.loads(files(__package__).joinpath("workers").joinpath("routes.json").read_text("utf-8"))
+    paths = json.loads(
+        files(__package__).joinpath("workers").joinpath("shared").joinpath("routes.json").read_text("utf-8")
+    )
 
     def search_video(self, keyword, start, end, page=1):
         """Search one page ordered by publication date within [start, end)."""

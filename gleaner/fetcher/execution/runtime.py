@@ -4,7 +4,7 @@ import fcntl
 import json
 from contextlib import contextmanager
 
-from ..util import canonical_json
+from ...util import canonical_json
 
 
 class AlreadyRunning(ValueError):

@@ -4,6 +4,18 @@ Use `tdd-gl fetcher` to run a keyword, uploader list or set of ranking issues.
 Manual and scheduled runs share the same service clients, per-instance state
 and private candidate files. The fetcher does not classify or submit videos.
 
+## Source layout
+
+In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
+`config.py` registers templates and reads instance definitions.
+
+| Directory | Responsibility |
+| --- | --- |
+| `instances/` | One YAML file per instance. |
+| `templates/` | Source-specific discovery, listing checks and per-instance deduplication. |
+| `execution/` | Run a single instance, attach request provenance, lock state and publish files. |
+| `scheduling/` | Plan cron slots, supervise child processes and index manual and scheduled runs. |
+
 ## Register an instance
 
 Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set

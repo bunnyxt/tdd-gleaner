@@ -13,9 +13,9 @@ from zoneinfo import ZoneInfoNotFoundError
 
 from ..util import private_directory
 from .config import instances
-from .history import History
-from .runner import run_instance
-from .scheduler import KILL_GRACE, start
+from .execution.runner import run_instance
+from .scheduling.history import History
+from .scheduling.scheduler import KILL_GRACE, start
 
 
 def interval(value):

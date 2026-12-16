@@ -10,3 +10,6 @@ endpoints.json
 # Python
 __pycache__/
 *.egg-info/
+
+# Local worker dependencies
+node_modules/

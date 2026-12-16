@@ -22,13 +22,18 @@ tdd-gleaner = "gleaner.cli:main"
 packages = [
     "gleaner",
     "gleaner.fetcher",
+    "gleaner.fetcher.execution",
     "gleaner.fetcher.instances",
+    "gleaner.fetcher.scheduling",
+    "gleaner.fetcher.templates",
     "gleaner.lab",
     "gleaner.service",
     "gleaner.service.bilibili",
     "gleaner.service.bilibili.workers",
+    "gleaner.service.bilibili.workers.shared",
 ]
 
 [tool.setuptools.package-data]
 "gleaner.fetcher.instances" = ["*.yaml", "*.yml"]
-"gleaner.service.bilibili.workers" = ["routes.json", "*.js"]
+"gleaner.service.bilibili.workers" = ["package.json", "*.js"]
+"gleaner.service.bilibili.workers.shared" = ["routes.json", "*.js"]

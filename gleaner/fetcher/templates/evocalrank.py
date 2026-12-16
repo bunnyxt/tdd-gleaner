@@ -3,7 +3,7 @@
 import re
 import sqlite3
 
-from ..util import parse_aid
+from ...util import parse_aid
 from .exports import ExportedAids
 
 

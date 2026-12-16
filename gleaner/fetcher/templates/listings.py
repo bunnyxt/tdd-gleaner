@@ -1,6 +1,6 @@
 """Normalize video listing rows and audit publication-window coverage."""
 
-from ..util import parse_aid
+from ...util import parse_aid
 
 
 def listing(data, target, page, start, end, record, *, first_page_only=False):

@@ -6,9 +6,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gleaner.fetcher.config import Instance, instances
-from gleaner.fetcher.history import History
-from gleaner.fetcher.runner import run_instance
-from gleaner.fetcher.runtime import runtime
+from gleaner.fetcher.execution.runner import run_instance
+from gleaner.fetcher.execution.runtime import runtime
+from gleaner.fetcher.scheduling.history import History
 from gleaner.util import sha256_file
 from tests.test_recent_keyword import END, PARAMS, page
 from tests.test_recent_uploader import archive, post

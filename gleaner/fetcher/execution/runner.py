@@ -9,9 +9,9 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..service import BilibiliService, EvocalrankService
-from ..util import canonical_json, sha256_file
-from .history import History
+from ...service import BilibiliService, EvocalrankService
+from ...util import canonical_json, sha256_file
+from ..scheduling.history import History
 from .pages import Pages
 from .runtime import AlreadyRunning, instance_lock, runtime
 

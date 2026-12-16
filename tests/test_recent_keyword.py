@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from gleaner.fetcher.pages import Pages
-from gleaner.fetcher.recent_keyword import RecentKeyword
+from gleaner.fetcher.execution.pages import Pages
+from gleaner.fetcher.templates.recent_keyword import RecentKeyword
 
 
 END = 1700000000

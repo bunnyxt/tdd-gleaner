@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional
 
-from ..util import parse_aid
+from ...util import parse_aid
 
 
 _SCHEMA = """
