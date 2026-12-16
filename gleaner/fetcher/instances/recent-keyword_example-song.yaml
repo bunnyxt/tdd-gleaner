@@ -1,0 +1,6 @@
+template: recent-keyword
+enabled: false
+schedule: "*/10 * * * *"
+params:
+  keyword: Example song
+  lookback_hours: [24, 12, 1]

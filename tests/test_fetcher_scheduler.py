@@ -1,0 +1,252 @@
+import json
+import signal
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from gleaner.discovery_runtime import instance_lock
+from gleaner.fetcher.cli import execute, parser
+from gleaner.fetcher.config import instances
+from gleaner.fetcher.history import History
+from gleaner.fetcher.schedule import apply, trial_lock
+from gleaner.fetcher.scheduler import Scheduler, start
+from gleaner.util import sha256_file
+
+
+# A minute aligned to both five- and ten-minute expressions.
+BASE = 1700000400
+
+
+@unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
+class SchedulerTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "fetchers").mkdir()
+        self.configure()
+        self.now = BASE
+        self.elapsed = 0
+        self.wall = self.mock("time.time", side_effect=lambda: self.now)
+        self.clock = self.mock("time.monotonic", side_effect=lambda: self.elapsed)
+        self.spawn = self.mock("gleaner.fetcher.scheduler.Popen")
+        self.spawn.side_effect = lambda *a, **k: Mock(pid=self.spawn.call_count, poll=Mock(return_value=None))
+        self.kill = self.mock("gleaner.fetcher.scheduler.os.killpg")
+        self.history = History(self.root)
+
+    def mock(self, target, **kwargs):
+        item = patch(target, **kwargs)
+        self.addCleanup(item.stop)
+        return item.start()
+
+    def configure(self, name="alpha", **changes):
+        config = dict(template="recent-keyword", schedule="*/5 * * * *", timeout_seconds=480,
+                      params=dict(keyword="Example song", lookback_hours=[24]))
+        config.update(changes)
+        (self.root / "fetchers" / f"{name}.yaml").write_text(json.dumps(config))
+
+    def tick(self, scheduler, elapsed):
+        self.now = BASE + elapsed
+        self.elapsed = elapsed
+        scheduler.tick()
+
+    def test_overlapping_slots_skip_only_the_busy_instance_and_never_queue(self):
+        self.configure("beta")
+        self.configure("disabled", enabled=False)
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.assertEqual(set(scheduler.children), {"alpha", "beta"})
+        self.assertEqual(scheduler.children["alpha"].expires, 480)
+        self.assertTrue(self.spawn.call_args.kwargs["start_new_session"])
+        command = self.spawn.call_args.args[0]
+        self.assertGreater(int(command[command.index("--deadline") + 1]), BASE + 300)
+        scheduler.children["beta"].process.poll.return_value = 0
+        self.tick(scheduler, 300)
+        self.assertEqual(self.spawn.call_count, 3)
+        skip = self.history.history("alpha", BASE, self.now + 1)[0]
+        self.assertEqual((skip["status"], skip["scheduled_at"]), ("skipped", BASE + 300))
+        scheduler.children["alpha"].process.poll.return_value = 0
+        self.tick(scheduler, 420)
+        self.assertEqual(self.spawn.call_count, 3)
+        self.tick(scheduler, 600)
+        self.assertEqual(scheduler.children["alpha"].due, BASE + 600)
+        self.kill.assert_not_called()
+
+    def test_timeout_escalates_then_allows_the_next_slot(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        reserved = self.history.history("alpha", BASE, BASE + 1)[0]["run_id"]
+        self.tick(scheduler, 300)
+        self.tick(scheduler, 480)
+        self.kill.assert_called_once_with(1, signal.SIGTERM)
+        self.tick(scheduler, 485)
+        self.kill.assert_called_with(1, signal.SIGKILL)
+        scheduler.children["alpha"].process.poll.return_value = -9
+        self.tick(scheduler, 486)
+        self.assertEqual(self.history.show(reserved)["status"], "timed_out")
+        self.assertFalse(scheduler.children)
+        self.tick(scheduler, 600)
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_timeout_preserves_partial_raw_evidence_without_publishing(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        child = scheduler.children["alpha"]
+        date = datetime.fromtimestamp(BASE, timezone.utc).date().isoformat()
+        path = self.root / "data" / "alpha" / "runs" / date / ("." + child.run_id)
+        (path / "raw").mkdir(parents=True)
+        (path / "raw" / "1.bin").write_bytes(b"example")
+        self.tick(scheduler, 480)
+        child.process.poll.return_value = -15
+        self.tick(scheduler, 481)
+        self.assertFalse(path.with_name(child.run_id).exists())
+        self.assertFalse((path / "outbox.jsonl").exists())
+        self.assertIn("Interrupted", (path / "README.md").read_text())
+        checks = (path / "CHECKSUMS.sha256").read_text()
+        self.assertIn(sha256_file(path / "raw" / "1.bin") + "  raw/1.bin", checks)
+
+    def test_restart_records_old_cadence_and_replaces_future_slots(self):
+        self.configure("removed", schedule="1 * * * *")
+        Scheduler(self.root, BASE - 1)
+        self.configure("removed", enabled=False)
+        self.configure(schedule="*/20 * * * *")
+        scheduler = Scheduler(self.root, BASE + 660)
+        self.assertEqual(scheduler.upcoming, {"alpha": BASE + 1200})
+        self.tick(scheduler, 660)
+        self.spawn.assert_not_called()
+        rows = self.history.history("alpha", BASE, BASE + 661)
+        self.assertEqual([r["scheduled_at"] - BASE for r in rows], [600, 300, 0])
+        self.assertTrue(all(r["status"] == "missing" for r in rows))
+        status = self.history.status(None, BASE, BASE + 661)
+        self.assertEqual(status["instances"]["alpha"]["next_scheduled_at"], BASE + 1200)
+        self.assertIsNone(status["instances"].get("removed", {}).get("next_scheduled_at"))
+
+    def test_disabling_the_last_instance_removes_old_future_slots(self):
+        Scheduler(self.root, BASE + 1)
+        self.configure(enabled=False)
+        with self.assertRaisesRegex(ValueError, "no enabled"):
+            Scheduler(self.root, BASE + 2)
+        self.assertFalse(self.history.status(None, BASE, BASE + 3)["instances"])
+
+    def test_same_second_restart_does_not_repeat_a_started_slot(self):
+        self.tick(Scheduler(self.root, BASE), 0)
+        self.tick(Scheduler(self.root, BASE), 0)
+        self.spawn.assert_called_once()
+        self.assertEqual(self.history.status(None, BASE, BASE + 1)["totals"]["failed"], 1)
+
+    def test_restart_leaves_a_live_orphan_alone_until_it_releases_the_lock(self):
+        self.history.start("alpha", "active", BASE, BASE)
+        self.history.start("alpha", "manual", BASE, None)
+        with instance_lock(self.root / "data" / "alpha"):
+            scheduler = Scheduler(self.root, BASE + 1)
+            self.tick(scheduler, 2)
+            self.assertEqual(self.history.show("active")["status"], "running")
+        self.tick(scheduler, 3)
+        self.assertEqual(self.history.show("active")["status"], "failed")
+        self.assertEqual(self.history.show("manual")["status"], "running")
+
+    def test_child_uses_reserved_run_even_if_configuration_is_unavailable(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
+        with patch.dict("os.environ", clear=True):
+            result = execute(self.root, args)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("GLEANER_BILIBILI_CONFIG", result["error"])
+        self.assertEqual(result["run_id"], args.run_id)
+        scheduler.children["alpha"].process.poll.return_value = 1
+        self.tick(scheduler, 1)
+        rows = self.history.history("alpha", BASE, self.now + 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["error"], result["error"])
+        with self.assertRaisesRegex(ValueError, "reservation"):
+            execute(self.root, args)
+
+    def test_trial_switch_keeps_previous_missing_slots(self):
+        Scheduler(self.root, BASE)
+        self.now += 910
+        apply(self.root, 1, "UTC")
+        totals = self.history.status(None, BASE, self.now + 1)["totals"]
+        self.assertEqual((totals["missing"], totals["pending"]), (3, 1))
+        self.assertFalse(self.history.previous_schedules())
+
+    def test_sleep_through_bounded_end_accounts_for_all_slots(self):
+        self.now += 1
+        with patch("gleaner.fetcher.scheduler.time.sleep", side_effect=lambda _: setattr(self, "now", BASE + 7200)):
+            start(self.root, 1)
+        self.spawn.assert_not_called()
+        self.assertEqual(self.history.status(None, BASE, self.now)["totals"]["missing"], 12)
+
+    def test_graceful_shutdown_waits_before_signaling_and_forcing_exit(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        process = scheduler.children["alpha"].process
+        scheduler.stop(signal.SIGTERM, None)
+
+        def wait(_):
+            self.elapsed += 1
+            if self.elapsed == 30:
+                self.kill.assert_not_called()
+            if self.elapsed == 36:
+                process.poll.return_value = -9
+
+        with patch("gleaner.fetcher.scheduler.time.sleep", side_effect=wait):
+            scheduler.drain()
+        self.assertEqual([call.args[1] for call in self.kill.call_args_list], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(self.history.history("alpha", BASE, BASE + 1)[0]["error"], "scheduler shutdown")
+
+    def test_clock_jump_records_misses_and_only_dispatches_the_current_minute(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 923)
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(scheduler.children["alpha"].due, BASE + 900)
+        self.assertEqual(self.history.status("alpha", BASE, BASE + 924)["totals"]["missing"], 3)
+
+    def test_live_parameters_and_pinned_schedule(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
+        original = instances(self.root)["alpha"]
+        self.configure(params=dict(keyword="Example song", lookback_hours=[1, 24]))
+        with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
+            execute(self.root, args)
+            latest = run.call_args.args[1]
+            self.assertNotEqual(original.digest, latest.digest)
+            self.assertEqual(latest.params["lookback_hours"], [1, 24])
+            self.configure(schedule="*/2 * * * *")
+            with self.assertRaisesRegex(ValueError, "restart"):
+                execute(self.root, args)
+            run.assert_called_once()
+
+    def test_failure_before_child_registration_does_not_stop_other_runs(self):
+        self.configure("beta")
+        self.spawn.side_effect = [OSError("launch failure"), Mock(poll=Mock(return_value=2))]
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.tick(scheduler, 1)
+        self.assertEqual(self.history.status(None, BASE, BASE + 2)["totals"]["failed"], 2)
+
+    def test_lock_and_unexpired_trial_are_respected(self):
+        with trial_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "already active"):
+                start(self.root)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            start(self.root, hours=0)
+        apply(self.root, 1, "UTC")
+        with self.assertRaisesRegex(ValueError, "trial plan"):
+            start(self.root)
+
+    def test_hours_limit_and_stopping_prevent_new_work(self):
+        scheduler = Scheduler(self.root, BASE, 1)
+        self.tick(scheduler, 3300)
+        self.assertEqual(scheduler.children["alpha"].expires, 3600)
+        self.assertFalse(scheduler.upcoming)
+        self.tick(scheduler, 3600)
+        self.assertEqual(self.spawn.call_count, 1)
+        scheduler = Scheduler(self.root, BASE + 3600)
+        scheduler.stop(signal.SIGTERM, None)
+        self.tick(scheduler, 3600)
+        self.assertEqual(self.spawn.call_count, 1)

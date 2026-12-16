@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import uuid
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -15,6 +16,13 @@ CREATE TABLE IF NOT EXISTS slots (
     fetcher_id TEXT NOT NULL,
     scheduled_at INTEGER NOT NULL,
     PRIMARY KEY (fetcher_id, scheduled_at)
+);
+CREATE INDEX IF NOT EXISTS slots_by_time ON slots(scheduled_at);
+CREATE TABLE IF NOT EXISTS schedules (
+    fetcher_id TEXT PRIMARY KEY,
+    expression TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    ends_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
@@ -56,7 +64,7 @@ def _summary(rows: list) -> dict:
     slots = {(row["fetcher_id"], row["scheduled_at"]) for row in rows
              if row["scheduled_at"] is not None}
     counts = dict.fromkeys(("missing", "pending", "running", "complete", "partial",
-                            "failed", "skipped"), 0)
+                            "failed", "skipped", "timed_out"), 0)
     counts.update(planned=len(slots), manual=0, unique_aids=0)
     for row in rows:
         counts[row["status"]] += 1
@@ -98,6 +106,33 @@ class History:
         with self._connect() as db:
             db.executemany("INSERT OR IGNORE INTO slots VALUES (?, ?)", slots)
 
+    def previous_schedules(self):
+        """Keep enough of the previous cron settings to account for downtime."""
+        with self._connect() as db:
+            return db.execute("""
+                SELECT s.*, (SELECT MAX(scheduled_at) FROM slots WHERE fetcher_id=s.fetcher_id) AS last_slot
+                FROM schedules s
+            """).fetchall()
+
+    def replace_upcoming(self, now: int, slots, schedules=()) -> None:
+        """Keep elapsed slots and atomically refresh the schedule, including any gaps."""
+        with self._connect() as db:
+            db.execute("DELETE FROM schedules")
+            db.executemany("INSERT INTO schedules VALUES (?, ?, ?, ?)", schedules)
+            db.execute("DELETE FROM slots WHERE scheduled_at > ?", (now,))
+            db.executemany("""INSERT INTO slots(fetcher_id, scheduled_at) VALUES (?, ?)
+                              ON CONFLICT(fetcher_id, scheduled_at) DO NOTHING""", slots)
+
+    def has_run(self, fetcher_id: str, scheduled_at: int) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM runs WHERE fetcher_id=? AND scheduled_at=? LIMIT 1",
+                              (fetcher_id, scheduled_at)).fetchone() is not None
+
+    def unfinished(self):
+        with self._connect() as db:
+            return db.execute("""SELECT * FROM runs WHERE status='running'
+                                 AND scheduled_at IS NOT NULL""").fetchall()
+
     def start(self, fetcher_id: str, run_id: str, started: int, scheduled: Optional[int]) -> None:
         with self._connect() as db:
             db.execute("""INSERT INTO runs(fetcher_id, run_id, started_at, scheduled_at)
@@ -110,6 +145,25 @@ class History:
                 UPDATE runs SET status='failed', finished_at=?, error=?
                 WHERE fetcher_id=? AND scheduled_at=? AND status='running'
             """, (finished_at, f"interrupted (exit {returncode})", fetcher_id, scheduled_at))
+
+    def record_outcome(self, fetcher_id: str, scheduled_at: int, now: int,
+                       status: str, error: str) -> None:
+        """Record a scheduler outcome even when a child never reached start()."""
+        if status not in ("skipped", "timed_out", "failed") or scheduled_at is None:
+            raise ValueError("expected a scheduled skip, timeout or failure")
+        with self._connect() as db:
+            # The update acquires the write lock before checking for a missing run.
+            changed = db.execute("""
+                UPDATE runs SET status=?, finished_at=?, error=?
+                WHERE fetcher_id=? AND scheduled_at=? AND status='running'
+            """, (status, now, error, fetcher_id, scheduled_at))
+            if not changed.rowcount:
+                db.execute("""
+                    INSERT INTO runs(run_id, fetcher_id, scheduled_at, started_at, finished_at, status, error)
+                    SELECT ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM runs WHERE fetcher_id=? AND scheduled_at=?)
+                """, (uuid.uuid4().hex, fetcher_id, scheduled_at, now, now, status, error,
+                      fetcher_id, scheduled_at))
 
     def finish(self, manifest: dict, directory: Path) -> None:
         """Index a sealed result, including after an interrupted index update."""

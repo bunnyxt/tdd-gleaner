@@ -49,14 +49,20 @@ def identity(config):
 
 
 @contextmanager
-def runtime(root, owner):
-    home = root / owner["fetcher_id"]
+def instance_lock(home):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (home / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise AlreadyRunning("fetcher already running") from None
+        yield
+
+
+@contextmanager
+def runtime(root, owner):
+    home = root / owner["fetcher_id"]
+    with instance_lock(home):
         binding = home / "identity.json"
         if binding.exists():
             if json.loads(binding.read_text(encoding="utf8")) != owner:

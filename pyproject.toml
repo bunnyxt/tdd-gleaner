@@ -19,7 +19,8 @@ gleaner = "gleaner.cli:main"
 tdd-gleaner = "gleaner.cli:main"
 
 [tool.setuptools]
-packages = ["gleaner", "gleaner.fetcher", "gleaner.service", "gleaner.service.bilibili"]
+packages = ["gleaner", "gleaner.fetcher", "gleaner.fetcher.instances", "gleaner.service", "gleaner.service.bilibili"]
 
 [tool.setuptools.package-data]
+"gleaner.fetcher.instances" = ["*.yaml", "*.yml"]
 "gleaner.service.bilibili" = ["workers/routes.json", "workers/*.js"]

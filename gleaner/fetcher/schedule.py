@@ -1,4 +1,4 @@
-"""Expand five-field cron plans for a bounded trial without editing host cron."""
+"""Cron iteration and pinned, finite trial plans."""
 
 import fcntl
 import json
@@ -16,30 +16,46 @@ from .history import History
 
 @contextmanager
 def trial_lock(root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / "trial.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("a trial is already active") from None
+            raise ValueError("a scheduler or trial is already active in this runtime") from None
         yield
 
 
-def make_plan(configs, start, hours, zone):
+def ticks(expression, zone, after):
     from croniter import croniter
 
+    iterator = croniter(expression, datetime.fromtimestamp(after, ZoneInfo(zone)))
+    while True:
+        yield int(iterator.get_next(float))
+
+
+def missed_slots(history, now):
+    """Account for downtime under the old settings without replaying requests."""
+    for row in history.previous_schedules():
+        last = row["last_slot"]
+        end = min(now, row["ends_at"] or now)
+        if last is not None and last < end:
+            for due in ticks(row["expression"], row["timezone"], last):
+                if due >= end:
+                    break
+                yield row["fetcher_id"], due
+
+
+def make_plan(configs, start, hours, zone):
     if hours <= 0:
         raise ValueError("expected a positive duration in hours")
     end = start + hours * 3600
-    anchor = datetime.fromtimestamp(start - 1, ZoneInfo(zone))
     slots = []
     settings = {}
     for name, config in configs.items():
         if not config.enabled:
             continue
         settings[name] = dict(schedule=config.schedule, config_sha256=config.digest)
-        iterator = croniter(config.schedule, anchor)
-        while True:
-            due = int(iterator.get_next(float))
+        for due in ticks(config.schedule, zone, start - 1):
             if due >= end:
                 break
             slots.append((name, due))
@@ -59,7 +75,8 @@ def apply(root, hours, zone):
         temporary = root / "plan.tmp"
         temporary.write_text(canonical_json(plan) + "\n", encoding="utf-8")
         temporary.replace(path)
-        History(root).plan(plan["slots"])
+        history = History(root)
+        history.replace_upcoming(start - 1, list(missed_slots(history, start)) + plan["slots"])
         return dict(start=plan["start"], end=plan["end"], timezone=zone,
                     instances=len(plan["instances"]), slots=len(plan["slots"]))
 

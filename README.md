@@ -18,9 +18,10 @@ Install `tdd-gleaner` from a checkout with `python -m pip install .` and run
 `tdd-gl --help`. The `gleaner` and `tdd-gleaner` commands remain available for
 compatibility. During development, you can also run `python -m gleaner`.
 
-For scheduled, multi-window keyword searches, install the optional fetcher dependencies
-with `python -m pip install '.[fetcher]'`. See the [file-only trial guide](docs/discovery.md#scheduled-keyword-trials)
-for `tdd-gl fetcher`, independent instance state, and schedule history.
+For scheduled searches and recent uploads, install the optional dependencies
+with `python -m pip install '.[fetcher]'`. After configuring instances, run
+`tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
+covers finite runs, independent instance state and schedule history. Output stays in local files.
 
 The [shared API clients](docs/services.md) provide single-page Bilibili requests
 and direct ranking reads. Both scheduled templates use the Bilibili client.

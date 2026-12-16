@@ -3,8 +3,9 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
-from ..util import sha256_bytes
+from ..util import canonical_json, sha256_bytes
 from .recent_keyword import RecentKeyword
 from .recent_uploader import RecentUploader
 
@@ -19,6 +20,19 @@ class Instance:
     schedule: str
     params: dict
     digest: str
+    timeout_seconds: Optional[int] = None
+
+    def __post_init__(self):
+        if self.timeout_seconds is None:
+            object.__setattr__(self, "timeout_seconds", TEMPLATES[self.template].default_timeout_seconds)
+        elif type(self.timeout_seconds) is not int or self.timeout_seconds <= 0:
+            raise ValueError(f"{self.name}: timeout_seconds must be a positive integer")
+
+    @property
+    def schedule_digest(self) -> str:
+        settings = dict(template=self.template, enabled=self.enabled, schedule=self.schedule,
+                        timeout_seconds=self.timeout_seconds)
+        return sha256_bytes(canonical_json(settings).encode("utf-8"))
 
     def build(self):
         return TEMPLATES[self.template](self.params)
@@ -36,7 +50,8 @@ def read_instance(path: Path) -> Instance:
         config = yaml.safe_load(data)
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid YAML in {path.name}") from exc
-    if not isinstance(config, dict) or config.keys() - {"template", "enabled", "schedule", "params"}:
+    allowed = {"template", "enabled", "schedule", "params", "timeout_seconds"}
+    if not isinstance(config, dict) or config.keys() - allowed:
         raise ValueError(f"invalid config fields in {path.name}")
     template = config.get("template")
     if not isinstance(template, str) or template not in TEMPLATES:
@@ -51,13 +66,21 @@ def read_instance(path: Path) -> Instance:
     schedule = config.get("schedule")
     if not isinstance(schedule, str) or len(schedule.split()) != 5 or not croniter.is_valid(schedule):
         raise ValueError(f"expected a five-field cron schedule in {path.name}")
-    instance = Instance(path.stem, template, enabled, schedule, config.get("params"), sha256_bytes(data))
+    if "timeout_seconds" in config and config["timeout_seconds"] is None:
+        raise ValueError(f"{path.name}: timeout_seconds must be a positive integer")
+    instance = Instance(path.stem, template, enabled, schedule, config.get("params"), sha256_bytes(data),
+                        config.get("timeout_seconds"))
     instance.build()
     return instance
 
 
 def instances(root: Path, name=None) -> dict:
     folder = root / "fetchers"
+    # An explicit directory replaces the bundled registry, even when empty.
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        folder = Path(__file__).with_name("instances")
     result = {}
     for path in sorted(folder.iterdir()):
         if path.suffix not in (".yaml", ".yml") or (name is not None and path.stem != name):

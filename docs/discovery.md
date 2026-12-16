@@ -1,16 +1,20 @@
 # Candidate discovery
 
-A fetcher is one independently deployed, scheduled process for **one keyword**,
-a set of known uploaders, or explicit evocalrank issues. The same Python
-package implements all three types. Each invocation runs one fetcher and exits.
-It writes private files only. Classification and submission are separate work.
+The foreground scheduler starts a fresh process for each run of one keyword
+or a list of uploaders. Standalone discovery also supports explicit ranking
+issues. Fetchers write private candidate files. Classification and delivery
+are separate work.
 
 ## Scheduled keyword trials
 
 Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
-`GLEANER_FETCHER_ROOT` to a private directory outside version control. Under
-that directory, create `fetchers/recent-keyword_example-song.yaml`. The filename
-without the extension registers a unique instance ID of up to 64 characters.
+`GLEANER_FETCHER_ROOT` to a private runtime outside version control.
+Put shared definitions in `gleaner/fetcher/instances/` and install them with
+the package. The bundled example is disabled. For an isolated trial, create
+`fetchers/` in the runtime instead. This directory replaces the entire bundled
+set, even if empty. For example, create `recent-keyword_example-song.yaml`.
+The filename without the extension registers a unique instance ID of up to
+64 characters.
 
 Use `<template-name>_<parameter-description>` for new instances. Separate the
 two kebab-case parts with a single underscore. The first part must match the
@@ -40,18 +44,67 @@ Configuration checks and history queries require no worker access.
 tdd-gl fetcher validate
 tdd-gl fetcher list
 tdd-gl fetcher run recent-keyword_example-song
+```
+
+`run` performs a real one-off search that uses the same export state as the
+scheduled instance. Skip it for a cold start.
+
+## Foreground scheduler
+
+```sh
+tdd-gl fetcher start
+```
+
+Run one scheduler per runtime. It uses five-field cron expressions in
+`Asia/Shanghai` by default and leaves the host crontab untouched. Use
+`tdd-gl fetcher start --timezone UTC --hours 4` for a bounded session.
+Each instance has one upcoming slot. On restart, elapsed slots under the
+previous schedule remain visible as gaps. Only the new schedule controls
+future executions. Already started slots are never replayed.
+
+| Change | When it takes effect |
+| --- | --- |
+| Instance membership, template selection, enablement, cron, timeout, time zone or scheduler code | Restart the scheduler. A run with changed scheduling fields is rejected until restart. |
+| Compatible `params` such as lookback windows or the author list | The next child reads the updated YAML. Keep the keyword binding stable. |
+| Template or service implementation | The next child imports the installed code from the same environment. Restart if scheduler dependencies changed. |
+| Contents of the configured service file | The next child reads the file. Restart to change its environment path. |
+
+Set optional top-level `timeout_seconds` alongside `schedule` to override
+the template's run budget. Defaults are 240 seconds for keyword searches and
+540 seconds for uploader lists. HTTP timeouts are configured separately.
+With a five-minute schedule and a 480-second run budget, a job still running
+at minute five keeps its budget. The new slot is recorded as `skipped` and
+is never queued. Minute ten remains eligible.
+
+Fetcher processes stop requesting pages shortly before the run limit to save partial
+observations. The scheduler sends SIGTERM to a stuck process group at the
+limit and SIGKILL after five more seconds. A forced timeout is recorded as
+`timed_out`. SIGINT or SIGTERM to the scheduler stops dispatch immediately
+and allows up to 30 seconds for existing children to finish before termination.
+An in-progress run also remains subject to its own limit and any session end.
+After an interruption, committed exports are recovered on the next run.
+Uncommitted responses remain in a hidden run directory for inspection.
+Use `tdd-gl fetcher history --issues` to check for interruptions and skipped slots.
+
+### Pinned trial plans
+
+Use these commands only when a precomputed plan with fixed inputs is needed.
+
+```sh
 tdd-gl fetcher apply --hours 12 --timezone UTC
 tdd-gl fetcher trial
 ```
 
-`run` performs a real one-off search that uses the same export state as the
-scheduled instance. Skip it for a cold start. `apply` expands enabled five-field
-cron expressions into a finite local plan starting next minute, end exclusive.
+`apply` expands enabled five-field cron expressions into a finite local plan
+starting next minute, end exclusive.
 It leaves host cron untouched. Keep the installed `trial` command running for
 the duration. It launches each due instance in a separate process. Rerunning
 it resumes the same plan, leaving expired slots visible as missing. Keep YAML
 files fixed during a trial. The plan pins their content hashes. A second
-invocation of an already running instance records a skip.
+invocation of an already running instance records a skip. The foreground
+scheduler refuses an unexpired pinned plan in the same runtime.
+
+### Candidate files and monitoring
 
 Each run samples **one WBI page per lookback** in list order against one
 cutoff. Publication times are filtered locally to each half-open window.
@@ -61,8 +114,8 @@ more pages were reported, and any failed attempts. A complete sample can
 have additional pages. A failed window leaves other windows usable.
 The shared client handles retries. Each send records its call ID, attempt,
 worker and agent IDs, response hash when available, and outcome. Scheduled
-runs use the planned time as the cutoff and limit the request budget to
-the next slot for the same instance or the trial end. An unsent page has
+runs use the planned time as the cutoff. Only pinned trials limit the
+request budget to the next slot for the same instance or trial end. An unsent page has
 `sent: false` and does not count as an HTTP attempt.
 
 The template owns its keyword binding and deduplication in

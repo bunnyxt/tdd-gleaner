@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,3 +91,57 @@ class HistoryTest(unittest.TestCase):
         self.archive("alpha", 100, "first", [41], [41])
         self.history.child_exited("alpha", 100, 111, 1)
         self.assertEqual(self.history.show("first")["status"], "complete")
+
+    def test_scheduler_outcomes_without_a_child_are_idempotent(self):
+        self.history.plan([("alpha", 100), ("alpha", 200), ("beta", 100)])
+        self.history.start("alpha", "manual", 100, None)
+        self.assertFalse(self.history.has_run("alpha", 100))
+        self.history.record_outcome("alpha", 100, 102, "skipped", "busy")
+        self.history.record_outcome("alpha", 100, 105, "failed", "duplicate event")
+        self.assertFalse(self.history.has_run("beta", 100))
+        self.assertFalse(self.history.has_run("alpha", 200))
+        self.history.record_outcome("alpha", 200, 201, "failed", "launch failed")
+        history = History(self.root)
+        self.assertTrue(history.has_run("alpha", 100))
+        rows = history.history("alpha", 100, 300)
+        self.assertEqual(len(rows), 3)
+        skipped = next(row for row in rows if row["scheduled_at"] == 100)
+        detail = history.show(skipped["run_id"])
+        self.assertEqual((detail["started_at"], detail["finished_at"]), (102, 102))
+        self.assertEqual((detail["status"], detail["error"]), ("skipped", "busy"))
+        self.assertIsNone(detail["directory"])
+        self.assertEqual(history.show("manual")["status"], "running")
+        totals = history.status(None, 100, 300)["totals"]
+        self.assertEqual((totals["skipped"], totals["failed"], totals["missing"]), (1, 1, 1))
+
+    def test_timeout_preserves_run_identity_and_archived_results(self):
+        self.history.start("alpha", "first", 103, 100)
+        self.assertTrue(self.history.has_run("alpha", 100))
+        self.history.record_outcome("alpha", 100, 180, "timed_out", "deadline")
+        self.history.child_exited("alpha", 100, 181, -9)
+        self.archive("alpha", 200, "second", [41], [41])
+        self.history.record_outcome("alpha", 200, 210, "timed_out", "late notification")
+        detail = self.history.show("first")
+        self.assertEqual((detail["started_at"], detail["finished_at"]), (103, 180))
+        self.assertEqual((detail["status"], detail["error"]), ("timed_out", "deadline"))
+        self.assertEqual(self.history.show("second")["status"], "complete")
+        self.assertEqual(len(self.history.trace(41)), 1)
+        rows = self.history.history("alpha", 100, 300)
+        self.assertEqual([row["status"] for row in rows], ["complete", "timed_out"])
+        summary = self.history.status("alpha", 100, 300)
+        self.assertEqual(summary["totals"]["timed_out"], 1)
+        self.assertEqual(summary["instances"]["alpha"]["timed_out"], 1)
+        with self.assertRaises(ValueError):
+            self.history.record_outcome("alpha", 300, 301, "complete", "")
+
+    def test_replacing_future_slots_keeps_due_and_recovered_slots(self):
+        self.history.plan([("alpha", 100), ("beta", 200), ("old", 300)])
+        self.history.replace_upcoming(200, [("alpha", 100), ("added", 150), ("new", 400)])
+        rows = self.history.history(None, 0, 500)
+        self.assertEqual([r["scheduled_at"] for r in rows], [400, 200, 150, 100])
+        self.assertTrue(all(r["status"] == "missing" for r in rows))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.history.replace_upcoming(200, [("other", 250), ("invalid", None)])
+        self.assertEqual(self.history.history(None, 0, 500), rows)
+        self.history.replace_upcoming(200, [])
+        self.assertEqual(len(self.history.history(None, 0, 500)), 3)

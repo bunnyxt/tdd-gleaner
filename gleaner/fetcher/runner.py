@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..discovery_runtime import AlreadyRunning, runtime
+from ..discovery_runtime import AlreadyRunning, instance_lock, runtime
 from ..util import canonical_json, sha256_file
 from .history import History
 from .pages import Pages
@@ -24,6 +24,7 @@ def write_rows(path, manifest, rows):
 
 
 def seal(directory, manifest, candidates, new):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_rows(directory / "candidates.jsonl", manifest, candidates)
     write_rows(directory / "outbox.jsonl", manifest, new)
     observed = manifest["status"] in ("complete", "partial")
@@ -35,10 +36,25 @@ def seal(directory, manifest, candidates, new):
         "Candidates retain all observations. The outbox contains only newly exported items "
         "for this instance. No items were submitted. Verify with "
         "`shasum -a 256 -c CHECKSUMS.sha256`.\n", encoding="utf-8")
-    files = sorted(p for p in directory.rglob("*") if p.is_file())
+    write_checksums(directory)
+
+
+def write_checksums(directory):
+    files = sorted(p for p in directory.rglob("*") if p.is_file() and p.name != "CHECKSUMS.sha256")
     with (directory / "CHECKSUMS.sha256").open("w", encoding="utf-8") as checks:
         for path in files:
             print(sha256_file(path), path.relative_to(directory), sep="  ", file=checks)
+
+
+def preserve_interrupted(root, row):
+    """Keep evidence private and unpublished. Never rewrite a sealed batch."""
+    date = datetime.fromtimestamp(row["started_at"], timezone.utc).date().isoformat()
+    staging = root / "data" / row["fetcher_id"] / "runs" / date / ("." + row["run_id"])
+    if staging.is_dir() and not (staging / "CHECKSUMS.sha256").exists():
+        (staging / "README.md").write_text(
+            "# Interrupted run\n\nThese files may be incomplete. No candidate batch was published.\n",
+            encoding="utf-8")
+        write_checksums(staging)
 
 
 def publish_pending(db, home, history):
@@ -53,6 +69,19 @@ def publish_pending(db, home, history):
         history.finish(manifest, directory)
         with db:
             db.execute("DELETE FROM pending_exports WHERE directory=?", (relative,))
+
+
+def recover_interrupted(history, row):
+    """Only an unlocked instance can be marked interrupted after restart."""
+    home = history.root / "data" / row["fetcher_id"]
+    try:
+        with instance_lock(home):
+            history.record_outcome(row["fetcher_id"], row["scheduled_at"], int(time.time()),
+                                   "failed", "interrupted before scheduler restart")
+            preserve_interrupted(history.root, row)
+    except AlreadyRunning:
+        return False
+    return True
 
 
 def collect(instance, manifest, staging, transport, config, sleep, db, deadline):
@@ -84,19 +113,25 @@ def collect(instance, manifest, staging, transport, config, sleep, db, deadline)
 
 
 def run_instance(root: Path, instance, scheduled=None, *, transport=None, config=None,
-                 sleep=time.sleep, deadline=None):
+                 sleep=time.sleep, deadline=None, run_id=None):
     if not instance.enabled:
         raise ValueError("instance is disabled")
     history = History(root)
-    started = int(time.time())
-    run_id = uuid.uuid4().hex
-    history.start(instance.name, run_id, started, scheduled)
+    if run_id is None:
+        started = int(time.time())
+        run_id = uuid.uuid4().hex
+        history.start(instance.name, run_id, started, scheduled)
+    else:
+        reserved = history.show(uuid.UUID(run_id).hex)
+        if (scheduled is None or reserved["status"] != "running" or reserved["run_id"] != run_id
+                or reserved["scheduled_at"] != scheduled or reserved["fetcher_id"] != instance.name):
+            raise ValueError("invalid scheduler reservation")
+        started = reserved["started_at"]
     owner = dict(fetcher_id=instance.name, template=instance.template)
     home = root / "data" / instance.name
     date = datetime.fromtimestamp(started, timezone.utc).date().isoformat()
     directory = home / "runs" / date / run_id
     staging = directory.with_name("." + run_id)
-    (staging / "raw").mkdir(parents=True, mode=0o700)
     manifest = dict(owner, run_id=run_id, scheduled_at=scheduled, started_at=started,
                     config_sha256=instance.digest, params=instance.params,
                     requests=0, failed_attempts=0, windows=[], attempts=[], error=None)

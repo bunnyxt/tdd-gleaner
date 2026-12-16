@@ -7,6 +7,8 @@ from .exports import ExportedAids
 
 
 class RecentUploader(ExportedAids):
+    default_timeout_seconds = 540
+
     def __init__(self, params):
         if isinstance(params, dict) and params.keys() & {"retries", "delay_seconds"}:
             raise ValueError("move retries and delay_seconds to the service config "

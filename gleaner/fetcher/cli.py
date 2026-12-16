@@ -1,9 +1,10 @@
-"""Command line for registered discovery instances and bounded trials."""
+"""Command line for registered discovery instances, scheduling and history."""
 
 import argparse
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -15,6 +16,7 @@ from .config import instances
 from .history import History
 from .runner import run_instance
 from .schedule import apply, trial
+from .scheduler import KILL_GRACE, start
 
 
 def interval(value):
@@ -27,7 +29,7 @@ def interval(value):
 def parser(prog):
     cli = argparse.ArgumentParser(prog=f"{prog} fetcher")
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
-                     help="private directory containing fetchers/ (or GLEANER_FETCHER_ROOT)")
+                     help="private runtime directory (or GLEANER_FETCHER_ROOT)")
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list registered instances")
     commands.add_parser("validate", help="check YAML and template parameters").add_argument("id", nargs="?")
@@ -36,6 +38,11 @@ def parser(prog):
     run.add_argument("--scheduled-at", type=int, help=argparse.SUPPRESS)
     run.add_argument("--deadline", type=int, help=argparse.SUPPRESS)
     run.add_argument("--config-sha256", help=argparse.SUPPRESS)
+    run.add_argument("--schedule-sha256", help=argparse.SUPPRESS)
+    run.add_argument("--run-id", help=argparse.SUPPRESS)
+    scheduler = commands.add_parser("start", help="run the foreground scheduler until stopped")
+    scheduler.add_argument("--timezone", default="Asia/Shanghai", help="cron time zone (default: Asia/Shanghai)")
+    scheduler.add_argument("--hours", type=int, help="stop scheduling after this many hours")
     plan = commands.add_parser("apply", help="prepare a finite local cron plan")
     plan.add_argument("--hours", type=int, required=True)
     plan.add_argument("--timezone", default="UTC")
@@ -60,8 +67,12 @@ def execute(root, args):
         instance = instances(root, args.id)[args.id]
         if args.config_sha256 and args.config_sha256 != instance.digest:
             raise ValueError("configuration changed since the plan was prepared")
-        result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline)
+        if args.schedule_sha256 and args.schedule_sha256 != instance.schedule_digest:
+            raise ValueError(f"restart the scheduler to apply scheduling changes for {args.id}")
+        result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline, run_id=args.run_id)
         return {k: v for k, v in result.items() if k not in ("attempts", "params")}
+    if command == "start":
+        return start(root, args.hours, args.timezone)
     if command == "apply":
         return apply(root, args.hours, args.timezone)
     if command == "trial":
@@ -84,9 +95,14 @@ def execute(root, args):
 def main(argv=None, *, prog="tdd-gl"):
     args = parser(prog).parse_args(argv)
     previous_mask = os.umask(0o077)
+    supervised = args.command == "run" and args.run_id and args.deadline
     try:
         if not args.root:
             raise ValueError("set GLEANER_FETCHER_ROOT or pass --root before the subcommand")
+        if supervised:
+            # Bound a child even if its scheduler dies while it holds the lock.
+            # The parent normally terminates the process group well before this.
+            signal.alarm(max(1, args.deadline - int(time.time()) + KILL_GRACE + 15))
         result = execute(resolve_data_dir(args.root), args)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if args.command == "run" and result["status"] != "complete":
@@ -101,4 +117,6 @@ def main(argv=None, *, prog="tdd-gl"):
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:
+        if supervised:
+            signal.alarm(0)
         os.umask(previous_mask)

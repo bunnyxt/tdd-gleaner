@@ -6,6 +6,8 @@ from .exports import ExportedAids
 
 
 class RecentKeyword(ExportedAids):
+    default_timeout_seconds = 240
+
     def __init__(self, params):
         if isinstance(params, dict) and params.keys() & {"retries", "delay_seconds"}:
             raise ValueError("move retries and delay_seconds to the service config "

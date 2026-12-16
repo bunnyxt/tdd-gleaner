@@ -41,6 +41,7 @@ class Pages:
         self.attempts.append(record)
         if body is not None:
             record["raw"] = f"raw/{len(self.attempts)}.bin"
+            (self.directory / "raw").mkdir(mode=0o700, parents=True, exist_ok=True)
             (self.directory / record["raw"]).write_bytes(body)
         if record["outcome"] != "ok":
             reason = {"http_error": f"http_{record['status']}", "api_error": f"api_{record['code']}"}
