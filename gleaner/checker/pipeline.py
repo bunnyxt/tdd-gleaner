@@ -20,7 +20,7 @@ RATE_LIMIT_CODES = {-412, -352}
 
 
 class RateLimited(Exception):
-    """Bilibili is limiting requests; pause before trying again."""
+    """Bilibili is limiting video_view requests; pause before trying again."""
 
 
 class ProviderStop(Exception):
@@ -44,6 +44,7 @@ class Snapshot:
     input_text: Optional[str] = None
     error: Optional[str] = None
     transient: bool = False  # a later try may succeed
+    tags_rate_limited: bool = False  # recorded as fetch_failed; resubmit the aid later
 
     @property
     def input_sha256(self) -> Optional[str]:
@@ -88,8 +89,11 @@ class AttemptLog:
 def fetch_snapshot(service, log: AttemptLog, aid: int) -> Snapshot:
     """Request view and tags through the shared Bilibili client.
 
-    Raises ``RateLimited`` when the platform limits requests, so callers can
-    pause without recording a failure against the video.
+    Raises ``RateLimited`` when the platform limits video_view, so callers can
+    pause without recording a failure against the video. A rate-limited
+    video_tags call is common under load and does not mean the whole service
+    is blocked: the video is recorded as failed, without retrying in this job,
+    so a later request can fetch it again.
     """
     log.records = []
 
@@ -112,7 +116,8 @@ def fetch_snapshot(service, log: AttemptLog, aid: int) -> Snapshot:
         tags = service.video_tags(aid)
     except ApiError as exc:
         if _rate_limited(exc):
-            raise RateLimited(f"video_tags {exc.reason}") from None
+            return finish(Snapshot(aid, "failed", "ok", "rate_limited", view_code=0, tags_code=exc.api_code,
+                                   error=str(exc), tags_rate_limited=True))
         transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", "ok", exc.reason, view_code=0, tags_code=exc.api_code,
                                error=str(exc), transient=transient))

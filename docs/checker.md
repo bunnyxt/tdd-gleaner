@@ -56,7 +56,10 @@ Decision rules:
 
 A fetch or judgment failure never produces a content verdict. An unavailable
 video gets `none` (`unavailable`). Transient failures are retried up to
-`max_tries`, then recorded as `fetch_failed` or `judge_failed`. Each job is
+`max_tries`, then recorded as `fetch_failed` or `judge_failed`. A
+rate-limited tags call is not retried in the job: the video is recorded as
+`fetch_failed` straight away (its snapshot shows `tags_outcome =
+rate_limited`), so submit it again later. Each job is
 decided with the policy it was queued with, read from the archive, so jobs
 queued before a threshold change finish under the old rule.
 
@@ -116,7 +119,11 @@ Processing is asynchronous. Callers do not need to wait or poll.
 
 ### Operating
 
-- Workers back off on their own when the platform rate-limits, and stop
+- Workers back off on their own when the platform rate-limits the video
+  details call, or rate-limits the tags call 20 times in a row. A single
+  rate-limited tags call only fails its video; `tags_rate_limited` in
+  `GET /v1/stats` counts them, and they do not count toward the failure rate.
+  Workers stop
   taking jobs when the model provider rejects the key or billing or does
   not serve the host's region (HTTP 451), when a
   configured call or cost cap is reached (every HTTP attempt to the model

@@ -40,8 +40,9 @@ def api_error(endpoint, outcome, http_status=200, api_code=None):
 class FakeService:
     """Stands in for BilibiliService. ``videos`` maps aid to title or an ApiError."""
 
-    def __init__(self, videos, log):
+    def __init__(self, videos, log, tags=None):
         self.videos, self.log, self.calls = videos, log, 0
+        self.tags = {} if tags is None else tags  # aid -> ApiError raised by video_tags
 
     def _attempt(self, endpoint):
         self.calls += 1
@@ -56,6 +57,8 @@ class FakeService:
 
     def video_tags(self, aid):
         self._attempt("video_tags")
+        if aid in self.tags:
+            raise self.tags[aid]
         return [{"tag_name": "t"}]
 
 
@@ -120,6 +123,32 @@ class PipelineTest(unittest.TestCase):
             fetch_snapshot(service, log, 3)
         failed = fetch_snapshot(service, log, 4)
         self.assertEqual((failed.status, failed.transient), ("failed", True))
+
+    def test_rate_limited_tags_fail_the_video_only(self):
+        log = AttemptLog()
+        service = FakeService({5: "title", 6: "title"}, log,
+                              tags={5: api_error("video_tags", "http_error", 412),
+                                    6: api_error("video_tags", "api_error", api_code=-352)})
+        for aid in (5, 6):
+            snap = fetch_snapshot(service, log, aid)
+            self.assertEqual((snap.status, snap.view_outcome, snap.tags_outcome, snap.transient, snap.tags_rate_limited),
+                             ("failed", "ok", "rate_limited", False, True))
+
+    def test_a_run_of_rate_limited_tags_pauses_workers(self):
+        from gleaner.checker.runtime import TAGS_LIMITED_IN_A_ROW, Guards
+        with tempfile.TemporaryDirectory() as tmp:
+            guards = Guards(load(write_config(tmp)), emit=False)
+        for _ in range(TAGS_LIMITED_IN_A_ROW - 1):
+            guards.tags_fetched(True)
+        guards.tags_fetched(False)  # one success resets the run
+        for _ in range(TAGS_LIMITED_IN_A_ROW - 1):
+            guards.tags_fetched(True)
+        self.assertTrue(guards.can_work())
+        guards.tags_fetched(True)
+        self.assertFalse(guards.can_work())
+        snap = guards.snapshot()
+        self.assertEqual(snap["tags_rate_limited"], 2 * TAGS_LIMITED_IN_A_ROW - 1)
+        self.assertGreater(snap["rate_limited_for_s"], 0)
 
     def test_judge_retries_transient_errors(self):
         calls = []
@@ -593,6 +622,25 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(reasons, {61: "unavailable", 62: "fetch_failed"})
         self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
         self.assertEqual(self.emit(), 0)
+
+    def test_rate_limited_tags_are_recorded_and_can_be_resubmitted(self):
+        self.video(65, 0.01, 0.01)
+        self.service.tags[65] = api_error("video_tags", "http_error", 412)
+        self.submit("stock:1", [65], mode="stock")
+        self.drain()
+        self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 65"), [("none", "fetch_failed")])
+        self.assertEqual(self.q("SELECT status, view_outcome, tags_outcome FROM snapshot WHERE aid = 65"),
+                         [("failed", "ok", "rate_limited")])  # no retry inside the job
+        self.assertEqual(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 65"), [(None,)])
+        snap = self.runtime.guards.snapshot()
+        self.assertEqual((snap["tags_rate_limited"], snap["recent_failure_rate"], snap["rate_limited_for_s"]),
+                         (1, 0.0, 0.0))  # neither a failure-rate failure nor a pause
+        del self.service.tags[65]
+        _, again = self.submit("stock:2", [65], mode="stock")
+        self.assertEqual(again["queued"], 1)
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(65, "untrack")])
 
     def test_failed_decisions_are_not_reused(self):
         self.videos[63] = api_error("video_view", "timeout")
