@@ -8,9 +8,11 @@ commands still use their original transports.
 
 ## Configuration
 
-Keep one private JSON file for Bilibili outside version control. Every enabled
-worker serves all four paths in [routes.json](../gleaner/service/bilibili/workers/routes.json).
-Replace the synthetic origins and agents before use.
+Set `GLEANER_BILIBILI_CONFIG` to the path of a private JSON file outside
+version control. Treat both worker URLs and User-Agent values as sensitive.
+Keep them out of commits, logs and pull requests. Every enabled worker serves
+all four paths in [routes.json](../gleaner/service/bilibili/workers/routes.json).
+Replace the synthetic origins and agents below before use.
 
 ```json
 {
@@ -22,7 +24,9 @@ Replace the synthetic origins and agents before use.
   "timeout_seconds": 20,
   "delay_seconds": 3,
   "max_attempts": 4,
-  "endpoints": {"video_view": {"max_attempts": 2}}
+  "endpoints": {
+    "video_view": {"user_agents": ["Example-View/1", "Example-View/2"], "max_attempts": 2}
+  }
 }
 ```
 
@@ -34,8 +38,10 @@ connects directly and rejects worker settings.
 
 The four options below the worker list can also be set per endpoint, using
 the method name as the key. The numbers above show the service defaults.
-Each endpoint cycles through its deduplicated, initially shuffled agent list.
-Omitting the list uses one agent, `tdd-gleaner/0.1`. The `gleaner.service`
+An endpoint's `user_agents` replaces the top-level list for that endpoint.
+Other endpoints inherit the top-level list. Each endpoint independently
+cycles through its deduplicated, initially shuffled list. If neither level
+specifies a list, the client uses `tdd-gleaner/0.1`. The `gleaner.service`
 logger reports the effective worker and agent counts at INFO during startup.
 
 ## Calling the clients

@@ -1,8 +1,11 @@
 # macOS
 .DS_Store
 
-# Local credentials
+# Private service configuration
 .env
+bilibili.env
+bilibili.json
+endpoints.json
 
 # Python
 __pycache__/
