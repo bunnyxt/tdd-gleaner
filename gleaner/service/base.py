@@ -84,8 +84,8 @@ def _log_attempt(record, body):
     LOG.info("%s", json.dumps(record, sort_keys=True))
 
 
-class Client:
-    """Shared synchronous client. Construct one per fetcher or checker process."""
+class BaseService:
+    """Shared HTTP behavior for synchronous API services."""
 
     base_url = None
     paths = {}

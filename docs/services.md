@@ -1,10 +1,13 @@
-# Shared API clients
+# Shared API services
 
-Use one synchronous client per calling process. Each method reads one page,
-video, tag list or ranking. The caller owns pagination, row validation, local
-deduplication, archiving and content decisions. Keyword and uploader instances use
-`BilibiliService`. Ranking instances use `EvocalrankService`. The evaluation
-commands retain their own transports.
+Keyword and uploader instances use `BilibiliService`. Ranking instances use
+`EvocalrankService`. Both inherit HTTP requests, retries and attempt reporting
+from [`BaseService`](../gleaner/service/base.py).
+
+Use one synchronous service instance per calling process. Each method reads
+one page, video, tag list or ranking. The caller owns pagination, row validation,
+local deduplication, archiving and content decisions. The evaluation commands
+retain their own transports.
 
 ## Configuration
 
@@ -44,7 +47,7 @@ cycles through its deduplicated, initially shuffled list. If neither level
 specifies a list, the client uses `tdd-gleaner/0.1`. The `gleaner.service`
 logger reports the effective worker and agent counts at INFO during startup.
 
-## Calling the clients
+## Calling the services
 
 ```python
 from gleaner.service import ApiError, BilibiliService, EvocalrankService
@@ -123,7 +126,7 @@ upstream headers. For its own failures it sends an empty body and a fixed
 `X-Gleaner-Error` header. The client stores the marker with a `worker_` prefix
 in the attempt's `detail` and in the final `ApiError.detail` if the call fails.
 
-| Worker error | HTTP | Client outcome | Retry |
+| Worker error | HTTP | Service outcome | Retry |
 | --- | --- | --- | --- |
 | `invalid_request` | 400 | `invalid_request` | No |
 | `response_too_large` | 502 or existing upstream error | `too_large` | No |

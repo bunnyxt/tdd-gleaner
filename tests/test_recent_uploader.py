@@ -112,7 +112,7 @@ class RecentUploaderTest(unittest.TestCase):
 
     def test_deadline_preserves_the_first_page_and_counts_only_sent_requests(self):
         with patch("gleaner.fetcher.pages.time.time", return_value=END - 1), \
-                patch("gleaner.service._http.time.monotonic", return_value=10.0):
+                patch("gleaner.service.base.time.monotonic", return_value=10.0):
             hits, attempts, windows = self.sample(
                 [1, 2], [archive(post(1), post(2), total=4)], deadline=END,
             )

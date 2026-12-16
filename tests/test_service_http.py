@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from gleaner.service import ApiError, BilibiliService, EvocalrankService
-from gleaner.service._http import LIMIT, send
+from gleaner.service.base import LIMIT, send
 
 
 WORKER = {"id": "alpha", "url": "https://alpha.invalid/"}
@@ -120,7 +120,7 @@ class RequestTests(unittest.TestCase):
             (504, "timeout", "timeout", True),
             (502, "upstream_error", "transport_error", True),
         ]:
-            with self.subTest(status=status, marker=marker), patch("gleaner.service._http.HTTPSConnection") as conn:
+            with self.subTest(status=status, marker=marker), patch("gleaner.service.base.HTTPSConnection") as conn:
                 response = conn.return_value.getresponse.return_value
                 response.status, response.length = status, 0
                 response.read.return_value = b""
@@ -167,7 +167,7 @@ class RequestTests(unittest.TestCase):
         workers = [WORKER, {"id": "beta", "url": "https://beta.invalid", "weight": 3}]
         client = self.service(workers=workers)
         self.transport.side_effect = [(503, b""), OK]
-        with patch("gleaner.service._http.random.choices", side_effect=lambda pool, weights: [pool[1]]) as pick:
+        with patch("gleaner.service.base.random.choices", side_effect=lambda pool, weights: [pool[1]]) as pick:
             self.assertEqual(client.video_tags(100), [])
         self.assertEqual(pick.call_count, 2)
         self.assertEqual(pick.call_args.kwargs["weights"], [1, 3])
@@ -218,7 +218,7 @@ class RequestTests(unittest.TestCase):
             self.assertIn("User-Agent", self.transport.call_args.args[1])
 
     def test_transport_reads_one_bounded_get_without_redirects(self):
-        with patch("gleaner.service._http.HTTPSConnection") as connect:
+        with patch("gleaner.service.base.HTTPSConnection") as connect:
             connection = connect.return_value
             response = connection.getresponse.return_value
             response.status = 302
@@ -236,7 +236,7 @@ class RequestTests(unittest.TestCase):
         sock.makefile.return_value = BytesIO(raw)
         response = HTTPResponse(sock)
         response.begin()
-        with patch("gleaner.service._http.HTTPSConnection") as connect:
+        with patch("gleaner.service.base.HTTPSConnection") as connect:
             connect.return_value.getresponse.return_value = response
             self.transport.side_effect = send
             with self.assertRaises(ApiError) as caught:
