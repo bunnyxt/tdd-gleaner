@@ -65,10 +65,6 @@ class RecentUploader(ExportedAids):
                     status = "failed"
                 break
             if record.get("short_page"):
-                # A sparse page could contain just a pinned older post.
-                if page * record["size"] >= record["total"]:
-                    record["errors"].append("incomplete final archive page")
-                    break
                 # A short page that crosses the cutoff needs confirmation.
                 # Require multiple older rows in order across the page boundary.
                 done = (sparse_tail is not None and record["received"] > 1

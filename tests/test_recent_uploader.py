@@ -90,6 +90,16 @@ class RecentUploaderTest(unittest.TestCase):
             self.assertEqual(query["pn"], [str(attempt["page"])])
             self.assertEqual(query["keywords"], [""])
 
+    def test_unordered_old_page_does_not_establish_a_baseline(self):
+        old = archive(post(1, 9000), post(2, 8000), total=3)
+        _, _, windows = self.sample([1], [old], lookback_hours=1, pages=1)
+        self.assertEqual(windows[0]["status"], "partial")
+        self.assertIsNone(windows[0]["baseline"])
+        hits, _, windows = self.sample([1], [old, archive(post(3), page=2, total=3)], lookback_hours=1)
+        self.assertEqual(set(hits), {"3"})
+        self.assertEqual(windows[0]["pages"], 2)
+        self.assertTrue(windows[0]["baseline"])
+
     def test_retry_can_recover_one_author_without_repeating_earlier_authors(self):
         hits, attempts, windows = self.sample(
             [1, 2], [archive(post(1)), (412, b"unavailable"), archive(post(2))],
@@ -135,7 +145,7 @@ class RecentUploaderTest(unittest.TestCase):
     def test_partial_results_keep_origins_and_retry_baseline_next_run(self):
         hits, _, windows = self.sample([1, 2, 3], [
             archive(post(1), post(2), total=4), (504, b"timeout"),
-            archive(post(2), {"aid": 3}), archive(post(4, 100000), post(5, 95000), total=8),
+            archive(post(2), {"aid": 3}), archive(post(4, 95000), post(5, 100000), total=8),
         ], max_attempts=1)
         self.assertEqual([w["status"] for w in windows], ["partial", "partial", "complete"])
         self.assertEqual([o["mid"] for o in hits["2"]], ["1", "2"])

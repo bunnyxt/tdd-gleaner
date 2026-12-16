@@ -114,7 +114,12 @@ def trial(root):
                        "run", name, "--scheduled-at", str(due),
                        "--deadline", str(deadlines[name, due]),
                        "--config-sha256", plan["instances"][name]["config_sha256"]]
-            children[subprocess.Popen(command, cwd=root)] = (name, due)
+            try:
+                child = subprocess.Popen(command, cwd=root)
+            except OSError as exc:
+                history.record_outcome(name, due, int(time.time()), "failed", f"unable to start child: {exc}")
+                continue
+            children[child] = (name, due)
         wait_until(plan["end"], children, history)
         for child, (name, slot) in children.items():
             if child.wait():

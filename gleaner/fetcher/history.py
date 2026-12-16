@@ -139,12 +139,8 @@ class History:
                           VALUES (?, ?, ?, ?)""", (fetcher_id, run_id, started, scheduled))
 
     def child_exited(self, fetcher_id, scheduled_at, finished_at, returncode):
-        """Only the parent can confirm that its child exited without a result."""
-        with self._connect() as db:
-            db.execute("""
-                UPDATE runs SET status='failed', finished_at=?, error=?
-                WHERE fetcher_id=? AND scheduled_at=? AND status='running'
-            """, (finished_at, f"interrupted (exit {returncode})", fetcher_id, scheduled_at))
+        """A trial child can exit before registering its run."""
+        self.record_outcome(fetcher_id, scheduled_at, finished_at, "failed", f"interrupted (exit {returncode})")
 
     def record_outcome(self, fetcher_id: str, scheduled_at: int, now: int,
                        status: str, error: str) -> None:

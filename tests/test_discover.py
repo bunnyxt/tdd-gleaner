@@ -245,6 +245,17 @@ class DiscoveryTest(unittest.TestCase):
             self.day([], end=86510)
         self.http.assert_not_called()
 
+    def test_sparse_old_page_does_not_hide_a_later_upload(self):
+        first = listing(1, [(11, 99)], 3)
+        directory, result = self.fetch(UP, [first, listing(2, [(12, 105)], 3)], incremental=True)
+        self.assertEqual((result["stop"], result["requests"]), ("complete", 2))
+        self.assertEqual(json.loads((directory / "normal.jsonl").read_text())["aid"], 12)
+
+    def test_sparse_final_archive_page_cannot_advance_checkpoint(self):
+        _, result = self.fetch(UP, [listing(1, [(11, 105)], 2)], incremental=True)
+        self.assertEqual((result["stop"], result["candidates"]), ("source_error", 1))
+        self.assertNotIn("through", self.state.read_text())
+
     def test_sparse_archives_continue_and_keep_publisher(self):
         first = listing(1, [(11, 105)], 3)
         d, m = self.fetch(UP, [first, LAST])

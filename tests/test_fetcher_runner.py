@@ -136,6 +136,21 @@ class RunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "instance ID"):
                     instances(self.root, name)
 
+    def test_trial_records_launch_and_early_exit_failures_without_losing_other_slots(self):
+        names = ["alpha", "beta"]
+        plan = dict(start=END, end=END + 60, slots=[[name, END] for name in names],
+                    instances={name: {"config_sha256": "digest"} for name in names})
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        child = Mock(returncode=2)
+        child.wait.return_value = 2
+        with patch("gleaner.fetcher.schedule.wait_until"), \
+                patch("subprocess.Popen", side_effect=[OSError("launch failed"), child]) as spawn:
+            trial(self.root)
+            trial(self.root)
+        self.assertEqual(spawn.call_count, 2)
+        rows = History(self.root).history(None, END, END + 61)
+        self.assertEqual({r["fetcher_id"]: r["status"] for r in rows}, {"alpha": "failed", "beta": "failed"})
+
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_file_registration_and_finite_cron_plan(self):
         folder = self.root / "fetchers"

@@ -62,6 +62,16 @@ class RecentKeywordTest(unittest.TestCase):
             self.assertEqual(query["pubtime_end_s"], [str(END - 1)])
             self.assertEqual((origin["start"], origin["end"]), (END - hours * 3600, END))
 
+    def test_first_page_sample_does_not_require_a_page_count(self):
+        status, body = page((1, 60), (2, 50), (3, 40), total=4)
+        payload = json.loads(body)
+        del payload["data"]["numPages"]
+        hits, attempts, windows = self.sample([(status, json.dumps(payload).encode())], lookback_hours=[1])
+        self.assertEqual(windows[0]["status"], "complete")
+        self.assertTrue(windows[0]["more_pages"])
+        self.assertEqual(attempts[0]["errors"], [])
+        self.assertNotIn("latest_page", hits["1"][0])
+
     def test_failed_partial_and_empty_windows_remain_distinct(self):
         candidates, attempts, windows = self.sample(
             [(412, b"unavailable")] * 4 + [page((11, 100), (False, 100)), page()],

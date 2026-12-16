@@ -77,7 +77,7 @@ def ranking(data, issue, record):
     return rows, True
 
 
-def listing(data, target, page, start, end, record):
+def listing(data, target, page, start, end, record, *, first_page_only=False):
     """Check the source's own pagination before advancing a publication window."""
     search = "keyword" in target
     if search:
@@ -136,7 +136,7 @@ def listing(data, target, page, start, end, record):
         if not search:
             record["descending"] = all(a >= b for a, b in zip(dates, dates[1:]))
     done = offset + size >= total
-    if search and target.get("latest_page"):
+    if search and (first_page_only or target.get("latest_page")):
         record["more_pages"] = not done
         return rows, True  # A first-page sample never advances a checkpoint.
     if search:
@@ -145,6 +145,11 @@ def listing(data, target, page, start, end, record):
             errors.append("possible search cap; split window")
         if not done and page >= number(data.get("numPages", 0)):
             errors.append("truncated search")
-    elif dates and max(dates) < start:
+    elif record.get("short_page"):
+        if done:
+            errors.append("incomplete final archive page")
+        done = False
+    elif dates and record["descending"] and max(dates) < start:
+        # Old pinned posts on a sparse or unordered page can precede new uploads.
         done = True
     return rows, done

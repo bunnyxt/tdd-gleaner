@@ -60,7 +60,7 @@ class Pages:
             self.attempts.append(dict(self.context, sent=False, outcome="deadline", errors=["deadline"]))
             return False
         record = self.attempts[-1]
-        rows, done = listing(data, target, page, start, end, record)
+        rows, done = listing(data, target, page, start, end, record, first_page_only="keyword" in target)
         for aid, origin in rows:
             origin.update(request=len(self.attempts), discovered_at=record["discovered_at"])
             hits.setdefault(aid, []).append(origin)

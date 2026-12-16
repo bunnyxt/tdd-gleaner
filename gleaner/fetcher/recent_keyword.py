@@ -51,10 +51,6 @@ class RecentKeyword(ExportedAids):
             status = "complete"
             if record["errors"]:
                 status = "partial" if hits else "failed"
-            more_pages = None
-            if "total" in record:
-                more_pages = record["total"] > record["size"]
-                record["more_pages"] = more_pages
             # A missing earlier sample makes the incremental contribution unknown.
             added_count = None
             if status == "complete" and all(w["status"] == "complete" for w in windows):
@@ -62,7 +58,7 @@ class RecentKeyword(ExportedAids):
             windows.append(dict(
                 start=start, end=end, lookback_hours=hours, status=status,
                 unique_count=len(hits) if status != "failed" else None,
-                added_count=added_count, more_pages=more_pages,
+                added_count=added_count, more_pages=record.get("more_pages"),
                 attempts=sum(a["sent"] for a in pages.attempts[first:]),
             ))
             for aid, origins in hits.items():

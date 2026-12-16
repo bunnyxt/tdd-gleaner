@@ -100,7 +100,8 @@ starting next minute, end exclusive.
 It leaves host cron untouched. Keep the installed `trial` command running for
 the duration. It launches each due instance in a separate process. Rerunning
 it resumes the same plan, leaving expired slots visible as missing. Keep YAML
-files fixed during a trial. The plan pins their content hashes. A second
+files fixed during a trial. The plan pins their content hashes. A failed
+launch or a child that rejects changed inputs is recorded as `failed`. A second
 invocation of an already running instance records a skip. The foreground
 scheduler refuses an unexpired pinned plan in the same runtime.
 
@@ -331,9 +332,10 @@ Windows use Unix seconds and are half-open. Bounded search uses both bounds
 and publication order. Split busy windows until each falls below the result
 cap. For fixed or incremental searches, out-of-bounds items prevent checkpoint
 advancement after traversal and give a `window_mismatch` stop.
-Archive pages use descending submission order. A sparse page alone does not
-end traversal. Stop at reported exhaustion or when an entire nonempty
-archive page predates the window. Listings can change between requests.
+Archive traversal stops at reported exhaustion or when a full page in
+descending order predates the window. A sparse or unordered page of old
+posts cannot establish the cutoff. An incomplete final page prevents
+checkpoint advancement. Listings can change between requests.
 Overlap mitigates but cannot guarantee completeness. Ranking requests include
 every valid appearance in each configured issue, even for older works.
 
