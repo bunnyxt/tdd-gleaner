@@ -1,5 +1,6 @@
 """Reference rows and the context shared by all store operations."""
 
+import re
 from dataclasses import dataclass
 from typing import Dict
 
@@ -11,6 +12,7 @@ from ..config import Config, Policy
 MAX_ITEMS = 1000
 MODES = ("new", "stock", "recheck")
 OVERRIDES = (None, "force_include", "force_exclude", "auto")
+TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9._:-]{0,99}")  # same rule as the CHECK on request.tag
 
 
 class RequestError(ValueError):

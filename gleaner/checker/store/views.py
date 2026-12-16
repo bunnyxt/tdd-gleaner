@@ -10,7 +10,7 @@ def _rows(conn, query, params):
 
 
 def request_view(conn, request_id: int, limit: int = 100, offset: int = 0) -> Optional[Dict[str, Any]]:
-    head = _rows(conn, "SELECT id, request_key, source, mode, override, note, metadata, item_count, result,"
+    head = _rows(conn, "SELECT id, request_key, source, mode, override, tag, note, metadata, item_count, result,"
                        " received_at FROM request WHERE id = %s", (request_id,))
     if not head:
         return None

@@ -193,7 +193,10 @@ class RequestValidationTest(unittest.TestCase):
         req = normalize_request(base, self.cfg)
         self.assertEqual([i["aid"] for i in req["items"]], [5, 3])
         self.assertEqual(req["mode"], "new")
-        bad = [dict(base, mode="stock", override="force_include"), dict(base, batch="b"),
+        self.assertIsNone(req["tag"])
+        for tag in ("stock-2026-12", "recheck:q-v5", "a", "x" * 100):
+            self.assertEqual(normalize_request(dict(base, tag=tag), self.cfg)["tag"], tag)
+        bad = [dict(base, tag=t) for t in ("", "Stock", "-x", "a b", "x" * 101, 5)] + [dict(base, mode="stock", override="force_include"), dict(base, batch="b"),
                dict(base, items=[]), dict(base, items=[{"aid": 0}]), dict(base, extra=1),
                dict(base, policy="stock-stop-s1"), dict(base, items=[{"aid": 1}] * 1001)]
         for body in bad:
@@ -296,6 +299,8 @@ class DatabaseTest(unittest.TestCase):
         from gleaner.checker.store import Conflict
         with self.assertRaises(Conflict):
             self.submit("k", [21, 22])
+        with self.assertRaises(Conflict):
+            self.submit("k", [21], tag="other")
         self.assertEqual(self.q("SELECT count(*) FROM job")[0][0], 1)
 
     def test_already_collected_is_not_judged(self):
@@ -369,7 +374,8 @@ class DatabaseTest(unittest.TestCase):
         base = f"http://127.0.0.1:{server.server_address[1]}"
         try:
             self.video(91, 0.9, 0.9)
-            body = json.dumps({"request_key": "http:1", "source": "fetcher", "items": [{"aid": 91}]}).encode()
+            body = json.dumps({"request_key": "http:1", "source": "fetcher", "tag": "trial-1",
+                               "items": [{"aid": 91}]}).encode()
             req = urllib.request.Request(base + "/v1/requests", body, {"Content-Type": "application/json"})
             with urllib.request.urlopen(req) as resp:
                 self.assertEqual(resp.status, 202)
@@ -379,6 +385,7 @@ class DatabaseTest(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/v1/requests/{request_id}") as resp:
                 view = json.load(resp)
             self.assertEqual(view["items"][0]["action"], "include")
+            self.assertEqual(view["tag"], "trial-1")
             with urllib.request.urlopen(f"{base}/v1/videos/91") as resp:
                 video = json.load(resp)
             self.assertIsNotNone(video["decisions"][0]["message_id"])

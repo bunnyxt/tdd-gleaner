@@ -34,12 +34,15 @@ CREATE TABLE request (
     source text NOT NULL,
     mode text NOT NULL CHECK (mode IN ('new', 'stock', 'recheck')),
     override text CHECK (override IN ('force_include', 'force_exclude', 'auto')),
+    tag text CHECK (tag ~ '^[a-z0-9][a-z0-9._:-]{0,99}$'),
     note text,
     metadata jsonb NOT NULL DEFAULT '{}',
     item_count integer NOT NULL,
     result jsonb NOT NULL,
     received_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE INDEX request_tag ON request (tag) WHERE tag IS NOT NULL;
 
 CREATE TABLE override_event (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

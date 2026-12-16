@@ -6,14 +6,14 @@ from psycopg.types.json import Jsonb
 
 from ...util import canonical_json, parse_aid, sha256_bytes
 from ..config import Config
-from .context import MAX_ITEMS, MODES, OVERRIDES, RequestError, Conflict, Context
+from .context import MAX_ITEMS, MODES, OVERRIDES, TAG_PATTERN, Conflict, Context, RequestError
 
 
 def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
     """Validate a submission and return its canonical form."""
     if not isinstance(body, dict):
         raise RequestError("expected a JSON object")
-    unknown = set(body) - {"request_key", "source", "mode", "override", "policy", "note", "metadata", "items"}
+    unknown = set(body) - {"request_key", "source", "mode", "override", "policy", "tag", "note", "metadata", "items"}
     if unknown:
         raise RequestError(f"unknown fields: {', '.join(sorted(unknown))}")
     key, source = body.get("request_key"), body.get("source")
@@ -31,6 +31,9 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
     policy = body.get("policy")
     if policy is not None and (mode != "recheck" or policy not in config.policies):
         raise RequestError("policy: only for mode recheck, and must name a configured policy")
+    tag = body.get("tag")
+    if tag is not None and not (isinstance(tag, str) and TAG_PATTERN.fullmatch(tag)):
+        raise RequestError("tag: 1 to 100 characters of a-z, 0-9, '.', '_', ':' or '-', starting with a letter or digit")
     note = body.get("note")
     if note is not None and not isinstance(note, str):
         raise RequestError("note: expected a string")
@@ -53,7 +56,7 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
             raise RequestError(f"items[{index}].metadata: expected an object")
         merged.setdefault(aid, meta)  # first occurrence wins; the request keeps the original body
     return {"request_key": key, "source": source, "mode": mode, "override": override,
-            "policy": policy, "note": note, "metadata": metadata,
+            "policy": policy, "tag": tag, "note": note, "metadata": metadata,
             "items": [{"aid": aid, "metadata": meta} for aid, meta in merged.items()],
             "content_sha256": sha256_bytes(canonical_json(body).encode("utf-8"))}
 
@@ -81,9 +84,9 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         policy_id = ctx.policy_ids[policy.name]
 
         request_id = conn.execute(
-            "INSERT INTO request (request_key, content_sha256, source, mode, override, note, metadata,"
-            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
-            (req["request_key"], req["content_sha256"], req["source"], mode, override, req["note"],
+            "INSERT INTO request (request_key, content_sha256, source, mode, override, tag, note, metadata,"
+            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
+            (req["request_key"], req["content_sha256"], req["source"], mode, override, req["tag"], req["note"],
              Jsonb(req["metadata"]), len(req["items"]))).fetchone()[0]
 
         items = sorted(req["items"], key=lambda i: i["aid"])

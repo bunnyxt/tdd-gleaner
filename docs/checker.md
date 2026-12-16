@@ -75,6 +75,7 @@ in front of it that only lets administrators pass `force_include` or
   "source": "keyword-example",
   "mode": "new",
   "override": null,
+  "tag": null,
   "note": null,
   "metadata": {"run": "20261215T030000Z"},
   "items": [
@@ -87,10 +88,14 @@ in front of it that only lets administrators pass `force_include` or
   Retrying with the same key and identical content returns `200` with the
   original result. The same key with different content returns `409`.
 - `source` (required) names the caller.
-- `mode` is `new` (default), `stock` or `recheck`. `stock` and `recheck`
-  `recheck` may name a configured `policy`.
+- `mode` is `new` (default), `stock` or `recheck`. `recheck` may name a
+  configured `policy`.
 - `override` is `null`, `force_include`, `force_exclude` or `auto`, and is
   allowed only with `mode=new`.
+- `tag` (optional) labels requests that belong to one bulk operation, such as
+  `stock-2026-12`, so they can be found together later. It is 1 to 100
+  characters of `a-z`, `0-9`, `.`, `_`, `:` and `-`, starting with a letter
+  or digit. It is part of the hashed content.
 - `items` holds 1 to 1,000 entries. Repeated aids are merged; the first
   entry's metadata is kept, and the full original body is hashed. Metadata is
   stored as is and never reaches the model.
