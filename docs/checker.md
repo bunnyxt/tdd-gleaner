@@ -117,7 +117,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
 ### Operating
 
 - Workers back off on their own when the platform rate-limits, and stop
-  taking jobs when the model provider rejects the key or billing, when a
+  taking jobs when the model provider rejects the key or billing or does
+  not serve the host's region (HTTP 451), when a
   configured call or cost cap is reached (every HTTP attempt to the model
   counts, retries included), or when the recent failure rate
   exceeds the limit. `GET /v1/stats` shows why. Restart the process to clear
@@ -165,6 +166,12 @@ version control. Relative paths are resolved from the file's directory.
 
 - `GLEANER_CHECKER_DSN` overrides `database.dsn`. Keep the password in a libpq
   password file, not in the configuration.
+- `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080`, sends
+  model requests, and only those, through a SOCKS5 proxy. Use it when the
+  host cannot reach the provider directly, for example with a tunnel opened
+  from another machine by `ssh -N -R 127.0.0.1:1080 <host>`. The proxy resolves
+  names and TLS runs end to end, so the proxy does not see the key. Bilibili
+  requests do not use it.
 - The model key comes from `TYPESAFE_API_KEY`, or from a `jev` entry in the
   `credentials` file.
 - `bilibili` is a [shared client configuration](services.md). Each worker

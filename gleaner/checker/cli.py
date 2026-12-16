@@ -57,7 +57,11 @@ def cmd_shadow(args) -> int:
            "snapshot": {"status": snapshot.status, "attempts": snapshot.attempts, "error": snapshot.error,
                         "input_text": snapshot.input_text}}
     if snapshot.status == "ok":
-        j = judge(config.checker, api_key(config), snapshot.input_text)
+        kwargs = {}
+        if config.checker.model_proxy:
+            from .proxy import socks_transport
+            kwargs["transport"] = socks_transport(config.checker.model_proxy)
+        j = judge(config.checker, api_key(config), snapshot.input_text, **kwargs)
         out["judgment"] = {"status": j.status, "probabilities": j.probabilities, "returned_model": j.returned_model,
                            "input_tokens": j.input_tokens, "latency_ms": j.latency_ms, "error": j.error}
         if j.status == "ok":

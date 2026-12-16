@@ -108,7 +108,10 @@ class Runtime:
         if service_config is None:
             service_config = json.loads(config.bilibili.read_text(encoding="utf-8"))
         self.service_config = service_config
-        self.transport = transport  # model transport override, for tests
+        if transport is None and config.checker.model_proxy:
+            from .proxy import socks_transport
+            transport = socks_transport(config.checker.model_proxy)
+        self.transport = transport  # None means a direct connection
         self.guards = Guards(config, emit)
         self.stop = threading.Event()
         self.threads_started = []

@@ -61,6 +61,7 @@ class CheckerSpec:
     timeout: float
     max_attempts: int
     input_schema: str = "v1"
+    model_proxy: Optional[str] = None  # socks5h://host:port, model requests only
 
 
 @dataclass
@@ -98,6 +99,17 @@ def _table(value, where) -> Optional[str]:
         return None
     if not isinstance(value, str) or not _QUALIFIED.fullmatch(value):
         raise ConfigError(f"{where}: expected a schema-qualified lowercase table name")
+    return value
+
+
+def _model_proxy(value) -> Optional[str]:
+    if value is None:
+        return None
+    from .proxy import parse_proxy
+    try:
+        parse_proxy(value if isinstance(value, str) else "")
+    except ValueError:
+        raise ConfigError("checker.model_proxy: expected socks5h://host:port") from None
     return value
 
 
@@ -179,6 +191,7 @@ def load(path=None) -> Config:
         questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")),
         timeout=float(c.get("timeout_seconds", 30)),
         max_attempts=int(c.get("max_attempts", 4)),
+        model_proxy=_model_proxy(c.get("model_proxy")),
     )
 
     policies_raw = data.get("policies")

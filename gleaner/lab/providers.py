@@ -128,6 +128,8 @@ def classify_http(result: HttpResult) -> Optional[Parsed]:
         return Parsed("billing_error", error_class="http_402", error_detail=text)
     if code == 413 or (code == 400 and ("max_tokens_exceeded" in text or "context_length" in text)):
         return Parsed("input_too_large", error_class=f"http_{code}", error_detail=text)
+    if code == 451:  # the provider does not serve this host's region; every call fails the same way
+        return Parsed("config_error", error_class="http_451", error_detail=text)
     if code in (400, 404, 415, 422):
         return Parsed("config_error", error_class=f"http_{code}", error_detail=text)
     if code == 429:
