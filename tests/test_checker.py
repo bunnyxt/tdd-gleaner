@@ -79,7 +79,7 @@ class DecideTest(unittest.TestCase):
         good, bad = {"uses_voicebank": 0.9, "is_vocal_work": 0.3}, {"uses_voicebank": 0.9, "is_vocal_work": 0.2}
         self.assertEqual(d.decide("new", None, d.State(), "ok", "ok", good, NEW), ("include", "policy_include"))
         self.assertEqual(d.decide("new", None, d.State(), "ok", "ok", bad, NEW), ("none", "policy_reject"))
-        self.assertEqual(d.decide("new", None, d.State("auto", "untrack"), "ok", "ok", good, NEW),
+        self.assertEqual(d.decide("new", None, d.State(None, "untrack"), "ok", "ok", good, NEW),
                          ("none", "already_untracked"))
         self.assertEqual(d.decide("new", None, d.State("force_exclude"), "ok", "ok", good, NEW),
                          ("none", "override_blocks"))
@@ -98,21 +98,11 @@ class DecideTest(unittest.TestCase):
                                   {"uses_voicebank": 0.0, "is_vocal_work": 0.0}, STOP), ("none", "override_blocks"))
 
     def test_override_ignores_failures(self):
-        self.assertEqual(d.decide("override", "force_include", d.State("auto", "include"), "failed", None, None, NEW),
+        self.assertEqual(d.decide("override", "force_include", d.State(None, "include"), "failed", None, None, NEW),
                          ("include", "force_include"))
         self.assertEqual(d.decide("override", "force_exclude", d.State(), "ok", "ok", {}, NEW),
                          ("untrack", "force_exclude"))
 
-    def test_recheck_only_changes(self):
-        low = {"uses_voicebank": 0.01, "is_vocal_work": 0.9}
-        self.assertEqual(d.decide("recheck", None, d.State(), "ok", "ok", low, STOP), ("untrack", "recheck_stop"))
-        self.assertEqual(d.decide("recheck", None, d.State("auto", "untrack"), "ok", "ok", low, STOP),
-                         ("none", "recheck_unchanged"))
-        high = {"uses_voicebank": 0.9, "is_vocal_work": 0.9}
-        self.assertEqual(d.decide("recheck", None, d.State("auto", "untrack"), "ok", "ok", high, STOP),
-                         ("include", "recheck_include"))
-        self.assertEqual(d.decide("recheck", None, d.State("force_include"), "ok", "ok", low, STOP),
-                         ("none", "override_blocks"))
 
 
 class PipelineTest(unittest.TestCase):
@@ -190,18 +180,19 @@ class RequestValidationTest(unittest.TestCase):
     def test_rules(self):
         from gleaner.checker.store import RequestError, normalize_request
         base = {"request_key": "k", "source": "s", "items": [{"aid": 5}, {"aid": "5", "metadata": {"x": 1}}, {"aid": 3}]}
-        req = normalize_request(base, self.cfg)
+        req = normalize_request(base)
         self.assertEqual([i["aid"] for i in req["items"]], [5, 3])
         self.assertEqual(req["mode"], "new")
         self.assertIsNone(req["tag"])
         for tag in ("stock-2026-12", "recheck:q-v5", "a", "x" * 100):
-            self.assertEqual(normalize_request(dict(base, tag=tag), self.cfg)["tag"], tag)
+            self.assertEqual(normalize_request(dict(base, tag=tag))["tag"], tag)
         bad = [dict(base, tag=t) for t in ("", "Stock", "-x", "a b", "x" * 101, 5)] + [dict(base, mode="stock", override="force_include"), dict(base, batch="b"),
                dict(base, items=[]), dict(base, items=[{"aid": 0}]), dict(base, extra=1),
-               dict(base, policy="stock-stop-s1"), dict(base, items=[{"aid": 1}] * 1001)]
+               dict(base, policy="stock-stop-s1"), dict(base, note="x"), dict(base, override="auto"),
+               dict(base, mode="recheck"), dict(base, items=[{"aid": 1}] * 1001)]
         for body in bad:
             with self.assertRaises(RequestError):
-                normalize_request(body, self.cfg)
+                normalize_request(body)
 
 
 @unittest.skipUnless(TEST_DSN and HAVE_PSYCOPG, "set GLEANER_CHECKER_TEST_DSN to a disposable PostgreSQL database")
@@ -251,7 +242,7 @@ class DatabaseTest(unittest.TestCase):
         body = {"request_key": key, "source": fields.pop("source", "test"),
                 "items": [{"aid": a, "metadata": {"seen": key}} for a in aids], **fields}
         with self.runtime.pool.connection() as conn:
-            return store.submit(conn, self.runtime.ctx, store.normalize_request(body, self.config))
+            return store.submit(conn, self.runtime.ctx, store.normalize_request(body))
 
     def drain(self):
         while self.runtime.work_once(self.service, self.log):

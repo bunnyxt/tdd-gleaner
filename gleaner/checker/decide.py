@@ -12,7 +12,7 @@ from .config import Policy
 
 
 class State(NamedTuple):
-    override: str = "auto"
+    override: Optional[str] = None  # force_include, force_exclude or None
     last_action: Optional[str] = None
 
 
@@ -47,22 +47,6 @@ def decide(kind: str, override: Optional[str], state: State, snapshot_status: st
         if not judged:
             return _failure(snapshot_status)
         return Outcome("untrack", "policy_stop") if policy.verdict(probabilities) else Outcome("none", "policy_keep")
-
-    if kind == "recheck":
-        if not judged:
-            return _failure(snapshot_status)
-        if policy.type == "stop":
-            target = "untrack" if policy.verdict(probabilities) else "include"
-        else:
-            target = "include" if policy.verdict(probabilities) else "untrack"
-        current = state.last_action or "include"  # untouched videos are tracked
-        blocked = (target == "untrack" and state.override == "force_include") or (
-            target == "include" and state.override == "force_exclude")
-        if blocked:
-            return Outcome("none", "override_blocks")
-        if target == current:
-            return Outcome("none", "recheck_unchanged")
-        return Outcome(target, "recheck_" + ("include" if target == "include" else "stop"))
 
     raise ValueError(f"unknown job kind {kind!r}")
 

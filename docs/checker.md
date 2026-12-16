@@ -13,11 +13,11 @@ Install the optional dependencies with `python -m pip install '.[checker]'`.
 | Command | Effect |
 |---|---|
 | `tdd-gl checker start` | Runs the HTTP API, the workers and the emitter in one process. This is the only command that changes anything. |
-| `tdd-gl checker shadow <aid> [metadata]` | Fetches and judges one video in the foreground and prints the model input, the two probabilities and each policy's verdict. Writes nothing. Use it to inspect a video. |
+| `tdd-gl checker shadow <aid>` | Fetches and judges one video in the foreground and prints the model input, the two probabilities and each policy's verdict. Writes nothing. Use it to inspect a video. |
 | `tdd-gl checker schema` | Prints the schema DDL as one transaction for review. Does not connect. |
 
-`start` accepts `--no-emit` to record decisions without writing messages,
-`--threads`, `--host`, `--port` and `--log-level`.
+`start` accepts `--no-emit` to record decisions without writing messages, and
+`--log-level`. Threads and the listen address come from the configuration.
 
 The process keeps no business state. Jobs, decisions and the outbox live in
 PostgreSQL, so you can stop and restart it at any time. A job claimed by a
@@ -44,9 +44,7 @@ How each submitted aid is handled:
 | `mode=new`, the aid is already in the collector's video table | `already_collected`. No judgment. |
 | An unfinished job exists for the aid | Attached to it (`coalesced`). |
 | `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
-| `override=auto` | Clears a persistent override. No job. |
 | `mode=stock` | Queues a job unless the aid was already judged by a stock review. Stock review runs once per aid. |
-| `mode=recheck` | Queues a job that compares the policy's verdict with the current state. |
 
 Decision rules:
 
@@ -55,7 +53,6 @@ Decision rules:
 | New candidate | `include` when the `new` policy passes, otherwise `none` (`policy_reject`). An aid that the checker untracked earlier is not restored, and neither is an aid with `force_exclude`. |
 | Override | `include` for `force_include`, `untrack` for `force_exclude`. |
 | Stock | `untrack` when the `stock` stop rule fires, otherwise `none`. `force_include` blocks it. |
-| Recheck | `include` or `untrack` only when the verdict differs from the current state. Overrides block changes against them. |
 
 A fetch or judgment failure never produces a content verdict. An unavailable
 video gets `none` (`unavailable`). Transient failures are retried up to
@@ -76,7 +73,6 @@ in front of it that only lets administrators pass `force_include` or
   "mode": "new",
   "override": null,
   "tag": null,
-  "note": null,
   "metadata": {"run": "20261215T030000Z"},
   "items": [
     {"aid": 900000001, "metadata": {"keyword": "example", "page": 1}}
@@ -88,9 +84,8 @@ in front of it that only lets administrators pass `force_include` or
   Retrying with the same key and identical content returns `200` with the
   original result. The same key with different content returns `409`.
 - `source` (required) names the caller.
-- `mode` is `new` (default), `stock` or `recheck`. `recheck` may name a
-  configured `policy`.
-- `override` is `null`, `force_include`, `force_exclude` or `auto`, and is
+- `mode` is `new` (default) or `stock`.
+- `override` is `null`, `force_include` or `force_exclude`, and is
   allowed only with `mode=new`.
 - `tag` (optional) labels requests that belong to one bulk operation, such as
   `stock-2026-12`, so they can be found together later. It is 1 to 100
@@ -119,12 +114,13 @@ Processing is asynchronous. Callers do not need to wait or poll.
 
 ### Operating
 
-- `POST /v1/workers/pause` and `/resume`. Workers also pause on their own
-  when the platform rate-limits, when the model provider rejects the key or
-  billing, when a configured call or cost cap is reached, or when the recent
-  failure rate exceeds the limit. `resume` clears these pauses.
-- `POST /v1/emitter/pause` and `/resume` switch message writing for this
-  process.
+- Workers back off on their own when the platform rate-limits, and stop
+  taking jobs when the model provider rejects the key or billing, when a
+  configured call or cost cap is reached, or when the recent failure rate
+  exceeds the limit. `GET /v1/stats` shows why. Restart the process to clear
+  a stop; unfinished jobs resume.
+- To hold messages back, start with `--no-emit`. Decisions are still recorded
+  and queued, and a later start without the flag sends them in order.
 
 ## Handing candidates from a fetcher
 
@@ -165,7 +161,8 @@ version control. Relative paths are resolved from the file's directory.
   `credentials` file.
 - `bilibili` is a [shared client configuration](services.md). Each worker
   thread uses its own client. Set `delay_seconds` to suit the worker pool.
-- An `include` policy passes when both probabilities reach their thresholds.
+- `policies` holds exactly `new` (an `include` rule) and `stock` (a `stop`
+  rule). An `include` policy passes when both probabilities reach their thresholds.
   A `stop` policy fires when either probability is below its threshold.
 - `video_table` is read only, for `already_collected`. Set it to `null` to
   disable that check.

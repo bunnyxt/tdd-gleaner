@@ -42,13 +42,9 @@ def parser(prog):
     commands = cli.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="run the API, workers and emitter (the only command with effects)")
     start.add_argument("--no-emit", action="store_true", help="record decisions but do not write messages")
-    start.add_argument("--threads", type=int, help="worker threads (default from the configuration)")
-    start.add_argument("--host", help="listen address (default from the configuration)")
-    start.add_argument("--port", type=int, help="listen port (default from the configuration)")
     start.add_argument("--log-level", default="INFO")
     shadow = commands.add_parser("shadow", help="fetch and judge one video; print the result; change nothing")
     shadow.add_argument("aid")
-    shadow.add_argument("metadata", nargs="?", help="optional JSON object, echoed only")
     schema = commands.add_parser("schema", help="print the schema DDL for review; does not connect")
     schema.add_argument("--schema", help="schema name (default from the configuration, else tdd_gleaner)")
     return cli
@@ -60,9 +56,6 @@ def cmd_shadow(args) -> int:
 
     config = load(args.config)
     aid = parse_aid(args.aid)
-    metadata = json.loads(args.metadata) if args.metadata else {}
-    if not isinstance(metadata, dict):
-        raise ValueError("metadata: expected a JSON object")
     log = AttemptLog()
     service = BilibiliService(json.loads(config.bilibili.read_text(encoding="utf-8")), on_attempt=log)
     try:
@@ -70,7 +63,7 @@ def cmd_shadow(args) -> int:
     except RateLimited as exc:
         print(f"error: rate limited ({exc})", file=sys.stderr)
         return 3
-    out = {"aid": aid, "metadata": metadata, "checker": config.checker.name,
+    out = {"aid": aid, "checker": config.checker.name,
            "snapshot": {"status": snapshot.status, "attempts": snapshot.attempts, "error": snapshot.error,
                         "input_text": snapshot.input_text}}
     if snapshot.status == "ok":
@@ -92,8 +85,8 @@ def cmd_start(args) -> int:
 
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
     config = load(args.config)
-    runtime = Runtime(config, api_key(config), emit=not args.no_emit, threads=args.threads)
-    server = make_server(runtime, args.host or config.listen_host, args.port or config.listen_port)
+    runtime = Runtime(config, api_key(config), emit=not args.no_emit)
+    server = make_server(runtime, config.listen_host, config.listen_port)
     stopping = threading.Event()
 
     def stop(signum, frame):

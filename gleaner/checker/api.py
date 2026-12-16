@@ -44,7 +44,7 @@ def make_handler(runtime):
 
     @route("POST", r"/v1/requests")
     def post_request(h, body, query):
-        req = store.normalize_request(body, runtime.config)
+        req = store.normalize_request(body)
         with runtime.pool.connection() as conn:
             return store.submit(conn, runtime.ctx, req)
 
@@ -72,19 +72,6 @@ def make_handler(runtime):
         with runtime.pool.connection() as conn:
             conn.execute("SELECT 1")
         return 200, {"ok": True}
-
-    @route("POST", r"/v1/workers/(pause|resume)")
-    def post_workers(h, body, query, verb):
-        if verb == "pause":
-            runtime.guards.pause("operator", "paused through the API")
-        else:
-            runtime.guards.resume()
-        return 200, runtime.guards.snapshot()
-
-    @route("POST", r"/v1/emitter/(pause|resume)")
-    def post_emitter(h, body, query, verb):
-        runtime.guards.emit = verb == "resume"
-        return 200, runtime.guards.snapshot()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "tdd-gleaner-checker"

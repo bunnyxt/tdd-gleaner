@@ -183,8 +183,8 @@ def load(path=None) -> Config:
     )
 
     policies_raw = data.get("policies")
-    if not isinstance(policies_raw, dict) or not {"new", "stock"} <= set(policies_raw):
-        raise ConfigError("policies: expected at least 'new' and 'stock'")
+    if not isinstance(policies_raw, dict) or set(policies_raw) != {"new", "stock"}:
+        raise ConfigError("policies: expected exactly 'new' and 'stock'")
     policies = {key: _policy(key, value) for key, value in policies_raw.items()}
     if policies["new"].type != "include" or policies["stock"].type != "stop":
         raise ConfigError("policies: 'new' must be an include rule and 'stock' a stop rule")

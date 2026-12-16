@@ -5,15 +5,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from psycopg.types.json import Jsonb
 
 from ...util import canonical_json, parse_aid, sha256_bytes
-from ..config import Config
 from .context import MAX_ITEMS, MODES, OVERRIDES, TAG_PATTERN, Conflict, Context, RequestError
 
 
-def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
+def normalize_request(body: Any) -> Dict[str, Any]:
     """Validate a submission and return its canonical form."""
     if not isinstance(body, dict):
         raise RequestError("expected a JSON object")
-    unknown = set(body) - {"request_key", "source", "mode", "override", "policy", "tag", "note", "metadata", "items"}
+    unknown = set(body) - {"request_key", "source", "mode", "override", "tag", "metadata", "items"}
     if unknown:
         raise RequestError(f"unknown fields: {', '.join(sorted(unknown))}")
     key, source = body.get("request_key"), body.get("source")
@@ -25,18 +24,12 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
         raise RequestError(f"mode: expected one of {', '.join(MODES)}")
     override = body.get("override")
     if override not in OVERRIDES:
-        raise RequestError("override: expected null, force_include, force_exclude or auto")
+        raise RequestError("override: expected null, force_include or force_exclude")
     if mode != "new" and override is not None:
         raise RequestError("override: only allowed with mode new")
-    policy = body.get("policy")
-    if policy is not None and (mode != "recheck" or policy not in config.policies):
-        raise RequestError("policy: only for mode recheck, and must name a configured policy")
     tag = body.get("tag")
     if tag is not None and not (isinstance(tag, str) and TAG_PATTERN.fullmatch(tag)):
         raise RequestError("tag: 1 to 100 characters of a-z, 0-9, '.', '_', ':' or '-', starting with a letter or digit")
-    note = body.get("note")
-    if note is not None and not isinstance(note, str):
-        raise RequestError("note: expected a string")
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict):
         raise RequestError("metadata: expected an object")
@@ -56,7 +49,7 @@ def normalize_request(body: Any, config: Config) -> Dict[str, Any]:
             raise RequestError(f"items[{index}].metadata: expected an object")
         merged.setdefault(aid, meta)  # first occurrence wins; the request keeps the original body
     return {"request_key": key, "source": source, "mode": mode, "override": override,
-            "policy": policy, "tag": tag, "note": note, "metadata": metadata,
+            "tag": tag, "metadata": metadata,
             "items": [{"aid": aid, "metadata": meta} for aid, meta in merged.items()],
             "content_sha256": sha256_bytes(canonical_json(body).encode("utf-8"))}
 
@@ -75,18 +68,12 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             return 200, row[1]
 
         mode, override = req["mode"], req["override"]
-        if mode == "stock":
-            policy = ctx.policy("stock")
-        elif mode == "recheck":
-            policy = ctx.config.policies[req["policy"]] if req["policy"] else ctx.policy("stock")
-        else:
-            policy = ctx.policy("new")
-        policy_id = ctx.policy_ids[policy.name]
+        policy_id = ctx.policy_ids[ctx.policy(mode).name]
 
         request_id = conn.execute(
-            "INSERT INTO request (request_key, content_sha256, source, mode, override, tag, note, metadata,"
-            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
-            (req["request_key"], req["content_sha256"], req["source"], mode, override, req["tag"], req["note"],
+            "INSERT INTO request (request_key, content_sha256, source, mode, override, tag, metadata,"
+            " item_count, result) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, '{}') RETURNING id",
+            (req["request_key"], req["content_sha256"], req["source"], mode, override, req["tag"],
              Jsonb(req["metadata"]), len(req["items"]))).fetchone()[0]
 
         items = sorted(req["items"], key=lambda i: i["aid"])
@@ -109,12 +96,10 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             st_override, last_action, last_decision, stock_judged = states[aid]
             job = open_jobs.get(aid)
             if override is not None:
-                conn.execute("INSERT INTO override_event (aid, value, request_id, note) VALUES (%s, %s, %s, %s)",
-                             (aid, override, request_id, req["note"]))
+                conn.execute("INSERT INTO override_event (aid, value, request_id) VALUES (%s, %s, %s)",
+                             (aid, override, request_id))
                 conn.execute("UPDATE video_state SET override = %s, updated_at = now() WHERE aid = %s", (override, aid))
-                if override == "auto":
-                    plan.append((aid, meta, "override_cleared", None, None))
-                elif job:
+                if job:
                     conn.execute("UPDATE job SET kind = 'override', override = %s, policy_id = %s,"
                                  " updated_at = now() WHERE id = %s", (override, policy_id, job))
                     plan.append((aid, meta, "coalesced", job, None))
@@ -139,10 +124,10 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             for job_id, aid in conn.execute(
                     "INSERT INTO job (aid, kind, override, policy_id)"
                     " SELECT a, %s, %s, %s FROM unnest(%s::bigint[]) AS a ORDER BY a RETURNING id, aid",
-                    (kind, override if override in ("force_include", "force_exclude") else None, policy_id,
+                    (kind, override, policy_id,
                      new_jobs)).fetchall():
                 created[aid] = job_id
-        counts = {"queued": 0, "coalesced": 0, "reused": 0, "already_collected": 0, "skipped": 0, "override_cleared": 0}
+        counts = {"queued": 0, "coalesced": 0, "reused": 0, "already_collected": 0, "skipped": 0}
         rows = []
         for aid, meta, disposition, job, decision in plan:
             counts[disposition] += 1

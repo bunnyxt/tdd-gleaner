@@ -32,10 +32,9 @@ CREATE TABLE request (
     request_key text NOT NULL UNIQUE,
     content_sha256 text NOT NULL,
     source text NOT NULL,
-    mode text NOT NULL CHECK (mode IN ('new', 'stock', 'recheck')),
-    override text CHECK (override IN ('force_include', 'force_exclude', 'auto')),
+    mode text NOT NULL CHECK (mode IN ('new', 'stock')),
+    override text CHECK (override IN ('force_include', 'force_exclude')),
     tag text CHECK (tag ~ '^[a-z0-9][a-z0-9._:-]{0,99}$'),
-    note text,
     metadata jsonb NOT NULL DEFAULT '{}',
     item_count integer NOT NULL,
     result jsonb NOT NULL,
@@ -47,9 +46,8 @@ CREATE INDEX request_tag ON request (tag) WHERE tag IS NOT NULL;
 CREATE TABLE override_event (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     aid bigint NOT NULL,
-    value text NOT NULL CHECK (value IN ('force_include', 'force_exclude', 'auto')),
+    value text NOT NULL CHECK (value IN ('force_include', 'force_exclude')),
     request_id bigint REFERENCES request (id),
-    note text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX override_event_aid ON override_event (aid, id);
@@ -95,7 +93,7 @@ CREATE INDEX judgment_snapshot ON judgment (snapshot_id);
 CREATE TABLE job (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     aid bigint NOT NULL,
-    kind text NOT NULL CHECK (kind IN ('new', 'override', 'stock', 'recheck')),
+    kind text NOT NULL CHECK (kind IN ('new', 'override', 'stock')),
     override text CHECK (override IN ('force_include', 'force_exclude')),
     policy_id bigint NOT NULL REFERENCES policy (id),
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done')),
@@ -119,7 +117,7 @@ CREATE TABLE request_item (
     aid bigint NOT NULL,
     metadata jsonb NOT NULL DEFAULT '{}',
     disposition text NOT NULL CHECK (disposition IN
-        ('queued', 'coalesced', 'reused', 'already_collected', 'skipped', 'override_cleared')),
+        ('queued', 'coalesced', 'reused', 'already_collected', 'skipped')),
     job_id bigint REFERENCES job (id),
     decision_id bigint,
     PRIMARY KEY (request_id, aid)
@@ -153,7 +151,7 @@ CREATE TABLE emission (
 
 CREATE TABLE video_state (
     aid bigint PRIMARY KEY,
-    override text NOT NULL DEFAULT 'auto' CHECK (override IN ('force_include', 'force_exclude', 'auto')),
+    override text CHECK (override IN ('force_include', 'force_exclude')),
     last_action text CHECK (last_action IN ('include', 'untrack')),
     last_decision_id bigint REFERENCES decision (id),         -- latest decision of any kind
     last_change_decision_id bigint REFERENCES decision (id),  -- latest include/untrack

@@ -34,7 +34,7 @@ def make_pool(config: Config, size: int) -> ConnectionPool:
 
 
 class Guards:
-    """Process-wide pauses: operator switches, rate limits, budget and failure rate."""
+    """Process-wide pauses: rate limits, budget, provider stops and failure rate. Restart to clear."""
 
     def __init__(self, config: Config, emit: bool):
         self.config = config
@@ -52,12 +52,6 @@ class Guards:
             if key not in self.reasons:
                 LOG.warning("workers paused: %s (%s)", key, detail)
             self.reasons[key] = detail
-
-    def resume(self) -> None:
-        with self.lock:
-            self.reasons.clear()
-            self.window.clear()
-            self.rate_until = 0.0
 
     def can_work(self) -> bool:
         with self.lock:

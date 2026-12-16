@@ -10,8 +10,8 @@ from ..config import Config, Policy
 
 
 MAX_ITEMS = 1000
-MODES = ("new", "stock", "recheck")
-OVERRIDES = (None, "force_include", "force_exclude", "auto")
+MODES = ("new", "stock")
+OVERRIDES = (None, "force_include", "force_exclude")
 TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9._:-]{0,99}")  # same rule as the CHECK on request.tag
 
 
