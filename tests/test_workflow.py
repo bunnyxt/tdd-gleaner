@@ -9,12 +9,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from gleaner import bilibili
-from gleaner.acquire import Fetcher, build_input, candidates_without_snapshot, import_candidates, input_sha256, status_summary
-from gleaner.annotations import export_annotations, import_annotations
-from gleaner.bundle import export_bundle, restore_bundle, verify_bundle, verify_store
+from gleaner.lab import bilibili
+from gleaner.lab.acquire import Fetcher, build_input, candidates_without_snapshot, import_candidates, input_sha256, status_summary
+from gleaner.lab.annotations import export_annotations, import_annotations
+from gleaner.lab.bundle import export_bundle, restore_bundle, verify_bundle, verify_store
 from gleaner.cli import main
-from gleaner.store import StoreError, init_store, open_store, resolve_data_dir
+from gleaner.lab.store import StoreError, init_store, open_store, resolve_data_dir
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "synthetic"
 
@@ -115,9 +115,9 @@ class DataDirTests(unittest.TestCase):
             (tmp / "repo" / ".git").mkdir(parents=True)
             init_store(tmp / "data")
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--data-dir", str(tmp / "data"), "export-bundle", str(tmp / "repo" / "b")]), 2)
-                self.assertEqual(main(["--data-dir", str(tmp / "data"), "export-annotations", str(tmp / "repo" / "l.csv")]), 2)
-                self.assertEqual(main(["--data-dir", str(tmp / "repo" / "d"), "init"]), 2)
+                self.assertEqual(main(["lab", "--data-dir", str(tmp / "data"), "export-bundle", str(tmp / "repo" / "b")]), 2)
+                self.assertEqual(main(["lab", "--data-dir", str(tmp / "data"), "export-annotations", str(tmp / "repo" / "l.csv")]), 2)
+                self.assertEqual(main(["lab", "--data-dir", str(tmp / "repo" / "d"), "init"]), 2)
             self.assertFalse((tmp / "repo" / "b").exists())
             self.assertFalse((tmp / "repo" / "d").exists())
 
@@ -623,9 +623,30 @@ class BundleTests(StoreTestCase):
 
 
 class CommandNameTests(unittest.TestCase):
+    def test_root_only_lists_command_groups(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
+            main(["--help"])
+        self.assertIn("fetcher", output.getvalue())
+        self.assertIn("lab", output.getvalue())
+        for option in ("--data-dir", "import-candidates", "dataset-manifest", "eval-run"):
+            self.assertNotIn(option, output.getvalue())
+
+    def test_lab_and_fetcher_keep_their_own_data_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            data = Path(tmp) / "data"
+            with unittest.mock.patch.dict(os.environ, {"GLEANER_DATA_DIR": str(data)}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["lab", "init"]), 0)
+                self.assertEqual(main(["fetcher", "--root", str(repo), "status"]), 2)
+            self.assertTrue((data / "gleaner.sqlite").is_file())
+            self.assertFalse((repo / "schedule-history.sqlite").exists())
+            self.assertFalse((data / "schedule-history.sqlite").exists())
+
     def test_help_uses_the_invoked_command(self):
         for name in ("tdd-gl", "gleaner", "tdd-gleaner"):
-            for args in ([], ["fetcher"], ["fetcher", "run"]):
+            for args in ([], ["fetcher"], ["fetcher", "run"], ["lab"], ["lab", "eval-run"]):
                 with self.subTest(name=name, args=args), unittest.mock.patch("sys.argv", [name]):
                     with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_:
                         main([*args, "--help"])
@@ -644,7 +665,7 @@ class SyntheticExampleTests(unittest.TestCase):
             def cli(*args, data_dir=data):
                 argv = ["--data-dir", data_dir, *args] if data_dir else list(args)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    return main(argv)
+                    return main(["lab", *argv])
 
             self.assertEqual(cli("init"), 0)
             self.assertEqual(cli("import-candidates", str(EXAMPLES / "candidates.csv")), 0)
@@ -772,7 +793,7 @@ class WorkerTransportTests(StoreTestCase):
         self._ctx.__exit__(None, None, None)
         try:
             with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
-                code = main(["--data-dir", str(self.data), "fetch", "--max-requests", "1", "--endpoints-config", str(path)])
+                code = main(["lab", "--data-dir", str(self.data), "fetch", "--max-requests", "1", "--endpoints-config", str(path)])
             self.assertEqual(code, 2)
             self.assertIn("Git work tree", err.getvalue())
         finally:

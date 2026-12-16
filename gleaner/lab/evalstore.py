@@ -31,11 +31,11 @@ from typing import Callable, Dict, Iterator, List, Optional
 
 import fcntl
 
-from . import __version__
+from .. import __version__
 from .dataset import model_items
 from .providers import FLAGS, OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, TERMINAL, HttpResult, Parsed, Transport
 from .store import StoreError
-from .util import Clock, canonical_json, sha256_bytes, utc_now
+from ..util import Clock, canonical_json, sha256_bytes, utc_now
 
 EVAL_DB = "eval.sqlite"
 EVAL_SCHEMA_VERSION = 1
@@ -203,7 +203,7 @@ def code_revision() -> str:
     explicit = os.environ.get(CODE_REVISION_ENV, "").strip()
     if explicit:
         return explicit
-    here = Path(__file__).resolve().parent
+    here = Path(__file__).resolve().parents[1]
     try:
         head = subprocess.run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
         if head.returncode != 0:

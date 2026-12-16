@@ -8,7 +8,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from . import bilibili
 from .store import Store, StoreError
-from .util import Clock, canonical_json, parse_aid, sha256_bytes, utc_now
+from ..util import Clock, canonical_json, parse_aid, sha256_bytes, utc_now
 
 INPUT_SCHEMA_VERSION = "v1"
 ENDPOINT_ORDER = ("view", "tags")

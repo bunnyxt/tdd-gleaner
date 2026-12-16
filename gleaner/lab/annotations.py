@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .store import Store, StoreError
-from .util import Clock, parse_aid, utc_now
+from ..util import Clock, parse_aid, utc_now
 
 EDITABLE = ["uses_voicebank", "is_vocal_work", "text_evidence", "rationale", "annotator"]
 KEYS = ["aid", "snapshot_id", "base_revision", "input_sha256"]

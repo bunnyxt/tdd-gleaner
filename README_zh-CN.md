@@ -15,7 +15,13 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 ## 命令行
 
 在项目目录运行 `python -m pip install .` 安装 `tdd-gleaner`，然后用 `tdd-gl --help` 查看命令。
-为兼容已有脚本，仍保留 `gleaner` 和 `tdd-gleaner` 两个命令。开发时也可以用 `python -m gleaner`。
+`gleaner`、`tdd-gleaner` 和 `python -m gleaner` 支持相同的命令分组。
+
+- 用 `tdd-gl fetcher --help` 查看候选发现和调度命令。
+- 用 `tdd-gl lab --help` 查看实验资料库、标注和评测命令。
+- 用 `tdd-gl checker --help` 查看 checker 服务命令。
+
+升级已有脚本时，在原有实验选项或命令前加上 `lab`。已有数据目录和环境变量继续有效。
 
 候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
 配置实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
@@ -28,10 +34,10 @@ checker 需要用 `python -m pip install '.[checker]'` 安装可选依赖。用
 
 ## 实验资料库
 
-实验资料库仅依赖 Python 3.9+ 标准库。用 `tdd-gl` 可以导入候选 aid，获取标题、简介和标签并生成不可变的输入快照，以 CSV 导出和导入人工标注，并生成可校验的数据包。实验资料保存在显式指定、位于版本控制之外的数据目录中。
+实验资料库仅依赖 Python 3.9+ 标准库。用 `tdd-gl lab` 可以导入候选 aid，获取标题、简介和标签并生成不可变的输入快照，以 CSV 导出和导入人工标注，并生成可校验的数据包。实验资料保存在显式指定、位于版本控制之外的数据目录中。
 
 ```bash
-tdd-gl --data-dir /path/outside/the/repo init
+tdd-gl lab --data-dir /path/outside/the/repo init
 python -m unittest discover -s tests -t .
 ```
 
@@ -39,7 +45,7 @@ python -m unittest discover -s tests -t .
 
 ## 评测工具
 
-`tdd-gl` 可生成带哈希、开发集与验收集划分固定的数据集清单。它把每个快照发给 Jev 和 OpenAI Decisions，一次请求同时问两个问题，保存每次尝试的请求、响应、用量、耗时和错误，达到预设的调用次数或费用上限即停止，并在本地计算阈值和报告。见[评测工具说明（英文）](docs/evaluation-harness.md)。
+`tdd-gl lab` 可生成带哈希、开发集与验收集划分固定的数据集清单。它把每个快照发给 Jev 和 OpenAI Decisions，一次请求同时问两个问题，保存每次尝试的请求、响应、用量、耗时和错误，达到预设的调用次数或费用上限即停止，并在本地计算阈值和报告。见[评测工具说明（英文）](docs/evaluation-harness.md)。
 
 ## 文档
 

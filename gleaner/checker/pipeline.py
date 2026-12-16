@@ -9,8 +9,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from ..acquire import build_input, input_sha256
-from ..providers import OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, Transport, http_transport
+from ..lab.acquire import build_input, input_sha256
+from ..lab.providers import OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, Transport, http_transport
 from ..service import ApiError
 from .config import FLAGS, CheckerSpec
 

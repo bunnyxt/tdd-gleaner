@@ -11,7 +11,7 @@ import time
 from dataclasses import asdict
 from zoneinfo import ZoneInfoNotFoundError
 
-from ..store import StoreError, resolve_data_dir
+from ..util import private_directory
 from .config import instances
 from .history import History
 from .runner import run_instance
@@ -109,7 +109,7 @@ def main(argv=None, *, prog="tdd-gl"):
             # Bound a child even if its scheduler dies while it holds the lock.
             # The parent normally terminates the process group well before this.
             signal.alarm(max(1, args.deadline - int(time.time()) + KILL_GRACE + 15))
-        result = execute(resolve_data_dir(args.root), args)
+        result = execute(private_directory(args.root), args)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if args.command == "run" and result["status"] != "complete":
             return 1
@@ -119,7 +119,7 @@ def main(argv=None, *, prog="tdd-gl"):
             raise
         print("Install tdd-gleaner[fetcher] to load instance schedules.", file=sys.stderr)
         return 2
-    except (ValueError, StoreError, OSError, sqlite3.Error, ZoneInfoNotFoundError) as exc:
+    except (ValueError, OSError, sqlite3.Error, ZoneInfoNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:

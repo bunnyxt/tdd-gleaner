@@ -18,7 +18,7 @@ from pathlib import Path
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
 from gleaner.checker.pipeline import AttemptLog, RateLimited, fetch_snapshot, judge
-from gleaner.providers import HttpResult
+from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
 
 TEST_DSN = os.environ.get("GLEANER_CHECKER_TEST_DSN")

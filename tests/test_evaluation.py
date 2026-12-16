@@ -6,15 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gleaner.acquire import import_candidates
-from gleaner.annotations import export_annotations, import_annotations
-from gleaner.bundle import export_bundle
+from gleaner.lab.acquire import import_candidates
+from gleaner.lab.annotations import export_annotations, import_annotations
+from gleaner.lab.bundle import export_bundle
 from gleaner.cli import main
-from gleaner.dataset import build_manifest, load_manifest, manifest_bytes, validate_manifest, write_manifest
-from gleaner.evalstore import Budget, Runner, code_revision, ensure_run, parse_retry_after, load_credentials, open_eval_store, provider_settings
-from gleaner.evaluate import build_report, decisions, freeze_thresholds, frozen, render_markdown, select_thresholds, wilson
-from gleaner.providers import FLAGS, PROVIDERS, HttpResult
-from gleaner.store import StoreError, init_store, open_store
+from gleaner.lab.dataset import build_manifest, load_manifest, manifest_bytes, validate_manifest, write_manifest
+from gleaner.lab.evalstore import Budget, Runner, code_revision, ensure_run, parse_retry_after, load_credentials, open_eval_store, provider_settings
+from gleaner.lab.evaluate import build_report, decisions, freeze_thresholds, frozen, render_markdown, select_thresholds, wilson
+from gleaner.lab.providers import FLAGS, PROVIDERS, HttpResult
+from gleaner.lab.store import StoreError, init_store, open_store
 from gleaner.util import canonical_json, sha256_bytes
 
 from tests.test_workflow import Clock, ScriptedTransport as BiliTransport, ok as bili_ok, tags_body, view_body
@@ -422,7 +422,7 @@ class ManifestTests(unittest.TestCase):
             rows = ["aid,source,sample_group"] + [f"{aid},src,{'hot' if aid % 2 else 'boundary'}" for aid in range(101, 111)]
             (self.root / "c.csv").write_text("\n".join(rows) + "\n")
             import_candidates(store, self.root / "c.csv", None, clock=clock)
-            from gleaner.acquire import Fetcher, candidates_without_snapshot
+            from gleaner.lab.acquire import Fetcher, candidates_without_snapshot
             t = BiliTransport()
             for aid in range(101, 110):  # 110 has no snapshot
                 t.add("view", aid, bili_ok(view_body(aid, title=f"t{aid}")))
@@ -464,7 +464,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(by_aid[101]["annotation_revision"], 1)
         self.assertEqual((by_aid[101]["group"], by_aid[102]["group"]), ("hot", "boundary"))
         # Unforced families follow the seeded hash, so the assignment is reproducible from the seed.
-        from gleaner.dataset import family_fraction
+        from gleaner.lab.dataset import family_fraction
         for aid in (106, 107, 108, 109):
             expected = "acceptance" if family_fraction("seed-1", f"aid-{aid}") < 0.5 else "dev"
             self.assertEqual(by_aid[aid]["split"], expected)
@@ -489,7 +489,7 @@ class ManifestTests(unittest.TestCase):
         with open_store(data2) as store:
             (self.root / "c2.csv").write_text("aid,source,sample_group\n201,src,boundary\n")
             import_candidates(store, self.root / "c2.csv", None, clock=clock)
-            from gleaner.acquire import Fetcher, candidates_without_snapshot
+            from gleaner.lab.acquire import Fetcher, candidates_without_snapshot
             t = BiliTransport()
             t.add("view", 201, bili_ok(view_body(201, title="t201")))
             t.add("tags", 201, bili_ok(tags_body(["x"])))
@@ -508,7 +508,7 @@ class ManifestTests(unittest.TestCase):
             build_manifest([self.root / "bundle", self.root / "bundle"], sel, "ds-2", "s", 0.5, ["hot"], clock=lambda: "x")
 
     def test_only_complete_binary_revisions_are_labels(self):
-        from gleaner.dataset import _complete
+        from gleaner.lab.dataset import _complete
         self.assertTrue(_complete({"uses_voicebank": True, "is_vocal_work": False, "text_evidence": "insufficient"}))
         self.assertFalse(_complete({"uses_voicebank": True, "is_vocal_work": None, "text_evidence": "sufficient"}))
         self.assertFalse(_complete({"uses_voicebank": True, "is_vocal_work": True, "text_evidence": "uncertain"}))
@@ -702,7 +702,7 @@ class CliTests(unittest.TestCase):
 
             def run(*argv):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = main(list(argv))
+                    code = main(["lab", *argv])
                 self.assertEqual(code, 0, err.getvalue())
 
             data = str(root / "data")
@@ -721,7 +721,7 @@ class CliTests(unittest.TestCase):
             subset = common[:i - 1] + common[i + 1:]
             run(*subset, "--model", "jev=jev-1.14.0")  # resuming with a subset of providers is allowed
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(main([*common, "--model", "jev=jev-latest"]), 2)
+                self.assertEqual(main(["lab", *common, "--model", "jev=jev-latest"]), 2)
             self.assertIn("use a new run id", err.getvalue())
             run("eval-status", *ev)
             status = json.loads(out.getvalue()[out.getvalue().rindex('{\n  "frozen_thresholds"'):])
@@ -751,7 +751,7 @@ class CliTests(unittest.TestCase):
             from unittest import mock
             err = io.StringIO()
             with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "", "OPENAI_API_KEY": ""}), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                code = main(["eval-run", "--eval-dir", str(root / "eval"), "--run-id", "r", "--manifest", str(root / "m.json"), "--questions", str(root / "q.json"),
+                code = main(["lab", "eval-run", "--eval-dir", str(root / "eval"), "--run-id", "r", "--manifest", str(root / "m.json"), "--questions", str(root / "q.json"),
                              "--provider", "jev", "--max-calls", "1", "--max-calls-per-provider", "1", "--max-cost-usd", "0.01"])
             self.assertEqual(code, 2)
             self.assertIn("missing credentials", err.getvalue())

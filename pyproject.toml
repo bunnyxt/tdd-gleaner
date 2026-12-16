@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tdd-gleaner"
 version = "0.1.0"
-description = "Experiment store, annotation, and evaluation tools for tdd-gleaner."
+description = "Video discovery, experiment storage and model evaluation tools for tdd-gleaner."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
@@ -25,6 +25,7 @@ packages = [
     "gleaner.fetcher",
     "gleaner.fetcher.instances",
     "gleaner.checker",
+    "gleaner.lab",
     "gleaner.service",
     "gleaner.service.bilibili",
     "gleaner.service.bilibili.workers",

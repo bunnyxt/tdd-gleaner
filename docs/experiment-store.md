@@ -1,6 +1,6 @@
 # Experiment store
 
-The `tdd-gl` experiment store commands record candidate videos, acquire their title, description, and tags, freeze model inputs as immutable snapshots, and round-trip human annotations for reproducible offline research.
+The `tdd-gl lab` experiment store commands record candidate videos, acquire their title, description, and tags, freeze model inputs as immutable snapshots, and round-trip human annotations for reproducible offline research.
 
 The store needs Python 3.9 or later and has no third-party dependencies.
 
@@ -20,20 +20,20 @@ Only one command can use a data directory at a time. Discoveries, acquisitions, 
 ## Workflow
 
 ```bash
-tdd-gl --data-dir DIR init
-tdd-gl --data-dir DIR import-candidates candidates.csv [--source NAME]
-tdd-gl --data-dir DIR fetch --max-requests 20 [--retry] [--aid AID ...]
-tdd-gl --data-dir DIR refresh --aid AID --max-requests 2
-tdd-gl --data-dir DIR status [--max-attempts N]
-tdd-gl --data-dir DIR export-annotations labels.csv
-tdd-gl --data-dir DIR import-annotations labels.csv --rules-version RULES [--annotator NAME]
-tdd-gl --data-dir DIR verify
-tdd-gl --data-dir DIR export-bundle BUNDLE_DIR
-tdd-gl verify-bundle BUNDLE_DIR
-tdd-gl --data-dir NEW_DIR restore-bundle BUNDLE_DIR
+tdd-gl lab --data-dir DIR init
+tdd-gl lab --data-dir DIR import-candidates candidates.csv [--source NAME]
+tdd-gl lab --data-dir DIR fetch --max-requests 20 [--retry] [--aid AID ...]
+tdd-gl lab --data-dir DIR refresh --aid AID --max-requests 2
+tdd-gl lab --data-dir DIR status [--max-attempts N]
+tdd-gl lab --data-dir DIR export-annotations labels.csv
+tdd-gl lab --data-dir DIR import-annotations labels.csv --rules-version RULES [--annotator NAME]
+tdd-gl lab --data-dir DIR verify
+tdd-gl lab --data-dir DIR export-bundle BUNDLE_DIR
+tdd-gl lab verify-bundle BUNDLE_DIR
+tdd-gl lab --data-dir NEW_DIR restore-bundle BUNDLE_DIR
 ```
 
-Install the package to use `tdd-gl`, or run `python -m gleaner` from a checkout.
+Install the package to use `tdd-gl lab`, or run `python -m gleaner lab` from a checkout.
 
 ### Candidates
 
@@ -57,7 +57,7 @@ A snapshot is created only when both endpoints have an `ok` attempt in the same 
 - `fetch` acquires candidates that have no snapshot. Acquisitions interrupted by the request budget resume automatically. With `--retry`, acquisitions with retryable failures request only the failed endpoints again, up to `--max-attempts` per endpoint (default 2). Each retry records the attempt it retries.
 - `refresh` starts a new acquisition for the given aids. A successful refresh creates a new snapshot. Earlier snapshots and their annotations are kept, and a failed refresh never borrows fields from an earlier acquisition.
 - `--max-requests` is a hard cap on endpoint requests for the run, and `--delay` sets the pause between requests (default 1 second). `status` reports the total number of requests recorded. Pass `status` the same `--max-attempts` as `fetch` so it judges retryable and failed acquisitions the same way.
-- **Rate limits stop the run.** HTTP 412 or 429, or business code -412 or -352, ends the whole `fetch` or `refresh` run immediately, including runs with `--retry`. The limited attempt is stored as `retryable_error` like any other, and the report gives `stop_reason` (for example `rate_limited:http_412`) and `stopped_at`. The list of signals is defined in one place (`RATE_LIMIT_HTTP_STATUSES` and `RATE_LIMIT_CODES` in `gleaner/bilibili.py`). Running out of `--max-requests` reports `stop_reason: budget_exhausted`.
+- **Rate limits stop the run.** HTTP 412 or 429, or business code -412 or -352, ends the whole `fetch` or `refresh` run immediately, including runs with `--retry`. The limited attempt is stored as `retryable_error` like any other, and the report gives `stop_reason` (for example `rate_limited:http_412`) and `stopped_at`. The list of signals is defined in one place (`RATE_LIMIT_HTTP_STATUSES` and `RATE_LIMIT_CODES` in `gleaner/lab/bilibili.py`). Running out of `--max-requests` reports `stop_reason: budget_exhausted`.
 
 ### Workers and User-Agent
 
@@ -118,10 +118,10 @@ Edit the file as plain text, or import every column as text. Spreadsheet program
 
 ```bash
 export GLEANER_DATA_DIR="$(mktemp -d)/data"
-python -m gleaner init
-python -m gleaner import-candidates examples/synthetic/candidates.csv
-python -m gleaner fetch --max-requests 20 --delay 0 --fixtures examples/synthetic/responses
-python -m gleaner status
+python -m gleaner lab init
+python -m gleaner lab import-candidates examples/synthetic/candidates.csv
+python -m gleaner lab fetch --max-requests 20 --delay 0 --fixtures examples/synthetic/responses
+python -m gleaner lab status
 ```
 
 ## Tests
