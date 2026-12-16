@@ -1,7 +1,7 @@
 """Reference rows and the context shared by all store operations."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict
 
 from psycopg.types.json import Jsonb
@@ -30,15 +30,19 @@ class Context:
     config: Config
     checker_id: int
     policy_ids: Dict[str, int]  # policy name -> id
+    _by_id: Dict[int, Policy] = field(default_factory=dict)
 
     def policy(self, key: str) -> Policy:
         return self.config.policies[key]
 
-    def policy_by_id(self, policy_id: int) -> Policy:
-        for p in self.config.policies.values():
-            if self.policy_ids[p.name] == policy_id:
-                return p
-        raise KeyError(policy_id)
+    def policy_by_id(self, conn, policy_id: int) -> Policy:
+        """The policy a job was queued with, from the archive. A job queued before a
+        threshold change keeps the rule it was queued with."""
+        if policy_id not in self._by_id:
+            name, rule = conn.execute("SELECT name, rule FROM policy WHERE id = %s", (policy_id,)).fetchone()
+            rule = dict(rule)
+            self._by_id[policy_id] = Policy(name, rule.pop("type"), {k: float(v) for k, v in rule.items()})
+        return self._by_id[policy_id]
 
 
 # -- reference rows ---------------------------------------------------------

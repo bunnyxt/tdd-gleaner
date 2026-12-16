@@ -17,7 +17,7 @@ from pathlib import Path
 
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
-from gleaner.checker.pipeline import AttemptLog, RateLimited, fetch_snapshot, judge
+from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, RateLimited, fetch_snapshot, judge
 from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
 
@@ -81,8 +81,8 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(d.decide("new", None, d.State(), "ok", "ok", bad, NEW), ("none", "policy_reject"))
         self.assertEqual(d.decide("new", None, d.State(None, "untrack"), "ok", "ok", good, NEW),
                          ("none", "already_untracked"))
-        self.assertEqual(d.decide("new", None, d.State("force_exclude"), "ok", "ok", good, NEW),
-                         ("none", "override_blocks"))
+        for value in ("force_include", "force_exclude"):  # the override job decides
+            self.assertEqual(d.decide("new", None, d.State(value), "ok", "ok", good, NEW), ("none", "override_blocks"))
         self.assertEqual(d.decide("new", None, d.State(), "unavailable", None, None, NEW), ("none", "unavailable"))
         self.assertEqual(d.decide("new", None, d.State(), "failed", None, None, NEW), ("none", "fetch_failed"))
         self.assertEqual(d.decide("new", None, d.State(), "ok", "timeout", {}, NEW), ("none", "judge_failed"))
@@ -94,8 +94,9 @@ class DecideTest(unittest.TestCase):
                                   {"uses_voicebank": 0.5, "is_vocal_work": 0.049}, STOP), ("untrack", "policy_stop"))
         self.assertEqual(d.decide("stock", None, d.State(), "ok", "ok",
                                   {"uses_voicebank": 0.10, "is_vocal_work": 0.05}, STOP), ("none", "policy_keep"))
-        self.assertEqual(d.decide("stock", None, d.State("force_include"), "ok", "ok",
-                                  {"uses_voicebank": 0.0, "is_vocal_work": 0.0}, STOP), ("none", "override_blocks"))
+        for value in ("force_include", "force_exclude"):
+            self.assertEqual(d.decide("stock", None, d.State(value), "ok", "ok",
+                                      {"uses_voicebank": 0.0, "is_vocal_work": 0.0}, STOP), ("none", "override_blocks"))
 
     def test_override_ignores_failures(self):
         self.assertEqual(d.decide("override", "force_include", d.State(None, "include"), "failed", None, None, NEW),
@@ -133,6 +134,23 @@ class PipelineTest(unittest.TestCase):
         j = judge(spec, "k", json.dumps({"title": "a", "desc": "", "tags": []}), transport=flaky, sleep=lambda s: None)
         self.assertEqual((j.status, j.attempts, j.probabilities), ("ok", 2, {"uses_voicebank": 0.5, "is_vocal_work": 0.6}))
         self.assertAlmostEqual(j.cost_usd, 100 * 0.042 / 1e6)
+
+    def test_budget_counts_every_attempt(self):
+        calls, allowed = [], [1]
+
+        def busy(url, headers, body, timeout):
+            calls.append(1)
+            return HttpResult(503, b"busy", {})
+
+        def allow():
+            if allowed[0] <= 0:
+                return False
+            allowed[0] -= 1
+            return True
+
+        with self.assertRaises(BudgetExhausted):
+            judge(_spec(), "k", "{}", transport=busy, sleep=lambda s: None, allow_call=allow)
+        self.assertEqual(len(calls), 1)  # the retry was refused, not sent
 
 
 def _spec():
@@ -365,6 +383,75 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(reasons, {61: "unavailable", 62: "fetch_failed"})
         self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
         self.assertEqual(self.emit(), 0)
+
+    def test_failed_decisions_are_not_reused(self):
+        self.videos[63] = api_error("video_view", "timeout")
+        self.submit("fetcher-a:1", [63])
+        self.drain()
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 63"), [("fetch_failed",)])
+        self.video(63, 0.9, 0.9)  # the video can be fetched now
+        _, again = self.submit("fetcher-b:1", [63])
+        self.assertEqual((again["queued"], again["reused"]), (1, 0))
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(63, "include")])
+        _, third = self.submit("fetcher-c:1", [63])
+        self.assertEqual(third["reused"], 1)  # a content verdict is reused
+
+    def test_new_and_stock_each_apply_their_policy(self):
+        self.video(64, 0.01, 0.02)  # rejected as new, stopped as stock
+        _, new = self.submit("fetcher:1", [64])
+        _, stock = self.submit("stock:1", [64], mode="stock")
+        self.assertEqual((new["queued"], stock["queued"], stock["coalesced"]), (1, 1, 0))
+        _, again = self.submit("fetcher:2", [64])
+        self.assertEqual(again["coalesced"], 1)  # same purpose shares the job
+        self.drain()
+        self.emit()
+        self.assertEqual(sorted(self.q("SELECT reason FROM decision WHERE aid = 64")),
+                         [("policy_reject",), ("policy_stop",)])
+        self.assertEqual(self.messages(), [(64, "untrack")])
+        self.assertIsNotNone(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 64")[0][0])
+
+    def test_job_keeps_the_policy_it_was_queued_with(self):
+        self.video(65, 0.2, 0.2)  # passes 0.15, fails the configured 0.25
+        self.submit("k", [65])
+        self.q("INSERT INTO policy (name, rule, rule_sha256) VALUES ('include-old-0.15',"
+               " '{\"type\": \"include\", \"uses_voicebank\": 0.15, \"is_vocal_work\": 0.15}', 'old') RETURNING id")
+        self.q("UPDATE job SET policy_id = (SELECT id FROM policy WHERE name = 'include-old-0.15') WHERE aid = 65 RETURNING id")
+        self.drain()
+        self.assertEqual(self.q("SELECT d.reason, p.name FROM decision d JOIN policy p ON p.id = d.policy_id"),
+                         [("policy_include", "include-old-0.15")])
+
+    def test_emitter_reconnects_after_losing_its_connection(self):
+        import time
+        self.video(66, 0.9, 0.9)
+        self.video(67, 0.9, 0.9)
+        self.submit("k1", [66])
+        self.drain()
+        thread = threading.Thread(target=self.runtime.emitter_loop, daemon=True)
+        thread.start()
+        try:
+            self.wait_for(lambda: len(self.messages()) == 1)
+            pid = self.admin.execute("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted").fetchone()[0]
+            self.admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            self.submit("k2", [67])
+            self.drain()
+            self.wait_for(lambda: len(self.messages()) == 2, timeout=20)
+            new_pid = self.admin.execute(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted").fetchone()[0]
+            self.assertNotEqual(pid, new_pid)  # the lock was taken again on a new connection
+        finally:
+            self.runtime.stop.set()
+            thread.join(10)
+        self.assertEqual(self.messages(), [(66, "include"), (67, "include")])
+
+    def wait_for(self, check, timeout=10):
+        import time
+        deadline = time.monotonic() + timeout
+        while not check():
+            if time.monotonic() > deadline:
+                self.fail("timed out")
+            time.sleep(0.2)
 
     def test_lost_lease_keeps_archive_only(self):
         from gleaner.checker import store

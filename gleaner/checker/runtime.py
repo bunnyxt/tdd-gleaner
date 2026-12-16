@@ -17,7 +17,7 @@ from psycopg_pool import ConnectionPool
 from ..service import BilibiliService
 from . import store
 from .config import Config
-from .pipeline import AttemptLog, ProviderStop, RateLimited, fetch_snapshot, judge
+from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, RateLimited, fetch_snapshot, judge
 
 LOG = logging.getLogger("gleaner.checker")
 
@@ -131,15 +131,14 @@ class Runtime:
         self.guards.rate_ok()
         judgment = None
         if snapshot.status == "ok":
-            if not self.guards.before_model_call():
-                with self.pool.connection() as conn:
-                    store.release(conn, claim, 0)
-                return True
             kwargs = {"transport": self.transport} if self.transport else {}
             try:
-                judgment = judge(self.config.checker, self.api_key, snapshot.input_text, **kwargs)
-            except ProviderStop as exc:
-                self.guards.pause("provider", str(exc))
+                # Every HTTP attempt, retries included, counts against the call cap.
+                judgment = judge(self.config.checker, self.api_key, snapshot.input_text,
+                                 allow_call=self.guards.before_model_call, **kwargs)
+            except (ProviderStop, BudgetExhausted) as exc:
+                if isinstance(exc, ProviderStop):
+                    self.guards.pause("provider", str(exc))
                 with self.pool.connection() as conn:
                     store.release(conn, claim, 0)
                 return True
@@ -169,24 +168,34 @@ class Runtime:
     # -- emitter --------------------------------------------------------
 
     def emitter_loop(self) -> None:
-        with self.pool.connection() as conn:
-            while not self.stop.is_set():
-                got = conn.execute("SELECT pg_try_advisory_lock(%s)", (store.EMITTER_LOCK,)).fetchone()[0]
-                if got:
-                    break
+        """Hold the emitter lock on one connection and drain the outbox.
+
+        The advisory lock belongs to the connection. If the connection breaks,
+        the lock is gone with it: leave, take a fresh connection and compete for
+        the lock again.
+        """
+        while not self.stop.is_set():
+            try:
+                self._emit_on_one_connection()
+            except Exception:
+                LOG.exception("emitter connection lost; reconnecting")
                 self.stop.wait(5.0)
-            while not self.stop.is_set():
-                sent = 0
-                if self.guards.emit:
-                    try:
-                        sent = store.emit_some(conn, self.ctx)
-                    except Exception:
-                        LOG.exception("emitter error")
+
+    def _emit_on_one_connection(self) -> None:
+        with self.pool.connection() as conn:
+            while not conn.execute("SELECT pg_try_advisory_lock(%s)", (store.EMITTER_LOCK,)).fetchone()[0]:
+                if self.stop.wait(5.0):
+                    return
+            try:
+                while not self.stop.is_set():
+                    sent = store.emit_some(conn, self.ctx) if self.guards.emit else 0
                     if sent:
                         LOG.info("emitted %d messages", sent)
-                if not sent:
-                    self.stop.wait(1.0)
-            conn.execute("SELECT pg_advisory_unlock(%s)", (store.EMITTER_LOCK,))
+                    else:
+                        self.stop.wait(1.0)
+            finally:
+                if not conn.closed:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (store.EMITTER_LOCK,))
 
     # -- lifecycle ------------------------------------------------------
 

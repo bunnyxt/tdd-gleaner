@@ -27,6 +27,10 @@ class ProviderStop(Exception):
     """The model provider refused for a reason retrying will not fix."""
 
 
+class BudgetExhausted(Exception):
+    """The configured model call or cost cap was reached before this attempt."""
+
+
 @dataclass
 class Snapshot:
     aid: int
@@ -121,11 +125,13 @@ def fetch_snapshot(service, log: AttemptLog, aid: int) -> Snapshot:
 
 def judge(spec: CheckerSpec, api_key: Optional[str], input_text: str,
           transport: Transport = http_transport, sleep=time.sleep,
-          retry_delay: float = 2.0) -> Judgment:
+          retry_delay: float = 2.0, allow_call: Callable[[], bool] = lambda: True) -> Judgment:
     """Ask the provider the two questions; retry transient failures.
 
     Raises ``ProviderStop`` for authentication, billing and configuration
-    errors: every later call would fail the same way.
+    errors: every later call would fail the same way. ``allow_call`` is asked
+    before every HTTP attempt, retries included; when it refuses, raises
+    ``BudgetExhausted``.
     """
     provider = PROVIDERS[spec.provider]
     body = json.dumps(provider.build_request(spec.model, input_text, spec.questions),
@@ -134,6 +140,8 @@ def judge(spec: CheckerSpec, api_key: Optional[str], input_text: str,
     names = list(FLAGS)
     parsed, data, elapsed = None, None, 0
     for attempt in range(1, spec.max_attempts + 1):
+        if not allow_call():
+            raise BudgetExhausted("model call budget reached")
         started = time.monotonic()
         result = transport(provider.url, headers, body, spec.timeout)
         elapsed = int((time.monotonic() - started) * 1000)

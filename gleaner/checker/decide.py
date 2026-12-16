@@ -11,6 +11,10 @@ from typing import NamedTuple, Optional
 from .config import Policy
 
 
+# Reasons that carry no content verdict. A later request may try again.
+FAILURE_REASONS = ("unavailable", "fetch_failed", "judge_failed")
+
+
 class State(NamedTuple):
     override: Optional[str] = None  # force_include, force_exclude or None
     last_action: Optional[str] = None
@@ -29,7 +33,7 @@ def decide(kind: str, override: Optional[str], state: State, snapshot_status: st
 
     judged = snapshot_status == "ok" and judgment_status == "ok"
     if kind == "new":
-        if state.override == "force_exclude":
+        if state.override is not None:  # the override job decides
             return Outcome("none", "override_blocks")
         if state.last_action == "untrack":
             return Outcome("none", "already_untracked")  # only force_include can restore
@@ -40,7 +44,7 @@ def decide(kind: str, override: Optional[str], state: State, snapshot_status: st
         return Outcome("none", "policy_reject")
 
     if kind == "stock":
-        if state.override == "force_include":
+        if state.override is not None:  # the override job decides
             return Outcome("none", "override_blocks")
         if state.last_action == "untrack":
             return Outcome("none", "already_untracked")

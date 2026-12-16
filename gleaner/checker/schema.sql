@@ -115,7 +115,9 @@ CREATE TABLE job (
     CHECK ((kind = 'override') = (override IS NOT NULL))
 );
 -- At most one unfinished job per video: concurrent suggestions share it.
-CREATE UNIQUE INDEX job_one_open ON job (aid) WHERE status <> 'done';
+-- One open job per aid and kind: sources suggesting the same aid share a job,
+-- while new and stock purposes each get their own policy applied.
+CREATE UNIQUE INDEX job_one_open ON job (aid, kind) WHERE status <> 'done';
 CREATE INDEX job_ready ON job (id) WHERE status <> 'done';
 
 CREATE TABLE request_item (

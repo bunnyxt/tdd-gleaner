@@ -6,7 +6,7 @@ from typing import Optional
 
 from psycopg.types.json import Jsonb
 
-from ..decide import State, decide
+from ..decide import FAILURE_REASONS, State, decide
 from ..pipeline import Judgment, Snapshot
 from .context import Context
 
@@ -92,12 +92,12 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
                          " judgment_id = %s, not_before = now() + make_interval(secs => %s), updated_at = now()"
                          " WHERE id = %s", (snapshot_id, judgment_id, ctx.config.retry_delay_seconds * tries, c.job_id))
             return "retry"
-        policy = ctx.policy_by_id(policy_id)
+        policy = ctx.policy_by_id(conn, policy_id)
         outcome = decide(kind, override, State(st[0], st[1]), snapshot.status,
                          judgment.status if judgment else None, judgment.probabilities if judgment else None, policy)
         decision_id = _record_decision(conn, c.aid, c.job_id, outcome.action, outcome.reason, judgment_id,
                                        policy_id, st[2])
-        if kind == "stock" and outcome.reason in ("policy_stop", "policy_keep"):
+        if kind == "stock" and outcome.reason not in FAILURE_REASONS:
             conn.execute("UPDATE video_state SET stock_judged_at = now() WHERE aid = %s", (c.aid,))
         conn.execute("UPDATE job SET status = 'done', claim_token = NULL, lease_until = NULL, snapshot_id = %s,"
                      " judgment_id = %s, decision_id = %s, updated_at = now() WHERE id = %s",

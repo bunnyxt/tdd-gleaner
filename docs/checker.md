@@ -28,9 +28,11 @@ platform calls that were in flight at the crash may be repeated.
 - A **request** is one submission: a request key, a source, a mode, an
   optional override and up to 1,000 aids with free-form metadata. Every
   request is kept.
-- A **job** fetches, judges and decides one aid. Each aid has at most one
-  unfinished job. When several callers suggest the same video, they all
-  attach to that job, so the video is judged once.
+- A **job** fetches, judges and decides one aid for one purpose (`new`,
+  `stock` or an override). Each aid has at most one unfinished job per
+  purpose. When several callers suggest the same video for the same purpose,
+  they all attach to that job, so the video is judged once. A new-candidate
+  job and a stock job for the same aid each apply their own policy.
 - A **decision** is the outcome for one aid: `include`, `untrack` or `none`,
   with a reason. Decisions are written first. The emitter then writes
   `include` and `untrack` decisions to the message table in decision order.
@@ -39,22 +41,24 @@ How each submitted aid is handled:
 
 | Situation | Result |
 |---|---|
-| `mode=new`, the checker already decided this aid | Reuses the last decision (`reused`). No new judgment. |
-| An unfinished job exists for the aid | Attached to it (`coalesced`). |
-| `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
+| An unfinished job for the same purpose exists | Attached to it (`coalesced`). A new candidate also attaches to an unfinished override job. |
+| `mode=new`, the checker already reached a content verdict for this aid | Reuses the last decision (`reused`). No new judgment. A last decision of `unavailable`, `fetch_failed` or `judge_failed` is not reused: the aid is queued again. |
+| `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state; an unfinished new-candidate job becomes the override job. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
 | `mode=stock` | Queues a job unless the aid was already judged by a stock review. Stock review runs once per aid. |
 
 Decision rules:
 
 | Job | Outcome |
 |---|---|
-| New candidate | `include` when the `new` policy passes, otherwise `none` (`policy_reject`). An aid that the checker untracked earlier is not restored, and neither is an aid with `force_exclude`. |
+| New candidate | `include` when the `new` policy passes, otherwise `none` (`policy_reject`). An aid that the checker untracked earlier is not restored. While an aid has an override, the override job decides (`override_blocks`). |
 | Override | `include` for `force_include`, `untrack` for `force_exclude`. |
-| Stock | `untrack` when the `stock` stop rule fires, otherwise `none`. `force_include` blocks it. |
+| Stock | `untrack` when the `stock` stop rule fires, otherwise `none`. An override blocks it. |
 
 A fetch or judgment failure never produces a content verdict. An unavailable
 video gets `none` (`unavailable`). Transient failures are retried up to
-`max_tries`, then recorded as `fetch_failed` or `judge_failed`.
+`max_tries`, then recorded as `fetch_failed` or `judge_failed`. Each job is
+decided with the policy it was queued with, read from the archive, so jobs
+queued before a threshold change finish under the old rule.
 
 ## HTTP API
 
@@ -114,9 +118,13 @@ Processing is asynchronous. Callers do not need to wait or poll.
 
 - Workers back off on their own when the platform rate-limits, and stop
   taking jobs when the model provider rejects the key or billing, when a
-  configured call or cost cap is reached, or when the recent failure rate
+  configured call or cost cap is reached (every HTTP attempt to the model
+  counts, retries included), or when the recent failure rate
   exceeds the limit. `GET /v1/stats` shows why. Restart the process to clear
   a stop; unfinished jobs resume.
+- The emitter holds a PostgreSQL advisory lock on its connection, so only one
+  process writes messages. If that connection breaks, it reconnects and takes
+  the lock again.
 - To hold messages back, start with `--no-emit`. Decisions are still recorded
   and queued, and a later start without the flag sends them in order.
 

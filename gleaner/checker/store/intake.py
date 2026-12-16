@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from psycopg.types.json import Jsonb
 
 from ...util import canonical_json, parse_aid, sha256_bytes
+from ..decide import FAILURE_REASONS
 from .context import MAX_ITEMS, MODES, OVERRIDES, TAG_PATTERN, Conflict, Context, RequestError
 
 
@@ -80,21 +81,29 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         aids = [i["aid"] for i in items]
         conn.execute("INSERT INTO video_state (aid) SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING", (aids,))
         states = {r[0]: r[1:] for r in conn.execute(
-            "SELECT aid, override, last_action, last_decision_id, stock_judged_at FROM video_state"
-            " WHERE aid = ANY(%s) ORDER BY aid FOR UPDATE", (aids,))}
-        open_jobs = {r[0]: r[1] for r in conn.execute(
-            "SELECT aid, id FROM job WHERE aid = ANY(%s) AND status <> 'done' ORDER BY aid FOR UPDATE", (aids,))}
+            "SELECT v.aid, v.override, v.last_action, v.last_decision_id, v.stock_judged_at, d.reason"
+            " FROM video_state v LEFT JOIN decision d ON d.id = v.last_decision_id"
+            " WHERE v.aid = ANY(%s) ORDER BY v.aid FOR UPDATE OF v", (aids,))}
+        open_jobs: Dict[int, Dict[str, int]] = {}
+        for aid, kind, job_id in conn.execute(
+                "SELECT aid, kind, id FROM job WHERE aid = ANY(%s) AND status <> 'done' ORDER BY aid, id FOR UPDATE",
+                (aids,)):
+            open_jobs.setdefault(aid, {})[kind] = job_id
 
         plan: List[Tuple[int, dict, str, Optional[int], Optional[int]]] = []  # aid, meta, disposition, job, decision
         new_jobs: List[int] = []
         for item in items:
             aid, meta = item["aid"], item["metadata"]
-            st_override, last_action, last_decision, stock_judged = states[aid]
-            job = open_jobs.get(aid)
+            st_override, last_action, last_decision, stock_judged, last_reason = states[aid]
+            jobs = open_jobs.get(aid, {})
             if override is not None:
                 conn.execute("INSERT INTO override_event (aid, value, request_id) VALUES (%s, %s, %s)",
                              (aid, override, request_id))
                 conn.execute("UPDATE video_state SET override = %s, updated_at = now() WHERE aid = %s", (override, aid))
+                # An open override job takes the latest value; an open new job becomes the
+                # override job (the override decides anyway). A stock job is left alone:
+                # it sees the override when it finishes and records no change.
+                job = jobs.get("override") or jobs.get("new")
                 if job:
                     conn.execute("UPDATE job SET kind = 'override', override = %s, policy_id = %s,"
                                  " updated_at = now() WHERE id = %s", (override, policy_id, job))
@@ -102,9 +111,12 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                 else:
                     new_jobs.append(aid)
                     plan.append((aid, meta, "queued", None, None))
-            elif job:
-                plan.append((aid, meta, "coalesced", job, None))
-            elif mode == "new" and last_decision is not None:
+            elif mode == "new" and (jobs.get("new") or jobs.get("override")):
+                plan.append((aid, meta, "coalesced", jobs.get("new") or jobs.get("override"), None))
+            elif mode == "stock" and jobs.get("stock"):
+                plan.append((aid, meta, "coalesced", jobs["stock"], None))
+            elif mode == "new" and last_decision is not None and last_reason not in FAILURE_REASONS:
+                # Reuse content verdicts only; a failed fetch or judgment is tried again.
                 plan.append((aid, meta, "reused", None, last_decision))
             elif mode == "stock" and stock_judged is not None:
                 plan.append((aid, meta, "skipped", None, last_decision))
