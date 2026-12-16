@@ -38,7 +38,6 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"gleaner.checker" = ["schema.sql"]
 "gleaner.fetcher.instances" = ["*.yaml", "*.yml"]
 "gleaner.service.bilibili.workers" = ["package.json", "*.js"]
 "gleaner.service.bilibili.workers.shared" = ["routes.json", "*.js"]

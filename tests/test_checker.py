@@ -195,11 +195,18 @@ class RequestValidationTest(unittest.TestCase):
                 normalize_request(body)
 
 
+def schema_sql(schema: str) -> str:
+    """The checker DDL, with the schema name swapped for a test schema."""
+    body = (Path(__file__).resolve().parents[1] / "gleaner" / "checker" / "schema.sql").read_text("utf-8")
+    line = "SET LOCAL search_path TO tdd_gleaner;"
+    assert body.count(line) == 1
+    return body.replace(line, f"CREATE SCHEMA {schema};\nSET LOCAL search_path TO {schema};")
+
+
 @unittest.skipUnless(TEST_DSN and HAVE_PSYCOPG, "set GLEANER_CHECKER_TEST_DSN to a disposable PostgreSQL database")
 class DatabaseTest(unittest.TestCase):
     def setUp(self):
         import psycopg
-        from gleaner.checker.cli import schema_sql
         from gleaner.checker.runtime import Runtime
 
         suffix = uuid.uuid4().hex[:8]

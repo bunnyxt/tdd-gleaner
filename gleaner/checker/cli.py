@@ -1,4 +1,4 @@
-"""Command line for the checker: start the service, try one video, print DDL."""
+"""Command line for the checker: start the service, or try one video."""
 
 import argparse
 import json
@@ -7,20 +7,12 @@ import os
 import signal
 import sys
 import threading
-from importlib.resources import files
 from pathlib import Path
 
 from ..util import parse_aid
 from .config import ConfigError, load
 
 KEY_ENV = "TYPESAFE_API_KEY"
-
-
-def schema_sql(schema: str) -> str:
-    """The checker DDL as one transaction, for an operator to review and run."""
-    ident = '"' + schema.replace('"', '""') + '"'
-    body = files(__package__).joinpath("schema.sql").read_text("utf-8")
-    return (f"BEGIN;\nCREATE SCHEMA {ident};\nSET LOCAL search_path TO {ident};\n\n{body}\nCOMMIT;\n")
 
 
 def api_key(config) -> str:
@@ -45,8 +37,6 @@ def parser(prog):
     start.add_argument("--log-level", default="INFO")
     shadow = commands.add_parser("shadow", help="fetch and judge one video; print the result; change nothing")
     shadow.add_argument("aid")
-    schema = commands.add_parser("schema", help="print the schema DDL for review; does not connect")
-    schema.add_argument("--schema", help="schema name (default from the configuration, else tdd_gleaner)")
     return cli
 
 
@@ -110,15 +100,6 @@ def cmd_start(args) -> int:
 def main(argv, prog="tdd-gl") -> int:
     args = parser(prog).parse_args(argv)
     try:
-        if args.command == "schema":
-            name = args.schema
-            if not name:
-                try:
-                    name = load(args.config).schema
-                except ConfigError:
-                    name = "tdd_gleaner"
-            sys.stdout.write(schema_sql(name))
-            return 0
         if args.command == "shadow":
             return cmd_shadow(args)
         return cmd_start(args)

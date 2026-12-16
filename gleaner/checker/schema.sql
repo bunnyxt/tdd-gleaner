@@ -1,10 +1,16 @@
--- Checker schema. Rendered by `tdd-gl checker schema`, which quotes the schema
--- name, sets search_path and wraps everything in one transaction.
+-- Checker schema. Run once, as the role that owns the schema, after a
+-- superuser has created the schema for that role:
+--
+--   CREATE SCHEMA tdd_gleaner AUTHORIZATION <checker role>;
+--   psql -v ON_ERROR_STOP=1 -f gleaner/checker/schema.sql
 --
 -- Archive tables are append-only: request, request_item, override_event,
 -- snapshot, judgment, checker, policy, decision, emission.
 -- Mutable working tables: job (queue), emission_queue (outbox), video_state
 -- (current state; can be rebuilt from decision and override_event).
+
+BEGIN;
+SET LOCAL search_path TO tdd_gleaner;
 
 CREATE TABLE checker (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -157,3 +163,5 @@ CREATE TABLE video_state (
     stock_judged_at timestamptz,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+COMMIT;

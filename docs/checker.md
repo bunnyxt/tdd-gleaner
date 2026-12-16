@@ -14,7 +14,6 @@ Install the optional dependencies with `python -m pip install '.[checker]'`.
 |---|---|
 | `tdd-gl checker start` | Runs the HTTP API, the workers and the emitter in one process. This is the only command that changes anything. |
 | `tdd-gl checker shadow <aid>` | Fetches and judges one video in the foreground and prints the model input, the two probabilities and each policy's verdict. Writes nothing. Use it to inspect a video. |
-| `tdd-gl checker schema` | Prints the schema DDL as one transaction for review. Does not connect. |
 
 `start` accepts `--no-emit` to record decisions without writing messages, and
 `--log-level`. Threads and the listen address come from the configuration.
@@ -170,8 +169,10 @@ version control. Relative paths are resolved from the file's directory.
 
 ## Database
 
-`tdd-gl checker schema` prints the DDL. Review it, then run it as the schema
-owner. Archive tables only receive inserts: `request`, `request_item`,
+Create the schema once. A superuser runs
+`CREATE SCHEMA tdd_gleaner AUTHORIZATION <checker role>`; then, as that role,
+`psql -v ON_ERROR_STOP=1 -f gleaner/checker/schema.sql`. The file is one
+transaction. Archive tables only receive inserts: `request`, `request_item`,
 `override_event`, `snapshot`, `judgment`, `checker`, `policy`, `decision`
 and `emission`. `job`, `emission_queue` and
 `video_state` are working tables. `video_state` can be rebuilt from the
