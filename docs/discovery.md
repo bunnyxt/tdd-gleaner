@@ -68,11 +68,31 @@ tdd-gl fetcher list
 tdd-gl fetcher run recent-keyword_example-song
 ```
 
-`list` and `validate` show the runner ID and its fetcher IDs.
-Validation and scheduler startup reject duplicate MIDs across enabled groups.
-Validate roster changes before applying them. Each child reads only its own
-file. `run` accepts an enabled runner ID and uses the same per-fetcher export
-state as a scheduled run. It performs real requests.
+`list` and `validate` show the runner ID and its fetcher IDs. Each child reads
+only its own file. `run` accepts an enabled runner ID and uses the same
+per-fetcher export state as a scheduled run. It performs real requests.
+
+### Registry uniqueness
+
+The **Fetcher uniqueness** CI check loads the entire bundled registry on
+every pull request, including disabled definitions. It checks runner IDs
+across both file extensions and fetcher IDs after expanding uploader groups.
+For example, `"0012"` and `12` identify the same uploader. Each exact search
+keyword can appear only once, even under different names or schedules.
+Keep all ranking issues in a single evocalrank definition. Duplicate YAML
+keys fail validation before they can overwrite another entry.
+
+To check the bundled files locally, run this from the repository root
+with the fetcher dependencies installed. The empty runtime prevents private
+definitions from replacing the bundled registry.
+
+```sh
+python -m gleaner fetcher --root "$(mktemp -d)" validate
+```
+
+Private registries still allow keyword experiments with different IDs
+and require disjoint MID lists across enabled groups. Validate the entire
+registry before changing a running scheduler's roster.
 
 ## Foreground scheduler
 

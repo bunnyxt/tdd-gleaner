@@ -13,6 +13,7 @@ from .templates.recent_uploader import RecentUploader
 TEMPLATES = {"recent-keyword": RecentKeyword, "recent-uploader": RecentUploader, "evocalrank": Evocalrank}
 RUNNER_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SUFFIXES = (".yaml", ".yml")
+BUNDLED = Path(__file__).with_name("instances")
 
 
 @dataclass(frozen=True)
@@ -72,12 +73,21 @@ def read_instance(path: Path) -> Runner:
     import yaml
     from croniter import croniter
 
+    class ConfigLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            # A repeated key would silently replace an earlier declaration.
+            if len(mapping) != len(node.value):
+                raise ValueError(f"duplicate YAML key in {path.name} "
+                                 f"(mapping at line {node.start_mark.line + 1})")
+            return mapping
+
     if path.is_symlink() or not RUNNER_ID.fullmatch(path.stem):
         raise ValueError(f"{path.name}: expected a regular config with a lowercase instance ID "
                          "of 1-64 characters")
     data = path.read_bytes()
     try:
-        config = yaml.safe_load(data)
+        config = yaml.load(data, Loader=ConfigLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid YAML in {path.name}") from exc
     allowed = {"template", "enabled", "schedule", "params", "timeout_seconds"}
@@ -100,8 +110,19 @@ def read_instance(path: Path) -> Runner:
         raise ValueError(f"{path.name}: timeout_seconds must be a positive integer")
     runner = Runner(path.stem, template, enabled, schedule, config.get("params"), sha256_bytes(data),
                     config.get("timeout_seconds"))
-    runner.build()
+    try:
+        runner.build()
+    except ValueError as exc:
+        raise ValueError(f"{path.name}: {exc}") from exc
     return runner
+
+
+def _claim(owners, kind, value, path):
+    key = kind, value
+    if key in owners:
+        label = f"{kind} {value}" if kind.endswith(" ID") else kind
+        raise ValueError(f"duplicate {label} in {owners[key]} and {path.name}")
+    owners[key] = path.name
 
 
 def instances(root: Path, name=None) -> dict:
@@ -110,7 +131,7 @@ def instances(root: Path, name=None) -> dict:
     try:
         folder.lstat()
     except FileNotFoundError:
-        folder = Path(__file__).with_name("instances")
+        folder = BUNDLED
     if name is None:
         paths = sorted(folder.iterdir())
     else:
@@ -123,16 +144,18 @@ def instances(root: Path, name=None) -> dict:
     for path in paths:
         if path.suffix not in SUFFIXES:
             continue
-        if path.stem in result:
-            raise ValueError(f"duplicate runner ID: {path.stem}")
+        _claim(owners, "runner ID", path.stem, path)
         runner = read_instance(path)
         result[runner.name] = runner
-        if name is None and runner.enabled and runner.template == "recent-uploader":
+        # The shared registry reserves every source, including disabled entries.
+        # Private experiments can still compare multiple schedules for a query.
+        if name is None and (folder == BUNDLED or (runner.enabled and runner.template == "recent-uploader")):
             for fetcher in runner.fetchers:
-                previous = owners.setdefault(fetcher.fetcher_id, runner.name)
-                if previous != runner.name:
-                    raise ValueError(f"duplicate enabled uploader {fetcher.fetcher_id} "
-                                     f"in {previous} and {runner.name}")
+                _claim(owners, "fetcher ID", fetcher.fetcher_id, path)
+                if fetcher.template == "recent-keyword":
+                    _claim(owners, "keyword", fetcher.params["keyword"], path)
+                elif fetcher.template == "evocalrank":
+                    _claim(owners, "evocalrank", None, path)
     if not result:
         raise ValueError(f"no matching fetcher config in {folder}")
     return result

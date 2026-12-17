@@ -110,6 +110,44 @@ class RegistryTest(unittest.TestCase):
         data = dict(template="recent-uploader", params=dict(mids=mids), enabled=enabled, schedule=SCHEDULE)
         (self.folder / f"{name}.yaml").write_text(json.dumps(data))
 
+    def validate_bundled(self):
+        with patch("gleaner.fetcher.config.BUNDLED", self.folder):
+            return execute(self.root / "empty", self.cli.parse_args(["validate"]))
+
+    def test_bundled_registry_reserves_expanded_ids_even_when_disabled(self):
+        self.group("alpha", [12, 34])
+        self.group("beta", ["0012"], enabled=False)
+        with self.assertRaisesRegex(ValueError, r"recent-uploader_12.*alpha\.yaml.*beta\.yaml"):
+            self.validate_bundled()
+        self.group("beta", [56], enabled=False)
+        self.assertEqual([row["fetcher_ids"] for row in self.validate_bundled()],
+                         [["recent-uploader_12", "recent-uploader_34"], ["recent-uploader_56"]])
+
+    def test_bundled_keyword_cannot_be_registered_again_under_another_id(self):
+        config = dict(template="recent-keyword", params=KEYWORD, schedule=SCHEDULE)
+        (self.folder / "alpha.yaml").write_text(json.dumps(config))
+        config.update(schedule="0 * * * *", params=dict(KEYWORD, lookback_hours=[24]))
+        (self.folder / "beta.yml").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, r"duplicate keyword.*alpha\.yaml.*beta\.yml"):
+            self.validate_bundled()
+
+    def test_bundled_ranking_is_one_fetcher_across_issues(self):
+        config = dict(template="evocalrank", params={"issues": [1, 2]}, schedule=SCHEDULE)
+        (self.folder / "alpha.yaml").write_text(json.dumps(config))
+        self.assertEqual(self.validate_bundled()[0]["fetcher_ids"], ["alpha"])
+        config.update(params={"issues": [3]}, enabled=False)
+        (self.folder / "beta.yml").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, r"duplicate evocalrank.*alpha\.yaml.*beta\.yml"):
+            self.validate_bundled()
+
+    def test_duplicate_yaml_keys_cannot_hide_an_earlier_declaration(self):
+        path = self.folder / "alpha.yaml"
+        for params in ("params: {mids: [1]}\nparams: {mids: [2]}", "params:\n  mids: [1]\n  mids: [2]"):
+            with self.subTest(params=params):
+                path.write_text(f'template: recent-uploader\nschedule: "{SCHEDULE}"\n{params}\n')
+                with self.assertRaisesRegex(ValueError, r"duplicate YAML key.*alpha\.yaml"):
+                    self.validate_bundled()
+
     def test_only_enabled_runners_must_have_disjoint_uploader_lists(self):
         self.group("alpha", [12, 34])
         self.group("beta", ["0012"], enabled=False)
