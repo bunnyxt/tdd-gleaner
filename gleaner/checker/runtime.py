@@ -40,7 +40,9 @@ RATE_WINDOW = 100
 RATE_PAUSE_RATIO = 0.8
 # Total time to stop: within systemd's default TimeoutStopSec (90 s) and the
 # unit's 60 s, leaving room to release jobs and close connections.
-SHUTDOWN_GRACE_SECONDS = 30.0
+SHUTDOWN_GRACE_SECONDS = 30.0  # workers finish the job in hand
+RELEASE_SECONDS = 5.0  # then unfinished jobs go back to the queue
+POOL_CLOSE_SECONDS = 5.0
 RATE_ENDPOINTS = ("video_view", "video_tags")
 
 
@@ -153,7 +155,9 @@ class Runtime:
         self.stop = threading.Event()
         self.threads_started = []
         self.active_lock = threading.Lock()
-        self.active: Dict[int, "store.Claim"] = {}  # job id -> claim held by a worker right now
+        # Claims held by workers right now, by claim token: after a lease expires,
+        # two workers can hold the same job under different tokens.
+        self.active: Dict[str, "store.Claim"] = {}
 
     # -- workers --------------------------------------------------------
 
@@ -164,12 +168,12 @@ class Runtime:
         if claim is None:
             return False
         with self.active_lock:
-            self.active[claim.job_id] = claim
+            self.active[claim.token] = claim
         try:
             return self._process(claim, service, log)
         finally:
             with self.active_lock:
-                self.active.pop(claim.job_id, None)
+                self.active.pop(claim.token, None)
 
     def _process(self, claim, service, log) -> bool:
         snapshot = fetch_snapshot(service, log, claim.aid, on_call=self.guards.fetch_call)
@@ -258,13 +262,15 @@ class Runtime:
             thread.start()
             self.threads_started.append(thread)
 
-    def shutdown(self, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
-        """Stop within ``grace`` seconds in all.
+    def shutdown(self, grace: float = SHUTDOWN_GRACE_SECONDS, release_s: float = RELEASE_SECONDS) -> None:
+        """Stop in at most about ``grace + release_s + POOL_CLOSE_SECONDS``.
 
         Workers finish the job in hand if they can. A call to Bilibili or the
         model cannot be interrupted, so jobs still in hand at the deadline are
-        put back without using a try; the next process takes them at once. If a
-        worker finishes one later anyway, its result is archived but not used.
+        put back without using a try, in one bounded statement; the next process
+        takes them at once. If that fails or times out, their leases bring them
+        back later. A worker still in a call is abandoned with the process and
+        its result is dropped.
         """
         self.stop.set()
         deadline = time.monotonic() + grace
@@ -273,14 +279,16 @@ class Runtime:
         with self.active_lock:
             unfinished = list(self.active.values())
         if unfinished:
+            deadline = time.monotonic() + release_s
             try:
-                with self.pool.connection(timeout=5) as conn:
-                    for claim in unfinished:
-                        store.release(conn, claim, 0)
-                LOG.info("released %d unfinished jobs", len(unfinished))
-            except Exception:
-                LOG.exception("could not release %d unfinished jobs; their leases will expire", len(unfinished))
+                with self.pool.connection(timeout=release_s) as conn:
+                    left_ms = max(100, int((deadline - time.monotonic()) * 1000))
+                    released = store.release_unfinished(conn, unfinished, left_ms)
+                LOG.info("released %d of %d unfinished jobs", released, len(unfinished))
+            except Exception as exc:
+                LOG.warning("could not release %d unfinished jobs (%s); their leases will expire",
+                            len(unfinished), exc)
         close = getattr(self.transport, "close", None)
         if close:
             close()  # kept model connections
-        self.pool.close()
+        self.pool.close(timeout=POOL_CLOSE_SECONDS)
