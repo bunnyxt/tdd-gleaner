@@ -42,6 +42,7 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:00:00+08:00")
         self.assertEqual(rows[-1]["scheduled_at"], "2030-01-30T08:00:00+08:00")
         self.assertEqual(warnings, 4)
+        self.assertIn("| Registered instances | 2 | 4 |", summary)
         self.assertIn("| Enabled instances | 2 | 3 |", summary)
         self.assertIn("| Planned starts | 60 | 64 |", summary)
         self.assertIn("| Peak starts in one second | 2 | 3 |", summary)

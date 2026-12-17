@@ -104,7 +104,14 @@ python -m gleaner fetcher validate
 The **Fetcher registry** workflow compares the base and proposed definitions
 over the same upcoming 30 days in `Asia/Shanghai`. It applies the proposed
 configuration loader and scheduler calculations to both sets of files.
-Only enabled bundled instances contribute planned starts.
+The registered count includes disabled instances. Only enabled bundled
+instances contribute planned starts.
+
+On same-repository pull requests, GitHub Actions updates one **Fetcher
+schedule preview** comment with the comparison, commit and download link.
+If the registry check fails, the comment links to the failed run instead of
+showing the previous schedule. Fork and Dependabot pull requests can use
+the workflow summary and artifact without granting comment access.
 
 Two or more instances due in the same second count as an overlap. New or
 larger overlaps produce a warning. Review the peak and affected IDs before

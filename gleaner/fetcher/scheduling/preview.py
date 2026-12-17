@@ -26,7 +26,8 @@ def _load(queue, side, folder, start, end):
 
     crons = defaultdict(list)
     enabled = 0
-    for instance in load_registry(folder, allow_empty=True).values():
+    registry = load_registry(folder, allow_empty=True)
+    for instance in registry.values():
         if not instance.enabled:
             continue
         enabled += 1
@@ -37,7 +38,7 @@ def _load(queue, side, folder, start, end):
             add(instance.schedule, [instance.instance_id], period)
     for expression, ids in crons.items():
         add(expression, ids)
-    return Counter(enabled=enabled)
+    return Counter(registered=len(registry), enabled=enabled)
 
 
 def _slots(queue, end):
@@ -106,7 +107,8 @@ def preview(base, proposed, output, start):
     lines = ["## Fetcher schedule preview", "",
              f"30 days in {DEFAULT_ZONE} from {stamp(start)} up to {stamp(end)} (exclusive).", "",
              "| Metric | Base | PR |", "| --- | ---: | ---: |"]
-    metrics = {"enabled": "Enabled instances", "total": "Planned starts",
+    metrics = {"registered": "Registered instances", "enabled": "Enabled instances",
+               "total": "Planned starts",
                "peak": "Peak starts in one second", "overlaps": "Slots with overlaps"}
     for field, metric in metrics.items():
         lines.append(f"| {metric} | {stats[0][field]} | {stats[1][field]} |")
