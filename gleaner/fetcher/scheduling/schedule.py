@@ -53,13 +53,13 @@ def parse_schedule(value) -> str:
     return value
 
 
-def ticks(expression, zone, after, fetcher_id=None):
+def ticks(expression, zone, after, instance_id=None):
     """Yield scheduled Unix seconds strictly after the given time."""
     period = interval_seconds(expression)
     if period is not None:
-        if not fetcher_id:
-            raise ValueError("interval schedules require a fetcher ID")
-        digest = hashlib.sha256(fetcher_id.encode("utf-8")).digest()
+        if not instance_id:
+            raise ValueError("interval schedules require an instance ID")
+        digest = hashlib.sha256(instance_id.encode("utf-8")).digest()
         offset = int.from_bytes(digest[:8], "big") % period
         due = after + period - (after - offset) % period
         while True:
@@ -93,7 +93,7 @@ def missed_slots(history, now):
         last = row["last_slot"]
         end = min(now, row["ends_at"] or now)
         if last is not None and last < end:
-            for due in ticks(row["expression"], row["timezone"], last, row["fetcher_id"]):
+            for due in ticks(row["expression"], row["timezone"], last, row["instance_id"]):
                 if due >= end:
                     break
-                yield row["fetcher_id"], due
+                yield row["instance_id"], due

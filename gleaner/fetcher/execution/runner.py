@@ -1,4 +1,4 @@
-"""Run one fetcher and publish its candidates as a sealed batch."""
+"""Run one instance and publish its candidates as a sealed batch."""
 
 import json
 import os
@@ -19,7 +19,7 @@ from .state import state
 def write_rows(path, manifest, rows):
     with path.open("w", encoding="utf-8") as stream:
         for aid, origins in rows.items():
-            metadata = dict(fetcher_id=manifest["fetcher_id"],
+            metadata = dict(instance_id=manifest["instance_id"],
                             template=manifest["template"], run_id=manifest["run_id"], origins=origins)
             if manifest["template"] == "recent-uploader":
                 metadata["mid"] = origins[0]["mid"]
@@ -40,7 +40,7 @@ def seal(directory, manifest, candidates, new, raw_hashes=None):
     (directory / "README.md").write_text(
         "# Discovery sample\n\nThe manifest lists each query and raw response. "
         "Candidates retain all observations. The outbox contains only newly exported items "
-        "for this fetcher. No items were submitted. Verify with "
+        "for this instance. No items were submitted. Verify with "
         "`shasum -a 256 -c CHECKSUMS.sha256`.\n", encoding="utf-8")
     write_checksums(directory, raw_hashes)
 
@@ -57,7 +57,7 @@ def preserve_interrupted(root, row):
     """Keep evidence private and unpublished. Never rewrite a sealed batch."""
     date = datetime.fromtimestamp(row["started_at"], timezone.utc).date().isoformat()
     # Legacy batches may have been staged under a group ID.
-    home_id = row["runner_id"] if "runner_id" in row.keys() else row["fetcher_id"]
+    home_id = row["runner_id"] if "runner_id" in row.keys() else row["instance_id"]
     staging = root / "data" / home_id / "runs" / date / ("." + row["run_id"])
     if staging.is_dir() and not (staging / "CHECKSUMS.sha256").exists():
         (staging / "README.md").write_text(
@@ -68,10 +68,10 @@ def preserve_interrupted(root, row):
 
 def recover_interrupted(history, row):
     """Only an unlocked instance can be marked interrupted after restart."""
-    home = history.root / "data" / row["fetcher_id"]
+    home = history.root / "data" / row["instance_id"]
     try:
         with instance_lock(home):
-            history.record_outcome(row["fetcher_id"], row["scheduled_at"], int(time.time()),
+            history.record_outcome(row["instance_id"], row["scheduled_at"], int(time.time()),
                                    "failed", "interrupted before scheduler restart")
             preserve_interrupted(history.root, row)
     except AlreadyRunning:
@@ -91,8 +91,8 @@ def counts(attempts):
                 failed_attempts=sum(a["sent"] and a["outcome"] != "ok" for a in attempts))
 
 
-def collect(fetcher, manifest, staging, transport, config, sleep, db, deadline):
-    if fetcher.template == "evocalrank":
+def collect(instance, manifest, staging, transport, config, sleep, db, deadline):
+    if instance.template == "evocalrank":
         client_type = EvocalrankService
         if config is None:
             config = {}
@@ -104,7 +104,7 @@ def collect(fetcher, manifest, staging, transport, config, sleep, db, deadline):
             raise ValueError("set GLEANER_BILIBILI_CONFIG to a private service configuration file")
     pages = Pages(staging, config, client_type=client_type, transport=transport, sleep=sleep, deadline=deadline)
     manifest["attempts"] = pages.attempts
-    template = fetcher.build()
+    template = instance.build()
     with db:
         template.initialize(db)
     try:
@@ -112,16 +112,16 @@ def collect(fetcher, manifest, staging, transport, config, sleep, db, deadline):
         if "window" in manifest:
             bounds = manifest["window"]
             hits, windows = template.fetch(bounds["end"], pages, start=bounds["start"])
-        elif fetcher.template == "evocalrank":
+        elif instance.template == "evocalrank":
             hits, windows = template.fetch(end, pages)
         else:
             hits, windows = template.fetch(end, pages, interval_seconds=manifest["interval_seconds"])
     finally:
         for attempt in pages.attempts:
-            attempt["fetcher_id"] = fetcher.fetcher_id
+            attempt["instance_id"] = instance.instance_id
         manifest.update(counts(pages.attempts))
     for window in windows:
-        window["fetcher_id"] = fetcher.fetcher_id
+        window["instance_id"] = instance.instance_id
     manifest.update(windows=windows, status=outcome(windows))
     if manifest["status"] != "complete":
         errors = [error for attempt in pages.attempts for error in attempt["errors"]]
@@ -152,15 +152,15 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
     if run_id is None:
         started = int(time.time())
         run_id = uuid.uuid4().hex
-        history.start(instance.fetcher_id, run_id, started, scheduled)
+        history.start(instance.instance_id, run_id, started, scheduled)
     else:
         reserved = history.show(uuid.UUID(run_id).hex)
         if (scheduled is None or reserved["status"] != "running" or reserved["run_id"] != run_id
-                or reserved["scheduled_at"] != scheduled or reserved["fetcher_id"] != instance.fetcher_id):
+                or reserved["scheduled_at"] != scheduled or reserved["instance_id"] != instance.instance_id):
             raise ValueError("invalid scheduler reservation")
         started = reserved["started_at"]
-    owner = dict(fetcher_id=instance.fetcher_id, template=instance.template)
-    home = history.root / "data" / instance.fetcher_id
+    owner = dict(instance_id=instance.instance_id, template=instance.template)
+    home = history.root / "data" / instance.instance_id
     date = datetime.fromtimestamp(started, timezone.utc).date().isoformat()
     directory = home / "runs" / date / run_id
     staging = directory.with_name("." + run_id)

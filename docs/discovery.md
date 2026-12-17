@@ -1,31 +1,34 @@
 # Candidate discovery
 
-Use `tdd-gl fetcher` to discover candidate videos and write private files.
-Discovery leaves classification and inclusion decisions to the checker.
-Delivery to the checker is still pending.
+**Fetcher** is the candidate discovery subsystem. Use `tdd-gl fetcher` to
+register instances, schedule runs and inspect their output. Fetcher writes
+private files. Delivery to Checker for classification is still pending.
 
-- A **fetcher** owns one keyword, one uploader MID or the entire evocalrank
-  feed. Its `fetcher_id` identifies its schedule, export history and observations.
-- The **scheduler** computes planned times (slots), limits concurrency and
-  supervises children. A manual invocation can also start a run.
-- A **run** executes one fetcher once. Its `run_id` covers all windows,
-  pages, retries and issues in that invocation.
-- The **runner** is the internal code that executes a run and publishes files.
-  It has no ID, configuration or schedule of its own.
+- A **template** implements a discovery method such as `recent-keyword`.
+- An **instance** binds a template to one keyword, one uploader MID or the
+  entire evocalrank feed. Its stable `instance_id` identifies its schedule,
+  export history and observations.
+- The **scheduler** computes each instance's planned times, limits
+  concurrency and supervises child processes.
+- A **slot** is one planned time for one instance. A skipped slot has no run.
+- A **run** executes one instance once. Its `run_id` covers all windows,
+  pages, retries and issues in that invocation. A manual run has no slot.
+- The **runner** executes a run and publishes files. It has no ID,
+  configuration or schedule of its own.
 
 ## Source layout
 
 In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
-`config.py` expands the registry into individual fetchers.
+`config.py` expands the registry into individual instances.
 
 | Directory | Responsibility |
 | --- | --- |
-| `instances/` | YAML files declaring one or more fetchers each. |
+| `instances/` | YAML files declaring one or more instances each. |
 | `templates/` | Source-specific discovery, listing checks and local deduplication. |
-| `execution/` | Execute a fetcher, attach provenance, lock state and publish files. |
+| `execution/` | Execute an instance, attach provenance, lock state and publish files. |
 | `scheduling/` | Plan and preview slots, supervise children and index runs. |
 
-## Register fetchers
+## Register instances
 
 Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
 `GLEANER_FETCHER_ROOT` to a private runtime outside version control.
@@ -34,9 +37,9 @@ The synthetic examples are disabled. To use a private registry, create
 `fetchers/` in the runtime. This directory replaces the entire bundled
 registry, even when empty.
 
-One file can give several fetchers the same schedule and template settings.
+One file can give several instances the same schedule and template settings.
 For example, this file creates `recent-keyword_example-song` and
-`recent-keyword_another-song`. Each fetcher queries both lookback windows.
+`recent-keyword_another-song`. Each instance queries both lookback windows.
 
 ```yaml
 template: recent-keyword
@@ -50,7 +53,7 @@ params:
   lookback_hours: [24, 1]
 ```
 
-| Declaration | Fetcher ID |
+| Declaration | Instance ID |
 | --- | --- |
 | `params.keywords` mapping | `recent-keyword_<key>` for each kebab-case key |
 | `params.mids` list or a single `params.mid` | `recent-uploader_<decimal-mid>` for each MID |
@@ -66,9 +69,9 @@ Moving batch entries between files or reordering them preserves their IDs
 and state. Keep a filename-based ID stable when changing its schedule.
 To run one entry more often, move it to another file and change the schedule.
 
-Keyword and uploader fetchers require a private [Bilibili service file](services.md).
+Keyword and uploader instances require a private [Bilibili service file](services.md).
 Point `GLEANER_BILIBILI_CONFIG` to its path. Keep worker addresses, user agents
-and retry settings out of the instance YAML. The ranking fetcher reads
+and retry settings out of the instance YAML. The ranking instance reads
 issues directly. Configuration checks and history queries work offline.
 
 ```sh
@@ -77,15 +80,16 @@ tdd-gl fetcher list
 tdd-gl fetcher run recent-keyword_example-song
 ```
 
-`list` shows each fetcher, its source file and the next planned time after
-the query, ignoring capacity. Disabled fetchers have no next time.
-`validate [fetcher_id]` checks the whole registry before selecting any ID.
-`run` takes one enabled fetcher ID, makes real requests and uses the same
+`list` shows each `instance_id`, its YAML filename (`config_file`) and the
+next planned time after the query, ignoring capacity. Disabled instances
+have no next time.
+`validate [instance_id]` checks the whole registry before selecting any ID.
+`run` takes one enabled instance ID, makes real requests and uses the same
 export state as the scheduler.
 
 ### Registry uniqueness
 
-The **Fetcher uniqueness** check validates the entire bundled registry on
+The **Instance uniqueness** check validates the entire bundled registry on
 every pull request. Disabled entries reserve their IDs too. IDs must be
 unique after expansion. For example, `"0012"` and `12` identify the same
 uploader. Duplicate YAML keys are rejected. Keep all ranking issues in a
@@ -104,9 +108,9 @@ python -m gleaner fetcher --root "$(mktemp -d)" validate
 The **Fetcher registry** workflow compares the base and proposed definitions
 over the same upcoming 30 days in `Asia/Shanghai`. It applies the proposed
 configuration loader and scheduler calculations to both sets of files.
-Only enabled bundled fetchers contribute planned starts.
+Only enabled bundled instances contribute planned starts.
 
-Two or more fetchers due in the same second count as an overlap. New or
+Two or more instances due in the same second count as an overlap. New or
 larger overlaps produce a warning. Review the peak and affected IDs before
 adding more fixed-time schedules. Actual concurrency and request rates
 depend on the work each run performs.
@@ -114,7 +118,7 @@ depend on the work each run performs.
 The `fetcher-schedule` artifact contains `summary.md` and `schedule.csv`
 for 14 days. Filter the CSV by `overlap` to see new, increased, changed,
 unchanged, reduced or resolved overlaps. Rows include the scheduled time,
-counts and fetcher IDs for both revisions.
+counts and instance IDs for both revisions.
 
 ## Foreground scheduler
 
@@ -129,7 +133,7 @@ Choose one schedule per declaration.
 - `schedule: {interval: 30d}` sets a fixed duration in seconds (`s`),
   minutes (`m`), hours (`h`) or 24-hour days (`d`). Starts are spread across
   each period to the second. The offset from the Unix epoch is the first
-  eight bytes of SHA-256 of the UTF-8 fetcher ID, interpreted as an unsigned
+  eight bytes of SHA-256 of the UTF-8 instance ID, interpreted as an unsigned
   big-endian integer, modulo the period in seconds. A restart, a manual run
   or a late finish leaves the phase unchanged.
 - `schedule: {cron: "0 8 * * *"}` sets a calendar time in the scheduler's
@@ -137,16 +141,27 @@ Choose one schedule per declaration.
   `schedule: "*/10 * * * *"` still work. Cron times stay aligned with the
   expression. Random cron fields are rejected.
 
-Each idle fetcher has one upcoming slot. The scheduler polls about once a
+Each idle instance has one upcoming slot. The scheduler polls about once a
 second and supervises up to ten concurrent runs. At capacity, due slots
 wait in time order until a child exits. A backlog has no expiration time.
 The timeout starts at dispatch. A manual `run` is outside this concurrency
-limit and uses the same per-fetcher lock.
+limit and uses the same per-instance lock.
 
 On restart the scheduler accounts for elapsed slots using the previous
 schedule, then applies the new configuration. It never replays started
-or skipped slots. Back up the stopped runtime before upgrading. The
-first use of the new history index adds a column to `slots` in place.
+or skipped slots.
+
+### Upgrading an existing runtime
+
+Stop the old scheduler and back up the entire runtime before upgrading.
+The first command that opens the history index renames `fetcher_id` columns
+to `instance_id` and adds the slot decision column if needed. This requires
+SQLite 3.25 or later. Restore the backup before rolling back to an older
+writer. The ID values, schedule offsets and export keys stay the same.
+Sealed files keep their original fields. When reading old candidate files
+directly, look for `metadata.fetcher_id` if `metadata.instance_id` is absent.
+
+### Cadence and configuration changes
 
 Rolling keyword and uploader runs record the planned cadence as
 `interval_seconds`. This is the fixed duration or the time between the
@@ -189,7 +204,7 @@ Each rolling run queries every configured WBI lookback with the same end
 time, even when a longer search returns zero results. It filters publication
 times locally and combines hits by aid, keeping all matching origins.
 
-The first page often suffices. When more pages are available, the fetcher
+The first page often suffices. When more pages are available, the instance
 continues until an ordered page crosses `pagination_cutoff`, the later of
 the window start and one planned interval before the end. An exact tie
 needs another page because more videos can share that second. Every page
@@ -213,24 +228,23 @@ worker and agent IDs, response hash when available, and outcome. Scheduled
 runs use the planned time as the cutoff. An unsent page has
 `sent: false` and does not count as an HTTP attempt.
 
-Published packages live under `data/<fetcher-id>/runs/<UTC-date>/<run-id>/`.
+Published packages live under `data/<instance-id>/runs/<UTC-date>/<run-id>/`.
 Read all observations from `candidates.jsonl` and new items from `outbox.jsonl`.
-Each line has an integer `aid` and `metadata` with `fetcher_id`, `run_id`,
-`template`, `origins` and, for uploaders, `mid`. Two fetchers can each
+Each line has an integer `aid` and `metadata` with `instance_id`, `run_id`,
+`template`, `origins` and, for uploaders, `mid`. Two instances can each
 export the same aid. The manifest records request and failure counts,
 candidate and local export counts, windows and attempts for this run.
 Hidden staging directories are unpublished. No HTTP delivery is performed.
 
-Keyword and ranking state lives in `data/<fetcher-id>/state.sqlite`.
-Uploader fetchers share `uploader-state.sqlite` under the runtime root.
+Keyword and ranking state lives in `data/<instance-id>/state.sqlite`.
+Uploader instances share `uploader-state.sqlite` under the runtime root.
 Export keys include the queried MID and aid. Changing frequency or moving
 a MID to a different file preserves its export history. The next uploader
 run can publish a committed batch even if its original group was retired.
 If recovery of a shared batch fails, the process logs its path to stderr,
-keeps it pending and continues with the current fetcher. Restore the
+keeps it pending and continues with the current instance. Restore the
 affected files from backup. Recovery retries on the next uploader run.
 
-When upgrading, stop old processes and back up the entire runtime together.
 The first uploader run upgrading from per-group state matches exported
 aids to MIDs using the original outbox files. Keep these files
 available. Missing evidence blocks import to prevent an unintended replay.
@@ -252,19 +266,19 @@ capacity stays `pending` even after its cron minute. A slot missed during
 downtime has status `missing` after reconciliation. Neither state implies
 an empty API response. A manual run leaves the slot unfilled. Skipped slots
 have no run ID or execution timestamps. Older skip records keep their IDs.
-`trace` shows which fetcher saw a video, the run ID and whether it was
+`trace` shows which instance saw a video, the run ID and whether it was
 locally queued. Status counts distinct aids separately from export rows.
 The monitoring index never controls deduplication.
 
 Older batch archives remain readable. Global history counts an old batch
 once. Filtering by MID includes its recorded observations from those batches.
-Only legacy results may include `runner_id`. New runs have one fetcher,
-one set of counts and no nested `fetchers` list.
+Legacy batch details may include `runner_id` and a `fetchers` list.
+New runs identify one instance and report its counts directly.
 
 ## Recent uploads from a list of authors
 
 A file such as `recent-uploader_examples.yaml` can declare two independent
-fetchers with a common cadence.
+instances with a common cadence.
 
 ```yaml
 template: recent-uploader
@@ -284,7 +298,7 @@ the longer of this minimum and two planned intervals, so a daily schedule
 normally checks 48 hours. The window records the actual duration and
 exact start and end times. The default page budget is four per author.
 
-Archive pages can be short or empty anywhere in the list. The fetcher
+Archive pages can be short or empty anywhere in the list. The instance
 follows the reported page size and total through the last page, including
 an empty last page. It can stop earlier when publication times are in
 descending order within and across pages and a post predates the start.
@@ -317,7 +331,7 @@ Use both bounds to backfill a keyword or uploader instance. Times are positive
 Unix seconds with an inclusive start and exclusive end. A manual window
 replaces the configured lookback for this run. It bypasses cadence-based
 pagination and leaves the schedule unchanged. Optional `--pages` overrides the
-per-fetcher page budget only for this manual window. The manifest records
+per-instance page budget only for this manual window. The manifest records
 the effective `params` alongside the original YAML digest.
 
 ```sh
@@ -333,7 +347,7 @@ tdd-gl fetcher run recent-uploader_10001 --start 1700000000 --end 1700003600 --p
   locally. Set `params.pages` (default 4 per author) high enough to reach the
   start. For a page limit, retry with a larger budget. Each run starts
   from page one because uploads can shift the positions between runs.
-- A malformed row leaves a gap. If pagination is valid, the fetcher keeps
+- A malformed row leaves a gap. If pagination is valid, the instance keeps
   reading later pages. Interrupting a manual fetch preserves the responses
   already received in a hidden directory. Retry the window to publish them.
 - The same instance can retry a window. Earlier exports stay deduplicated.
@@ -357,7 +371,7 @@ params:
 
 The expected issue advances every Sunday at 08:00 in UTC+8. Scheduled runs
 use their planned time and manual runs use their start time, regardless of
-the host time zone. The fetcher checks the expected issue first and then
+the host time zone. The instance checks the expected issue first and then
 the previous one to cover a late release across a week boundary. Each
 attempted window records `expected_issue` alongside the requested `issue`.
 

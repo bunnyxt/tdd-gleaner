@@ -1,4 +1,4 @@
-"""Expand YAML declarations into independently addressable fetchers."""
+"""Expand YAML declarations into independently addressable instances."""
 
 import json
 import re
@@ -21,24 +21,26 @@ BUNDLED = Path(__file__).with_name("instances")
 
 
 @dataclass(frozen=True)
-class Fetcher:
-    fetcher_id: str
+class Instance:
+    """One registered keyword, uploader or ranking feed with its own schedule."""
+
+    instance_id: str
     template: str
     enabled: bool
     schedule: str
     params: dict
     digest: str
     timeout_seconds: Optional[int] = None
-    source: Optional[str] = None
+    config_file: Optional[str] = None
 
     def __post_init__(self):
-        if not IDENTIFIER.fullmatch(self.fetcher_id):
-            raise ValueError("expected a lowercase fetcher ID of 1-64 characters")
-        prefix, separator, suffix = self.fetcher_id.partition("_")
+        if not IDENTIFIER.fullmatch(self.instance_id):
+            raise ValueError("expected a lowercase instance ID of 1-64 characters")
+        prefix, separator, suffix = self.instance_id.partition("_")
         if separator and (prefix != self.template or not SUFFIX.fullmatch(suffix)):
-            raise ValueError("expected fetcher ID <template>_<kebab-case-description>")
+            raise ValueError("expected instance ID <template>_<kebab-case-description>")
         if self.template == "recent-uploader":
-            if self.fetcher_id != f"recent-uploader_{parse_mid(self.params.get('mid'))}":
+            if self.instance_id != f"recent-uploader_{parse_mid(self.params.get('mid'))}":
                 raise ValueError("uploader ID must match its canonical MID")
         if self.timeout_seconds is None:
             object.__setattr__(self, "timeout_seconds", TEMPLATES[self.template].default_timeout_seconds)
@@ -55,7 +57,7 @@ class Fetcher:
         return TEMPLATES[self.template](self.params)
 
 
-def _sources(template, params, stem):
+def _entries(template, params, stem):
     if not isinstance(params, dict):
         raise ValueError("expected a parameter mapping")
     if template == "recent-uploader":
@@ -118,11 +120,11 @@ def _definition(path, data):
     if "timeout_seconds" in config and config["timeout_seconds"] is None:
         raise ValueError("timeout_seconds must be a positive integer")
     digest = sha256_bytes(data)
-    for name, params in _sources(template, config.get("params"), path.stem):
-        fetcher = Fetcher(name, template, enabled, schedule, params, digest,
-                          config.get("timeout_seconds"), path.name)
-        fetcher.build()
-        yield fetcher
+    for name, params in _entries(template, config.get("params"), path.stem):
+        instance = Instance(name, template, enabled, schedule, params, digest,
+                            config.get("timeout_seconds"), path.name)
+        instance.build()
+        yield instance
 
 
 def _read(path):
@@ -138,25 +140,25 @@ def load_registry(folder: Path, *, allow_empty=False, private=False) -> dict:
         if path.suffix not in SUFFIXES:
             continue
         try:
-            for fetcher in _definition(path, _read(path)):
-                key = fetcher.fetcher_id
+            for instance in _definition(path, _read(path)):
+                key = instance.instance_id
                 if key in result:
-                    raise ValueError(f"duplicate fetcher ID {key} in {result[key].source} and {path.name}")
-                result[key] = fetcher
+                    raise ValueError(f"duplicate instance ID {key} in {result[key].config_file} and {path.name}")
+                result[key] = instance
                 # Private registries can run side-by-side keyword experiments.
-                if fetcher.template == "recent-keyword" and not private:
-                    word = fetcher.params["keyword"]
+                if instance.template == "recent-keyword" and not private:
+                    word = instance.params["keyword"]
                     if word in keywords:
                         raise ValueError(f"duplicate keyword in {keywords[word]} and {path.name}")
                     keywords[word] = path.name
-                if fetcher.template == "evocalrank":
+                if instance.template == "evocalrank":
                     if ranking:
                         raise ValueError(f"duplicate evocalrank in {ranking} and {path.name}")
                     ranking = path.name
         except ValueError as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
     if not result and not allow_empty:
-        raise ValueError("no matching fetcher config")
+        raise ValueError("no matching instance config")
     return result
 
 
@@ -173,27 +175,27 @@ def registry_folder(root):
 
 def instances(root: Path, name=None) -> dict:
     if name is not None and not IDENTIFIER.fullmatch(name):
-        raise ValueError("invalid fetcher ID")
+        raise ValueError("invalid instance ID")
     folder = registry_folder(root)
     registered = load_registry(folder, private=folder != BUNDLED)
     if name is None:
         return registered
     if name not in registered:
-        raise ValueError(f"no matching fetcher: {name}")
+        raise ValueError(f"no matching instance: {name}")
     return {name: registered[name]}
 
 
-def scheduled_fetcher(root, name, source, snapshot):
+def scheduled_instance(root, name, config_file, snapshot):
     """Use one validated expansion when the file is unchanged, reloading edits."""
-    if Path(source).name != source:
+    if Path(config_file).name != config_file:
         raise ValueError("invalid definition file")
-    path = registry_folder(root) / source
+    path = registry_folder(root) / config_file
     data = _read(path)
     if snapshot:
-        cached = Fetcher(**json.loads(snapshot))
-        if cached.fetcher_id == name and cached.source == source and cached.digest == sha256_bytes(data):
+        cached = Instance(**json.loads(snapshot))
+        if cached.instance_id == name and cached.config_file == config_file and cached.digest == sha256_bytes(data):
             return cached
-    matches = [item for item in _definition(path, data) if item.fetcher_id == name]
+    matches = [item for item in _definition(path, data) if item.instance_id == name]
     if len(matches) != 1:
         raise ValueError(f"restart the scheduler to apply registration changes for {name}")
     return matches[0]

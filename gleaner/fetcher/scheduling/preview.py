@@ -1,4 +1,4 @@
-"""Compare the planned starts of individual fetchers offline for pull requests."""
+"""Compare the planned starts of individual instances offline for pull requests."""
 
 import csv
 import heapq
@@ -14,27 +14,27 @@ from .schedule import DEFAULT_ZONE, interval_seconds, ticks
 
 
 def _load(queue, side, folder, start, end):
-    """Hold one next slot per interval fetcher or distinct cron expression."""
+    """Hold one next slot per interval instance or distinct cron expression."""
     def add(expression, ids, period=None):
         stream = ticks(expression, DEFAULT_ZONE, start - 1, ids[0])
         first = next(stream)
         if first < end:
-            # Avoid retaining an iterator for every monthly fetcher.
+            # Avoid retaining an iterator for every monthly instance.
             if period is not None and first + period >= end:
                 stream = None
             queue.append((first, side, ids, stream))
 
     crons = defaultdict(list)
     enabled = 0
-    for fetcher in load_registry(folder, allow_empty=True).values():
-        if not fetcher.enabled:
+    for instance in load_registry(folder, allow_empty=True).values():
+        if not instance.enabled:
             continue
         enabled += 1
-        period = interval_seconds(fetcher.schedule)
+        period = interval_seconds(instance.schedule)
         if period is None:
-            crons[fetcher.schedule].append(fetcher.fetcher_id)
+            crons[instance.schedule].append(instance.instance_id)
         else:
-            add(fetcher.schedule, [fetcher.fetcher_id], period)
+            add(instance.schedule, [instance.instance_id], period)
     for expression, ids in crons.items():
         add(expression, ids)
     return Counter(enabled=enabled)
@@ -87,7 +87,7 @@ def preview(base, proposed, output, start):
     with (output / "schedule.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["scheduled_at", "base_starts", "pr_starts", "overlap",
-                         "base_fetcher_ids", "pr_fetcher_ids"])
+                         "base_instance_ids", "pr_instance_ids"])
         for due, before, after in _slots(queue, end):
             for counts, ids in zip(stats, (before, after)):
                 counts["total"] += len(ids)
@@ -106,18 +106,18 @@ def preview(base, proposed, output, start):
     lines = ["## Fetcher schedule preview", "",
              f"30 days in {DEFAULT_ZONE} from {stamp(start)} up to {stamp(end)} (exclusive).", "",
              "| Metric | Base | PR |", "| --- | ---: | ---: |"]
-    metrics = {"enabled": "Enabled fetchers", "total": "Planned starts",
+    metrics = {"enabled": "Enabled instances", "total": "Planned starts",
                "peak": "Peak starts in one second", "overlaps": "Slots with overlaps"}
     for field, metric in metrics.items():
         lines.append(f"| {metric} | {stats[0][field]} | {stats[1][field]} |")
     warnings = changes["new"] + changes["increased"]
     lines += ["", f"**{changes['new']} new, {changes['increased']} increased, "
               f"{changes['resolved']} resolved overlap slots.**", "",
-              "Each enabled fetcher has its own schedule. Actual starts depend on available capacity "
+              "Each enabled instance has its own schedule. Actual starts depend on available capacity "
               "and the duration of earlier runs."]
     if examples:
         lines += ["", "### Overlap examples", "",
-                  "| First occurrence | Base → PR | Overlap | PR fetchers |", "| --- | ---: | --- | --- |"]
+                  "| First occurrence | Base → PR | Overlap | PR instances |", "| --- | ---: | --- | --- |"]
         for key in sorted(examples, key=example_order):
             flag, a, b, names = key
             due = examples[key]
@@ -125,7 +125,7 @@ def preview(base, proposed, output, start):
             if b > len(names):
                 ids += f" and {b - len(names)} more"
             lines.append(f"| {stamp(due)} | {a} → {b} | {flag} | {ids} |")
-    lines += ["", "See `schedule.csv` for all planned slots and fetcher IDs.", ""]
+    lines += ["", "See `schedule.csv` for all planned slots and instance IDs.", ""]
     (output / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     return warnings
 

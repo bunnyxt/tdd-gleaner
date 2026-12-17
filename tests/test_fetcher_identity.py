@@ -1,4 +1,4 @@
-"""Check logical fetcher identity across scheduling, export and history."""
+"""Check instance identity across scheduling, export and history."""
 
 import json
 import tempfile
@@ -6,34 +6,36 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from gleaner.fetcher.config import Fetcher
+from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from tests.test_evocalrank import ranking
 from tests.test_fetcher_delivery import archive, reply, search
 
 
-class FetcherIdentityTest(unittest.TestCase):
+class InstanceIdentityTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.history = History(self.root)
 
-    def collect(self, fetcher_id, params, replies, due=100000, schedule="* * * * *"):
-        template = fetcher_id.split("_")[0]
-        instance = Fetcher(fetcher_id, template, True, schedule, params, "digest")
+    def collect(self, instance_id, params, replies, due=100000, schedule="* * * * *"):
+        template = instance_id.split("_")[0]
+        instance = Instance(instance_id, template, True, schedule, params, "digest")
         config = {} if template == "evocalrank" else dict(
             workers=[dict(id="sample", url="https://worker.invalid")], max_attempts=1)
         result = run_instance(self.root, instance, scheduled=due, config=config,
                               transport=Mock(side_effect=replies), sleep=lambda _: None)
         manifest = self.history.show(result["run_id"])
-        self.assertEqual(manifest["fetcher_id"], fetcher_id)
+        self.assertEqual(manifest["instance_id"], instance_id)
         for record in (result, manifest):
+            self.assertNotIn("fetcher_id", record)
             self.assertNotIn("runner_id", record)
             self.assertNotIn("fetchers", record)
         for observation in manifest["windows"] + manifest["attempts"]:
-            self.assertEqual(observation["fetcher_id"], fetcher_id)
+            self.assertEqual(observation["instance_id"], instance_id)
+            self.assertNotIn("fetcher_id", observation)
         return manifest
 
     def rows(self, run, name="outbox"):
@@ -41,9 +43,10 @@ class FetcherIdentityTest(unittest.TestCase):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         for row in rows:
             meta = row["metadata"]
+            self.assertNotIn("fetcher_id", meta)
             self.assertNotIn("runner_id", meta)
             self.assertNotIn("fetchers", meta)
-            self.assertEqual(meta["fetcher_id"], run["fetcher_id"])
+            self.assertEqual(meta["instance_id"], run["instance_id"])
             self.assertEqual(meta["run_id"], run["run_id"])
             self.assertEqual(meta["template"], run["template"])
             self.assertTrue(meta["origins"])
@@ -58,9 +61,9 @@ class FetcherIdentityTest(unittest.TestCase):
         self.assertEqual([row["aid"] for row in self.rows(second)], [8])
         self.assertCountEqual([row["aid"] for row in self.rows(second, "candidates")], [7, 8])
         history = self.history.history("recent-uploader_5", 99999, 200001)
-        self.assertCountEqual([(r["fetcher_id"], r["run_id"]) for r in history],
-                              [(r["fetcher_id"], r["run_id"]) for r in (first, second)])
-        self.assertCountEqual([(r["fetcher_id"], r["run_id"], r["locally_queued"])
+        self.assertCountEqual([(r["instance_id"], r["run_id"]) for r in history],
+                              [(r["instance_id"], r["run_id"]) for r in (first, second)])
+        self.assertCountEqual([(r["instance_id"], r["run_id"], r["locally_queued"])
                                for r in self.history.trace(7)],
                               [("recent-uploader_5", first["run_id"], True),
                                ("recent-uploader_5", second["run_id"], False)])
@@ -73,14 +76,14 @@ class FetcherIdentityTest(unittest.TestCase):
         self.assertTrue(all(run["status"] == "complete" for run in runs))
         for name in ("candidates", "outbox"):
             rows = [row for run in runs for row in self.rows(run, name)]
-            self.assertCountEqual([(r["aid"], r["metadata"]["fetcher_id"], r["metadata"]["mid"])
+            self.assertCountEqual([(r["aid"], r["metadata"]["instance_id"], r["metadata"]["mid"])
                                    for r in rows], [(7, "recent-uploader_5", "5"), (7, "recent-uploader_6", "6")])
             for row in rows:
                 meta = row["metadata"]
                 origin, = meta["origins"]
                 self.assertEqual((origin["mid"], origin["publisher_mid"]), (meta["mid"], "5"))
                 self.assertNotIn("baseline", origin)
-        self.assertCountEqual([hit["fetcher_id"] for hit in self.history.trace(7)],
+        self.assertCountEqual([hit["instance_id"] for hit in self.history.trace(7)],
                               ["recent-uploader_5", "recent-uploader_6"])
         again = [self.collect(f"recent-uploader_{mid}", dict(mid=mid), [page], due=100060)
                  for mid in (5, 6, 8)]
@@ -96,10 +99,10 @@ class FetcherIdentityTest(unittest.TestCase):
         self.assertEqual((good["candidates"], good["locally_queued"], good["error"]), (1, 1, None))
         self.assertEqual([r["metadata"]["mid"] for r in self.rows(good)], ["6"])
         for item in (failed, good):
-            row, = self.history.history(item["fetcher_id"], 99999, 100001)
+            row, = self.history.history(item["instance_id"], 99999, 100001)
             self.assertEqual(row["status"], item["status"])
 
-    def test_keyword_and_ranking_keep_the_registered_fetcher_id(self):
+    def test_keyword_and_ranking_keep_the_registered_instance_id(self):
         for name, params, response in [
             ("recent-keyword_example", dict(keyword="Example", lookback_hours=[1]), search(1, 1, (7, 99999))),
             ("evocalrank_example", dict(issues=[1]), reply(ranking(1))),
@@ -109,4 +112,4 @@ class FetcherIdentityTest(unittest.TestCase):
                 rows = self.rows(run)
                 self.assertTrue(rows)
                 for row in rows:
-                    self.assertEqual(row["metadata"]["fetcher_id"], name)
+                    self.assertEqual(row["metadata"]["instance_id"], name)

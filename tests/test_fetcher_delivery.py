@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.cli import execute, parser
-from gleaner.fetcher.config import Fetcher, instances
+from gleaner.fetcher.config import Instance, instances
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from tests.test_evocalrank import ranking
@@ -36,10 +36,10 @@ class DeliveryTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.config = dict(workers=[dict(id="sample", url="https://worker.invalid")], max_attempts=1)
-        self.keyword = Fetcher("recent-keyword_example", "recent-keyword", True, "* * * * *",
-                               dict(keyword="Example", lookback_hours=[24, 1]), "digest")
-        self.uploader = Fetcher("recent-uploader_5", "recent-uploader", True, "* * * * *",
-                                dict(mid=5), "digest")
+        self.keyword = Instance("recent-keyword_example", "recent-keyword", True, "* * * * *",
+                                dict(keyword="Example", lookback_hours=[24, 1]), "digest")
+        self.uploader = Instance("recent-uploader_5", "recent-uploader", True, "* * * * *",
+                                 dict(mid=5), "digest")
 
     def collect(self, instance, replies, **options):
         self.send = Mock(side_effect=replies)
@@ -69,12 +69,12 @@ class DeliveryTest(unittest.TestCase):
         with patch("time.time", return_value=end), patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
                 patch("gleaner.fetcher.execution.pages.send", side_effect=replies * 2):
             for first in (True, False):
-                keyword = execute(self.root, cli.parse_args(["run", self.keyword.fetcher_id]))
-                author = execute(self.root, cli.parse_args(["run", self.uploader.fetcher_id]))
+                keyword = execute(self.root, cli.parse_args(["run", self.keyword.instance_id]))
+                author = execute(self.root, cli.parse_args(["run", self.uploader.instance_id]))
                 self.assertEqual(keyword["interval_seconds"], 600)
                 self.assertEqual([w["pages"] for w in keyword["windows"]], [2, 1])
                 self.assertEqual(keyword["locally_queued"], 3 if first else 0)
-                self.assertEqual(author["fetcher_id"], "recent-uploader_5")
+                self.assertEqual(author["instance_id"], "recent-uploader_5")
                 self.assertEqual(author["interval_seconds"], 86400)
                 self.assertEqual([w["mid"] for w in author["windows"]], ["5"])
                 self.assertEqual(author["windows"][0]["start"], end - 48 * 3600)
@@ -84,7 +84,7 @@ class DeliveryTest(unittest.TestCase):
         for sibling in ("recent-keyword_other", "recent-uploader_6"):
             self.assertEqual(history.history(sibling, 0, end + 1), [])
         self.assertEqual({home.name for home in (self.root / "data").iterdir()},
-                         {self.keyword.fetcher_id, self.uploader.fetcher_id})
+                         {self.keyword.instance_id, self.uploader.instance_id})
 
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
         replies = [search(1, 3, (1, 108), (2, 105)), search(2, 3, (1, 100))]
@@ -116,7 +116,7 @@ class DeliveryTest(unittest.TestCase):
         history = History(self.root)
         row, = history.history(None, 0, 4000000000)
         self.assertEqual((row["status"], row["requests"]), ("failed", 1))
-        staging, = (self.root / "data" / self.keyword.fetcher_id / "runs").glob("*/.*")
+        staging, = (self.root / "data" / self.keyword.instance_id / "runs").glob("*/.*")
         self.assertTrue((staging / "README.md").exists())
         self.assertIn("raw/1.bin", (staging / "CHECKSUMS.sha256").read_text())
         self.assertEqual(json.loads((staging / "manifest.json").read_text())["error"], "interrupted")
@@ -129,8 +129,8 @@ class DeliveryTest(unittest.TestCase):
                                              search(2, 3, (3, 100))], window=(100, 109))
         self.assertEqual((result["status"], result["error"]), ("partial", "search window mismatch"))
         self.assertEqual([row["aid"] for row in self.rows(result)], [3])
-        limited = Fetcher("limited", "recent-keyword", True, "* * * * *",
-                          dict(self.keyword.params, pages=1), "digest")
+        limited = Instance("limited", "recent-keyword", True, "* * * * *",
+                           dict(self.keyword.params, pages=1), "digest")
         result = self.collect(limited, [search(1, 3, (1, 107), (2, 106))], window=(100, 109))
         self.assertEqual(result["error"], "search page limit reached")
         self.assertEqual(result["locally_queued"], 2)
@@ -166,8 +166,8 @@ class DeliveryTest(unittest.TestCase):
     def test_larger_backfill_crosses_empty_pages_and_only_exports_new_hits(self):
         replies = [archive(1, 12, (1, 107)), archive(2, 12), archive(3, 12),
                    archive(4, 12), archive(5, 12, (2, 107)), archive(6, 12)]
-        limited = Fetcher(self.uploader.fetcher_id, self.uploader.template, True, "* * * * *",
-                          dict(self.uploader.params, pages=2), "digest")
+        limited = Instance(self.uploader.instance_id, self.uploader.template, True, "* * * * *",
+                           dict(self.uploader.params, pages=2), "digest")
         result = self.collect(limited, replies[:2], window=(100, 109))
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["failed_attempts"], 0)
@@ -175,8 +175,8 @@ class DeliveryTest(unittest.TestCase):
         window, = result["windows"]
         self.assertEqual((window["stop_reason"], window["next_page"]), ("page_limit", 3))
         self.assertEqual(window["uncovered"], dict(start=100, end=108))
-        larger = Fetcher(self.uploader.fetcher_id, self.uploader.template, True, "* * * * *",
-                         dict(self.uploader.params, pages=6), "digest")
+        larger = Instance(self.uploader.instance_id, self.uploader.template, True, "* * * * *",
+                          dict(self.uploader.params, pages=6), "digest")
         result = self.collect(larger, replies, window=(100, 109))
         self.assertEqual(result["status"], "complete")
         self.assertEqual([r["aid"] for r in self.rows(result)], [2])
@@ -186,8 +186,8 @@ class DeliveryTest(unittest.TestCase):
         self.assertNotIn("next_page", window)
 
     def test_scheduled_ranking_uses_its_slot_and_retries_an_unavailable_issue(self):
-        instance = Fetcher("evocalrank_example", "evocalrank", True, "0 * * * *",
-                           {"discover_latest": True}, "digest")
+        instance = Instance("evocalrank_example", "evocalrank", True, "0 * * * *",
+                            {"discover_latest": True}, "digest")
         self.config = None
         slot = 1893888000
         result = self.collect(instance, [(404, b"unavailable"), reply(ranking(908))], scheduled=slot)

@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
-from gleaner.fetcher.config import Fetcher
+from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from tests.test_recent_uploader import END, archive, post
@@ -24,8 +24,8 @@ class UploaderStateTest(unittest.TestCase):
         self.history = History(self.root)
 
     def sample(self, mid=5, transport=None):
-        fetcher = Fetcher(f"recent-uploader_{mid}", "recent-uploader", True, "* * * * *", dict(mid=mid), "hash")
-        return run_instance(self.root, fetcher, scheduled=END,
+        instance = Instance(f"recent-uploader_{mid}", "recent-uploader", True, "* * * * *", dict(mid=mid), "hash")
+        return run_instance(self.root, instance, scheduled=END,
                             config={"workers": [{"id": "sample", "url": "https://example.invalid"}]},
                             transport=transport or Mock(return_value=archive(post(7))), sleep=lambda _: None)
 
@@ -59,7 +59,7 @@ class UploaderStateTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             runs = list(pool.map(lambda mid: self.sample(mid, transport=send), [5, 6]))
         self.assertEqual([r["locally_queued"] for r in runs], [1, 1])
-        self.assertCountEqual([r["fetcher_id"] for r in self.history.trace(7)],
+        self.assertCountEqual([r["instance_id"] for r in self.history.trace(7)],
                               ["recent-uploader_5", "recent-uploader_6"])
 
     def test_existing_shared_database_retains_exports_without_updating_legacy_baselines(self):
@@ -77,16 +77,16 @@ class UploaderStateTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT * FROM uploader_baselines").fetchall(), [("5", "first")])
             self.assertCountEqual(db.execute("SELECT mid, aid FROM uploader_exports"), [("5", "7"), ("6", "7")])
 
-    def test_restarted_fetcher_recovers_committed_files_before_export(self):
+    def test_restarted_instance_recovers_committed_files_before_export(self):
         with patch.object(Path, "rename", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 self.sample()
         result = self.sample()
         self.assertEqual(result["locally_queued"], 0)
-        self.assertCountEqual([(r["fetcher_id"], r["locally_queued"]) for r in self.history.trace(7)],
+        self.assertCountEqual([(r["instance_id"], r["locally_queued"]) for r in self.history.trace(7)],
                               [("recent-uploader_5", True), ("recent-uploader_5", False)])
 
-    def test_independent_fetcher_publishes_staged_export_from_retired_group(self):
+    def test_independent_instance_publishes_staged_export_from_retired_group(self):
         relative = "data/retired/runs/2025-01-01/old"
         directory = self.root / relative
         staging = directory.with_name(".old")
@@ -111,10 +111,10 @@ class UploaderStateTest(unittest.TestCase):
 
         self.assertEqual(self.sample()["locally_queued"], 0)
         self.assertEqual(json.loads((directory / "manifest.json").read_text()), manifest)
-        self.assertCountEqual([(r["fetcher_id"], r.get("runner_id"), r["locally_queued"])
+        self.assertCountEqual([(r["instance_id"], r.get("runner_id"), r["locally_queued"])
                                for r in self.history.trace(7)], [(owner, "retired", True), (owner, None, False)])
 
-    def test_broken_pending_batch_survives_without_blocking_another_fetcher(self):
+    def test_broken_pending_batch_survives_without_blocking_another_instance(self):
         with patch.object(Path, "rename", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 self.sample()
@@ -126,10 +126,10 @@ class UploaderStateTest(unittest.TestCase):
             result = self.sample(6)
         self.assertIn("data/recent-uploader_5/", logs.output[0])
         self.assertEqual(result["locally_queued"], 1)
-        self.assertEqual([r["fetcher_id"] for r in self.history.trace(7)], ["recent-uploader_6"])
+        self.assertEqual([r["instance_id"] for r in self.history.trace(7)], ["recent-uploader_6"])
         (staging.with_name(staging.name[1:]) / "manifest.json").write_text(saved)
         self.assertEqual(self.sample()["locally_queued"], 0)
-        self.assertCountEqual([r["fetcher_id"] for r in self.history.trace(7)],
+        self.assertCountEqual([r["instance_id"] for r in self.history.trace(7)],
                               ["recent-uploader_5", "recent-uploader_6", "recent-uploader_5"])
 
     def test_interruption_keeps_raw_evidence_but_no_committed_claims(self):

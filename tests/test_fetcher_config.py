@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gleaner.fetcher.cli import execute, parser
-from gleaner.fetcher.config import Fetcher, instances, load_registry
+from gleaner.fetcher.config import Instance, instances, load_registry
 from gleaner.fetcher.scheduling.scheduler import Scheduler
 from gleaner.util import canonical_json, sha256_bytes
 
@@ -16,14 +16,14 @@ KEYWORD = dict(keyword="Example song", lookback_hours=[1])
 SCHEDULE = "* * * * *"
 
 
-class FetcherTest(unittest.TestCase):
+class InstanceTest(unittest.TestCase):
     def test_identity_and_timeout_defaults(self):
-        keyword = Fetcher("alpha", "recent-keyword", True, SCHEDULE, KEYWORD, "digest")
-        author = Fetcher("recent-uploader_1", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
+        keyword = Instance("alpha", "recent-keyword", True, SCHEDULE, KEYWORD, "digest")
+        author = Instance("recent-uploader_1", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
         self.assertEqual(keyword.timeout_seconds, 240)
         self.assertEqual(author.timeout_seconds, 540)
         with self.assertRaisesRegex(ValueError, "canonical MID"):
-            Fetcher("recent-uploader_2", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
+            Instance("recent-uploader_2", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
 
 
 @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
@@ -42,12 +42,12 @@ class ConfigTest(unittest.TestCase):
             root = Path(directory)
             folder = root / "fetchers"
             folder.mkdir()
-            with self.assertRaisesRegex(ValueError, "no matching fetcher"):
+            with self.assertRaisesRegex(ValueError, "no matching instance"):
                 instances(root)
             config = dict(template="recent-keyword", schedule=SCHEDULE, params=KEYWORD)
             (folder / "alpha.yml").write_text(json.dumps(config))
             self.assertEqual(set(instances(root)), {"alpha"})
-            with self.assertRaisesRegex(ValueError, "no matching fetcher"):
+            with self.assertRaisesRegex(ValueError, "no matching instance"):
                 instances(root, "recent-keyword_example-song")
 
     def load(self, **overrides):
@@ -106,7 +106,7 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"recent-uploader_12.*alpha\.yaml.*beta\.yaml"):
             self.validate_bundled()
         self.group("beta", [56], enabled=False)
-        self.assertEqual([row["fetcher_id"] for row in self.validate_bundled()],
+        self.assertEqual([row["instance_id"] for row in self.validate_bundled()],
                          ["recent-uploader_12", "recent-uploader_34", "recent-uploader_56"])
 
     def test_bundled_keyword_cannot_be_registered_again_under_another_id(self):
@@ -117,10 +117,10 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"duplicate keyword.*alpha\.yaml.*beta\.yml"):
             self.validate_bundled()
 
-    def test_bundled_ranking_is_one_fetcher_across_issues(self):
+    def test_bundled_ranking_is_one_instance_across_issues(self):
         config = dict(template="evocalrank", params={"issues": [1, 2]}, schedule=SCHEDULE)
         (self.folder / "alpha.yaml").write_text(json.dumps(config))
-        self.assertEqual(self.validate_bundled()[0]["fetcher_id"], "alpha")
+        self.assertEqual(self.validate_bundled()[0]["instance_id"], "alpha")
         config.update(params={"issues": [3]}, enabled=False)
         (self.folder / "beta.yml").write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, r"duplicate evocalrank.*alpha\.yaml.*beta\.yml"):
@@ -138,13 +138,16 @@ class RegistryTest(unittest.TestCase):
         self.group("alpha", [12, 34])
         self.group("beta", ["0056"], enabled=False)
         rows = execute(self.root, self.cli.parse_args(["list"]))
-        self.assertEqual([row["fetcher_id"] for row in rows],
+        self.assertEqual([row["instance_id"] for row in rows],
                          ["recent-uploader_12", "recent-uploader_34", "recent-uploader_56"])
         self.assertEqual([row["params"] for row in rows], [{"mid": str(n)} for n in (12, 34, 56)])
-        self.assertNotIn("runner_id", rows[0])
+        self.assertEqual([row["config_file"] for row in rows], ["alpha.yaml", "alpha.yaml", "beta.yaml"])
+        self.assertFalse({"source", "fetcher_id", "runner_id"}.intersection(rows[0]))
         self.assertIsNone(rows[-1]["next_scheduled_at"])
         selected, = execute(self.root, self.cli.parse_args(["validate", "recent-uploader_12"]))
         self.assertEqual(selected["params"], {"mid": "12"})
+        self.assertEqual(selected["instance_id"], "recent-uploader_12")
+        self.assertEqual(selected["config_file"], "alpha.yaml")
         self.group("beta", ["0012"], enabled=False)
         with self.assertRaisesRegex(ValueError, "recent-uploader_12.*alpha.*beta"):
             execute(self.root, self.cli.parse_args(["validate", "recent-uploader_12"]))
@@ -153,14 +156,14 @@ class RegistryTest(unittest.TestCase):
 
     def test_duplicate_mid_inside_one_batch_is_rejected(self):
         self.group("authors", [12, "0012"])
-        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID recent-uploader_12"):
+        with self.assertRaisesRegex(ValueError, "duplicate instance ID recent-uploader_12"):
             instances(self.root)
 
     def test_yaml_integers_never_redirect_a_request_to_another_mid(self):
         path = self.folder / "authors.yaml"
         header = "template: recent-uploader\nschedule: {interval: 1h}\nparams:\n  mids: "
         path.write_text(header + "[0012, 12]")
-        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID recent-uploader_12"):
+        with self.assertRaisesRegex(ValueError, "duplicate instance ID recent-uploader_12"):
             instances(self.root)
         for value in ("1:12", "0x12"):
             path.write_text(header + f"[{value}]")
@@ -182,7 +185,7 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(set(instances(self.root)), set(batch))
         (self.folder / "recent-keyword_demo-song.yaml").write_text(json.dumps(
             dict(template="recent-keyword", schedule=SCHEDULE, params=KEYWORD)))
-        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID"):
+        with self.assertRaisesRegex(ValueError, "duplicate instance ID"):
             instances(self.root)
 
     def test_bad_batch_and_schedule_forms_are_rejected(self):
@@ -221,5 +224,5 @@ class RegistryTest(unittest.TestCase):
                     patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
                 execute(self.root, args)
             self.assertEqual(run.call_args.args[1].params, {"mid": mid})
-        with self.assertRaisesRegex(ValueError, "fetcher ID"):
+        with self.assertRaisesRegex(ValueError, "instance ID"):
             instances(self.root, "../alpha")

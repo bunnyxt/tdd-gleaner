@@ -65,20 +65,20 @@ class Scheduler:
         self.end = None if hours is None else now + hours * 3600
         self.children = {}
         self.stopping = False
-        self.fetchers = {name: fetcher for name, fetcher in instances(root).items() if fetcher.enabled}
+        self.instances = {name: instance for name, instance in instances(root).items() if instance.enabled}
         self.upcoming = []
         self.waiting_through = None
-        for name in self.fetchers:
+        for name in self.instances:
             self.advance(name, now - 1)
 
         self.history = History(root)
         self.interrupted = self.history.unfinished()
         self.reconcile()
         slots = list(missed_slots(self.history, now)) + [(name, due) for due, name in self.upcoming]
-        schedules = [(name, self.fetchers[name].schedule, zone, self.end) for _, name in self.upcoming]
+        schedules = [(name, self.instances[name].schedule, zone, self.end) for _, name in self.upcoming]
         self.history.replace_upcoming(now - 1, slots, schedules)
-        if not self.fetchers:
-            raise ValueError("no enabled fetchers")
+        if not self.instances:
+            raise ValueError("no enabled instances")
 
     def reconcile(self):
         # An orphan may still be holding its instance lock after a parent crash.
@@ -86,9 +86,9 @@ class Scheduler:
                             if not recover_interrupted(self.history, row)]
 
     def advance(self, name, after, *, started=None, through=None):
-        """Keep one heap entry per idle fetcher. Crossed slots never start a child."""
+        """Keep one heap entry per idle instance. Crossed slots never start a child."""
         skipped = []
-        for due in ticks(self.fetchers[name].schedule, self.zone, after, name):
+        for due in ticks(self.instances[name].schedule, self.zone, after, name):
             if self.end is not None and due >= self.end:
                 break
             if through is None or due > through:
@@ -112,8 +112,8 @@ class Scheduler:
         if self.stopping or (self.end is not None and now >= self.end):
             self.history.plan([], missed=[(name, due)])
             return
-        fetcher = self.fetchers[name]
-        budget = fetcher.timeout_seconds
+        instance = self.instances[name]
+        budget = instance.timeout_seconds
         if self.end is not None:
             budget = min(budget, self.end - now)
         # Let the worker publish partial results before the hard process limit.
@@ -123,9 +123,10 @@ class Scheduler:
         self.history.start(name, run_id, now, due)
         command = [sys.executable, "-I", "-m", "gleaner", "fetcher", "--root", str(self.root),
                    "run", name, "--timezone", self.zone, "--scheduled-at", str(due), "--deadline", str(deadline),
-                   "--run-id", run_id, "--schedule-sha256", fetcher.schedule_digest, "--source", fetcher.source]
+                   "--run-id", run_id, "--schedule-sha256", instance.schedule_digest,
+                   "--config-file", instance.config_file]
         # Pass just this expansion, without putting keyword values on the command line.
-        env = dict(os.environ, GLEANER_SCHEDULED_FETCHER=json.dumps(asdict(fetcher)))
+        env = dict(os.environ, GLEANER_SCHEDULED_INSTANCE=json.dumps(asdict(instance)))
         try:
             process = Popen(command, cwd=self.root, start_new_session=True, env=env)
         except OSError as exc:
@@ -141,7 +142,7 @@ class Scheduler:
                 continue
             del self.children[name]
             if child.reason or code:
-                error = {"timed_out": "fetcher timeout", "failed": "scheduler shutdown"}.get(
+                error = {"timed_out": "instance timeout", "failed": "scheduler shutdown"}.get(
                     child.reason, f"child exited with status {code}")
                 self.history.record_outcome(name, child.due, int(time.time()), child.reason or "failed", error)
                 if child.reason or code < 0:
@@ -154,7 +155,7 @@ class Scheduler:
             self.reconcile()
         waiting = self.waiting_through
         self.waiting_through = None
-        active = {row["fetcher_id"] for row in self.interrupted}
+        active = {row["instance_id"] for row in self.interrupted}
         deferred = []
         while self.upcoming and not self.stopping:
             now = int(time.time())
@@ -164,7 +165,7 @@ class Scheduler:
             ended = self.end is not None and now >= self.end
             # Unobserved schedule slots after sleep are gaps. A slot already
             # waiting for a process remains eligible regardless of its age.
-            grace = min(60, interval_seconds(self.fetchers[name].schedule) or 60)
+            grace = min(60, interval_seconds(self.instances[name].schedule) or 60)
             missed = ended or (due + grace <= now and (waiting is None or due > waiting))
             if not missed and name not in active and len(self.children) + len(active) >= MAX_CONCURRENCY:
                 self.waiting_through = now
@@ -216,4 +217,4 @@ def start(root, hours=None, zone=DEFAULT_ZONE):
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)
-        return dict(instances=len(scheduler.fetchers), stopped_at=int(time.time()))
+        return dict(instances=len(scheduler.instances), stopped_at=int(time.time()))

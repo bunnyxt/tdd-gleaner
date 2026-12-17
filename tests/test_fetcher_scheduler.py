@@ -58,7 +58,7 @@ class SchedulerTest(unittest.TestCase):
         self.configure(template="recent-uploader", schedule={"interval": "5m"}, params={"mids": [1, "002"]})
         cli = parser("tdd-gl")
         listed = execute(self.root, cli.parse_args(["list", "--timezone", "UTC"]))
-        plan = sorted((row["next_scheduled_at"], row["fetcher_id"]) for row in listed)
+        plan = sorted((row["next_scheduled_at"], row["instance_id"]) for row in listed)
         first, other = "recent-uploader_2", "recent-uploader_1"
         self.assertEqual(plan, [(BASE + 29, first), (BASE + 236, other)])
         scheduler = Scheduler(self.root, BASE)
@@ -74,7 +74,7 @@ class SchedulerTest(unittest.TestCase):
                 patch("gleaner.fetcher.execution.pages.send", return_value=archive(1, 1, (7, BASE))):
             result = execute(self.root, args)
         self.assertEqual((result["interval_seconds"], result["windows"][0]["end"]), (300, BASE + 29))
-        self.assertEqual((result["fetcher_id"], result["locally_queued"]), (first, 1))
+        self.assertEqual((result["instance_id"], result["locally_queued"]), (first, 1))
         scheduler.children[first].process.poll.return_value = 0
         self.tick(scheduler, 236)
         self.assertEqual(set(scheduler.children), {other})
@@ -152,7 +152,7 @@ class SchedulerTest(unittest.TestCase):
         child = scheduler.children[waiting]
         self.assertEqual(child.due, BASE)
         self.tick(scheduler, 630)
-        self.history.finish(dict(fetcher_id=waiting, run_id=child.run_id, scheduled_at=BASE,
+        self.history.finish(dict(instance_id=waiting, run_id=child.run_id, scheduled_at=BASE,
                                  started_at=BASE + 420, finished_at=BASE + 660, status="complete",
                                  requests=1, failed_attempts=0, candidates=0, locally_queued=0),
                             self.root / waiting / child.run_id)

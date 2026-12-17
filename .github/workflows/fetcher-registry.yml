@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   validate:
-    name: Fetcher uniqueness
+    name: Instance uniqueness
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -24,7 +24,7 @@ jobs:
       - run: python -m pip install '.[fetcher]'
       - name: Validate all bundled definitions
         run: python -m gleaner fetcher --root "$(mktemp -d)" validate > /dev/null
-      - name: Test fetchers, scheduling and history
+      - name: Test instances, scheduling and history
         run: |
           python -m unittest discover -s tests -t . -p 'test_fetcher*.py'
           python -m unittest tests.test_schedule_preview tests.test_recent_keyword \

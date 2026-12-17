@@ -42,12 +42,12 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:00:00+08:00")
         self.assertEqual(rows[-1]["scheduled_at"], "2030-01-30T08:00:00+08:00")
         self.assertEqual(warnings, 4)
-        self.assertIn("| Enabled fetchers | 2 | 3 |", summary)
+        self.assertIn("| Enabled instances | 2 | 3 |", summary)
         self.assertIn("| Planned starts | 60 | 64 |", summary)
         self.assertIn("| Peak starts in one second | 2 | 3 |", summary)
         collisions = [r for r in rows if r["overlap"] == "increased"]
         self.assertEqual(len(collisions), 4)
-        self.assertEqual(collisions[0]["pr_fetcher_ids"], "recent-uploader_1 recent-uploader_2 recent-uploader_3")
+        self.assertEqual(collisions[0]["pr_instance_ids"], "recent-uploader_1 recent-uploader_2 recent-uploader_3")
         self.assertEqual(collisions[0]["pr_starts"], "3")
 
     def test_interval_phases_survive_renaming_splitting_and_reordering(self):
@@ -58,16 +58,16 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(warnings, 0)
         self.assertIn("| Planned starts | 3 | 3 |", summary)
         self.assertEqual(len(rows), 3)
-        self.assertEqual({r["pr_fetcher_ids"] for r in rows}, {f"recent-uploader_{n}" for n in (101, 102, 103)})
+        self.assertEqual({r["pr_instance_ids"] for r in rows}, {f"recent-uploader_{n}" for n in (101, 102, 103)})
         period = 30 * 86400
         for row in rows:
-            self.assertEqual(row["base_fetcher_ids"], row["pr_fetcher_ids"])
-            digest = hashlib.sha256(row["pr_fetcher_ids"].encode()).digest()
+            self.assertEqual(row["base_instance_ids"], row["pr_instance_ids"])
+            digest = hashlib.sha256(row["pr_instance_ids"].encode()).digest()
             phase = int.from_bytes(digest[:8], "big") % period
             self.assertEqual(datetime.fromisoformat(row["scheduled_at"]).timestamp(),
                              self.start + (phase - self.start) % period)
 
-    def test_cron_and_interval_collisions_use_fetcher_ids_only(self):
+    def test_cron_and_interval_collisions_use_instance_ids_only(self):
         # The synthetic uploader's stable hourly offset is 30 minutes.
         self.add(self.pr, "authors.yaml", {"interval": "1h"}, [5])
         data = dict(template="recent-keyword", schedule={"cron": "30 8 * * *"},
@@ -80,7 +80,7 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertIn("| Planned starts | 0 | 780 |", summary)
         self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:30:00+08:00")
         self.assertEqual(rows[0]["overlap"], "new")
-        self.assertEqual(rows[0]["pr_fetcher_ids"], "recent-keyword_example recent-keyword_more recent-uploader_5")
+        self.assertEqual(rows[0]["pr_instance_ids"], "recent-keyword_example recent-keyword_more recent-uploader_5")
         self.assertNotIn("Example song", summary + (self.out / "schedule.csv").read_text())
 
     def test_resolved_and_unchanged_collisions_do_not_warn(self):

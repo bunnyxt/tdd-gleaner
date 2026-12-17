@@ -158,16 +158,16 @@ Processing is asynchronous. Callers do not need to wait or poll.
 - To hold messages back, start with `--no-emit`. Decisions are still recorded
   and queued, and a later start without the flag sends them in order.
 
-## Handing candidates from a fetcher
+## Receiving candidates from Fetcher
 
-A fetcher keeps its own local output and then posts new aids in chunks of at
-most 1,000 with `mode=new`. Build `request_key` from the source, the run and
-the chunk number, and retry a failed post with the same key. A ranking source
-that must be collected posts with `override=force_include`. The fetcher does
-not need to remove aids the checker has already decided, which reuse the
-earlier decision. The checker does not read the collector's tables, so the
-fetcher should leave out aids that are already collected; otherwise they are
-judged as new candidates.
+Each [Fetcher instance](discovery.md) keeps its own local output. For HTTP
+delivery, post new aids in chunks of at most 1,000 with `mode=new`.
+Build `request_key` from the source, the run and the chunk number. Retry
+a failed post with the same key. Use `override=force_include` for ranking
+entries that must be collected. Checker reuses
+earlier decisions for aids it has already judged. It has no access to the
+collector's tables. Fetcher should omit already collected aids to avoid
+having them judged as new candidates.
 
 ## Configuration
 

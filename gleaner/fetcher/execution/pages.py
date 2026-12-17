@@ -1,4 +1,4 @@
-"""Attach one fetcher's window and provenance to each service attempt."""
+"""Attach one instance's window and provenance to each service attempt."""
 
 import time
 
