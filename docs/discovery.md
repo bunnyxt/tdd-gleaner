@@ -94,6 +94,25 @@ Private registries still allow keyword experiments with different IDs
 and require disjoint MID lists across enabled groups. Validate the entire
 registry before changing a running scheduler's roster.
 
+### Review the schedule in a pull request
+
+Open the **Fetcher registry** workflow summary to compare the base and
+proposed definitions over the same upcoming 30 days in `Asia/Shanghai`.
+The preview uses the scheduler's cron iterator and skips disabled entries.
+It runs offline and reads only bundled definitions.
+
+Two or more groups due at the same second count as an overlap. New or
+larger overlaps produce a warning and leave the check passing. Review the
+peak and affected IDs before adding more fixed-time schedules. A group
+of ten uploaders counts as one process start and ten logical fetchers.
+Actual durations, request counts and concurrent load depend on execution.
+
+The downloadable `fetcher-schedule` artifact contains `summary.md` and
+`schedule.csv` for 14 days. Filter the CSV by `overlap` to see new,
+increased, changed, unchanged, reduced or resolved collisions. Rows
+include the scheduled time, both sets of group IDs and the proposed
+fetcher count. The report contains no responses or service settings.
+
 ## Foreground scheduler
 
 ```sh
