@@ -181,6 +181,9 @@ new exports with `mode=new`. The source is the instance ID. Each request key
 identifies one instance, run and chunk. The item metadata preserves all
 origins. Only the evocalrank template requests `override=force_include` for
 the entire chunk. Restrict that privilege to trusted callers at the gateway.
+Checker applies the latest override it accepts for an aid, regardless of
+source. A later ranking request can replace a manual `force_exclude`.
+Review this behavior before enabling automated ranking submissions.
 
 Fetcher does no collection-wide filtering. Each instance can report the
 same aid, preserving attribution even when Checker reuses a completed

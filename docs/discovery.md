@@ -23,7 +23,7 @@ private files and can submit new candidates to [Checker](checker.md) over HTTP.
 In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 `config.py` expands the registry into individual instances.
 
-| Directory | Responsibility |
+| Path | Responsibility |
 | --- | --- |
 | `instances/` | YAML files declaring one or more instances each. |
 | `templates/` | Source-specific discovery, listing checks and local deduplication. |
@@ -311,7 +311,9 @@ request bodies and the receipts for accepted chunks.
   Chunks follow file order. The key is `<instance_id>:<run_id>:<chunk>`,
   starting at chunk zero. Items keep their aid and full metadata, including
   all origins. The evocalrank flag becomes a request-level
-  `override: "force_include"`. Other templates send no override.
+  `override: "force_include"`. Other templates send no override. Check
+  [override precedence](checker.md#receiving-candidates-from-fetcher)
+  before enabling ranking delivery.
 - Discovery uses only the instance's export history. Checker handles
   cross-instance reuse and stock decisions. All requests use `mode=new`.
 - A valid `202` receipt or a replayed `200` receipt completes that chunk.
