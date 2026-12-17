@@ -42,7 +42,7 @@ def parser(prog):
 
 def cmd_shadow(args) -> int:
     from ..service import BilibiliService
-    from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
+    from .pipeline import AttemptLog, ProviderStop, fetch_snapshot, judge
     from .proxy import ProxyUnavailable
 
     config = load(args.config)
@@ -68,9 +68,6 @@ def cmd_shadow(args) -> int:
             return 4
         except ProxyUnavailable as exc:
             print(f"error: the model proxy is unavailable ({exc})", file=sys.stderr)
-            return 4
-        except BudgetExhausted as exc:  # shadow sets no budget; kept for completeness
-            print(f"error: {exc}", file=sys.stderr)
             return 4
         out["judgment"] = {"status": j.status, "probabilities": j.probabilities, "returned_model": j.returned_model,
                            "input_tokens": j.input_tokens, "latency_ms": j.latency_ms, "error": j.error}

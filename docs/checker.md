@@ -147,14 +147,18 @@ Processing is asynchronous. Callers do not need to wait or poll.
   (`process.rate_limits`), and how many rate-limited jobs are waiting,
   finished after waiting, or ran out of waits (`rate_limited_jobs`).
 - Workers stop taking jobs when the model provider rejects the key or billing or does
-  not serve the host's region (HTTP 451), when a
-  configured call or cost cap is reached (every HTTP attempt to the model
-  counts, retries included), or when the recent failure rate
+  not serve the host's region (HTTP 451), or when the recent failure rate
   exceeds the limit. `GET /v1/stats` shows why. Restart the process to clear
   a stop; unfinished jobs resume.
 - The emitter holds a PostgreSQL advisory lock on its connection, so only one
   process writes messages. If that connection breaks, it reconnects and takes
   the lock again.
+- There is no spending cap in the checker: decisions are reused, so cost
+  grows with the number of new videos. `GET /v1/stats` reports model calls
+  (every HTTP attempt, retries included) and estimated cost since start
+  (`process`), and the estimated cost of all stored judgments. The estimate
+  counts input tokens at the provider's list price. Set a spending limit or
+  alert with the provider.
 - To hold messages back, start with `--no-emit`. Decisions are still recorded
   and queued, and a later start without the flag sends them in order.
 
@@ -189,7 +193,7 @@ version control. Relative paths are resolved from the file's directory.
     "stock": {"name": "stop-example", "type": "stop", "uses_voicebank": 0.10, "is_vocal_work": 0.05}
   },
   "workers": {"threads": 16, "lease_seconds": 300, "max_tries": 5, "retry_delay_seconds": 60},
-  "guards": {"max_model_calls": null, "max_cost_usd": null, "failure_window": 500, "max_failure_rate": 0.02}
+  "guards": {"failure_window": 500, "max_failure_rate": 0.02}
 }
 ```
 
