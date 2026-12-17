@@ -820,6 +820,104 @@ class DatabaseTest(unittest.TestCase):
             order = [store.claim(conn, 60).aid for _ in range(4)]
         self.assertEqual(order, [84, 83, 81, 82])
 
+    def test_shutdown_releases_a_job_stuck_in_a_call(self):
+        import time
+        self.video(91, 0.9, 0.9)
+        self.submit("k", [91])
+        entered, unblock = threading.Event(), threading.Event()
+
+        def stuck(*args):
+            entered.set()
+            unblock.wait(10)
+            raise OSError("cut off")
+
+        closed = threading.Event()
+
+        def close():  # closing a connection mid-read can block with no timeout
+            closed.set()
+            unblock.wait(10)
+
+        stuck.close = close
+        self.runtime.transport = stuck
+
+        def work():
+            try:
+                self.runtime.work_once(self.service, self.log)
+            except Exception:
+                pass  # the pool is closed under it, as when the process exits
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self.runtime.threads_started.append(thread)
+        self.assertTrue(entered.wait(10))
+        started = time.monotonic()
+        self.runtime.shutdown(grace=0.5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(closed.is_set())
+        self.assertEqual(self.q("SELECT status, tries, claim_token, not_before <= now() FROM job"),
+                         [("pending", 0, None, True)])
+        unblock.set()
+        thread.join(10)
+
+    def test_clean_shutdown_closes_model_connections(self):
+        closed = []
+        transport = lambda *a: model_transport(self.probabilities)(*a)
+        transport.close = lambda: closed.append(1)
+        self.runtime.transport = transport
+        self.runtime.shutdown(grace=0.5)
+        self.assertEqual(closed, [1])
+
+    def test_shutdown_keeps_the_newer_claim_of_a_reclaimed_job(self):
+        from gleaner.checker import store
+        self.video(92, 0.9, 0.9)
+        self.submit("k", [92])
+        gates = {}
+
+        def hold(claim, service, log):
+            gate = gates.setdefault(threading.current_thread().name, (threading.Event(), threading.Event()))
+            gate[0].set()
+            gate[1].wait(10)
+            return True
+
+        self.runtime._process = hold
+        a = threading.Thread(target=self.runtime.work_once, args=(self.service, self.log), name="a", daemon=True)
+        a.start()
+        self.wait_for(lambda: "a" in gates and gates["a"][0].is_set())
+        self.admin.execute(f"UPDATE {self.schema}.job SET lease_until = now() - interval '1 second'")
+        b = threading.Thread(target=self.runtime.work_once, args=(self.service, self.log), name="b", daemon=True)
+        b.start()
+        self.wait_for(lambda: "b" in gates and gates["b"][0].is_set())
+        gates["a"][1].set()  # the stale worker finishes first
+        a.join(10)
+        self.assertEqual(len(self.runtime.active), 1)
+        self.runtime.threads_started.append(b)
+        self.runtime.shutdown(grace=0.2)
+        self.assertEqual(self.q("SELECT status, tries FROM job"), [("pending", 1)])
+        gates["b"][1].set()
+        b.join(10)
+
+    def test_release_is_bounded_and_skips_lost_claims(self):
+        import time
+        from gleaner.checker import store
+        self.video(93, 0.9, 0.9)
+        self.video(94, 0.9, 0.9)
+        self.submit("k", [93, 94])
+        with self.runtime.pool.connection() as conn:
+            first, second = store.claim(conn, 60), store.claim(conn, 60)
+            lost = store.Claim(second.job_id, second.aid, str(uuid.uuid4()), second.tries)
+            self.assertEqual(store.release_unfinished(conn, [first, lost], 1000), 1)
+            import psycopg
+            locker = psycopg.connect(TEST_DSN)  # holds the row lock in an open transaction
+            try:
+                locker.execute(f"SELECT 1 FROM {self.schema}.job WHERE id = %s FOR UPDATE", (second.job_id,))
+                started = time.monotonic()
+                with self.assertRaises(Exception):
+                    store.release_unfinished(conn, [second], 200)
+                self.assertLess(time.monotonic() - started, 3)
+            finally:
+                locker.close()
+        self.assertEqual(self.q("SELECT aid, status FROM job ORDER BY aid"), [(93, "pending"), (94, "running")])
+
     def test_lost_lease_keeps_archive_only(self):
         from gleaner.checker import store
         self.video(71, 0.9, 0.9)

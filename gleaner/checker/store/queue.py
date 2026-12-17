@@ -2,7 +2,7 @@
 
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 from psycopg.types.json import Jsonb
 
@@ -43,6 +43,25 @@ def release(conn, c: Claim, delay_seconds: float, count_try: bool = False) -> No
         conn.execute("UPDATE job SET status = 'pending', claim_token = NULL, lease_until = NULL,"
                      " not_before = now() + make_interval(secs => %s), tries = tries - %s, updated_at = now()"
                      " WHERE id = %s AND claim_token = %s", (delay_seconds, 0 if count_try else 1, c.job_id, c.token))
+
+
+def release_unfinished(conn, claims: List[Claim], timeout_ms: int) -> int:
+    """Put claimed jobs back at once, without using a try, in one statement.
+
+    Bounded by ``timeout_ms`` (lock waits included) so a stopping process never
+    hangs here; a job not released keeps its lease and comes back when it
+    expires. A claim already lost to another worker is left alone.
+    """
+    if not claims:
+        return 0
+    with conn.transaction():
+        conn.execute("SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
+                     (str(timeout_ms), str(timeout_ms)))
+        return conn.execute(
+            "UPDATE job SET status = 'pending', claim_token = NULL, lease_until = NULL, not_before = now(),"
+            " tries = tries - 1, updated_at = now()"
+            " WHERE (id, claim_token) IN (SELECT * FROM unnest(%s::bigint[], %s::uuid[]))",
+            ([c.job_id for c in claims], [c.token for c in claims])).rowcount
 
 
 def _insert_snapshot(conn, s: Snapshot) -> int:
