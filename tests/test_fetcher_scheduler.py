@@ -27,7 +27,7 @@ class SchedulerTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        (self.root / "fetchers").mkdir()
+        (self.root / "instances").mkdir()
         self.configure()
         self.now = BASE
         self.elapsed = 0
@@ -47,7 +47,7 @@ class SchedulerTest(unittest.TestCase):
         config = dict(template="recent-keyword", schedule="*/5 * * * *", timeout_seconds=480,
                       params=dict(keyword="Example song", lookback_hours=[24]))
         config.update(changes)
-        (self.root / "fetchers" / f"{name}.yaml").write_text(json.dumps(config))
+        (self.root / "instances" / f"{name}.yaml").write_text(json.dumps(config))
 
     def tick(self, scheduler, elapsed):
         self.now = BASE + elapsed

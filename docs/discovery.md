@@ -37,8 +37,8 @@ Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
 `GLEANER_FETCHER_ROOT` to a private runtime outside version control.
 The package includes the YAML files in [`instances/`](../gleaner/fetcher/instances).
 The synthetic examples are disabled. To use a private registry, create
-`fetchers/` in the runtime. This directory replaces the entire bundled
-registry, even when empty.
+`instances/` under the runtime root. This directory replaces the entire
+bundled registry, even when empty. Leave it absent to use the bundled YAML.
 
 One file can give several instances the same schedule and template settings.
 For example, this file creates `recent-keyword_example-song` and
@@ -157,6 +157,12 @@ or skipped slots.
 ### Upgrading an existing runtime
 
 Stop the old scheduler and back up the entire runtime before upgrading.
+If your private registry is still named `fetchers/`, rename it to `instances/`
+under the same runtime root. Keep the YAML filenames and state files intact.
+If both directories exist, only `instances/` is read. If only the old directory
+exists, configuration loading stops with a migration message. Run
+`tdd-gl fetcher validate` and `tdd-gl fetcher list` before restarting.
+
 The first command that opens the history index renames `fetcher_id` columns
 to `instance_id` and adds the slot decision column if needed. This requires
 SQLite 3.25 or later. Restore the backup before rolling back to an older

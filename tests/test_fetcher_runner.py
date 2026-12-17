@@ -175,7 +175,7 @@ class RunnerTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_template_and_description_register_one_stable_id(self):
-        folder = self.root / "fetchers"
+        folder = self.root / "instances"
         folder.mkdir()
         name = "recent-keyword_example-song"
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
@@ -197,7 +197,7 @@ class RunnerTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_template_prefix_and_kebab_description_are_checked(self):
-        folder = self.root / "fetchers"
+        folder = self.root / "instances"
         folder.mkdir()
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
         for name in ("recent-uploader_sample", "recent-keyword_", "recent-keyword_two_words",
@@ -212,7 +212,7 @@ class RunnerTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_duplicate_registration_across_file_extensions_is_rejected(self):
-        folder = self.root / "fetchers"
+        folder = self.root / "instances"
         folder.mkdir()
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
         (folder / "alpha.yaml").write_text(json.dumps(config))

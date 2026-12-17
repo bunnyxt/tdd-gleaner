@@ -163,13 +163,17 @@ def load_registry(folder: Path, *, allow_empty=False, private=False) -> dict:
 
 
 def registry_folder(root):
-    folder = root / "fetchers"
+    folder = root / "instances"
     try:
         folder.lstat()
     except FileNotFoundError:
+        # Never silently switch an existing private runtime to the bundled registry.
+        legacy = root / "fetchers"
+        if legacy.exists() or legacy.is_symlink():
+            raise ValueError("rename the runtime directory fetchers/ to instances/") from None
         return BUNDLED
     if folder.is_symlink() or not folder.is_dir():
-        raise ValueError("expected a regular fetchers directory")
+        raise ValueError("expected a regular instances directory")
     return folder
 
 

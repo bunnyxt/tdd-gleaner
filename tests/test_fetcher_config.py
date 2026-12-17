@@ -40,7 +40,7 @@ class ConfigTest(unittest.TestCase):
     def test_local_registry_replaces_bundled_examples_even_when_empty(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            folder = root / "fetchers"
+            folder = root / "instances"
             folder.mkdir()
             with self.assertRaisesRegex(ValueError, "no matching instance"):
                 instances(root)
@@ -88,7 +88,7 @@ class RegistryTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.folder = self.root / "fetchers"
+        self.folder = self.root / "instances"
         self.folder.mkdir()
         self.cli = parser("tdd-gl")
 
@@ -99,6 +99,21 @@ class RegistryTest(unittest.TestCase):
     def validate_bundled(self):
         with patch("gleaner.fetcher.config.BUNDLED", self.folder):
             return execute(self.root / "empty", self.cli.parse_args(["validate"]))
+
+    def test_legacy_directory_requires_rename_before_loading(self):
+        self.group("authors", [12])
+        legacy = self.folder.rename(self.root / "fetchers")
+        with self.assertRaisesRegex(ValueError, "rename .*fetchers/ to instances/"):
+            execute(self.root, self.cli.parse_args(["validate"]))
+        legacy.rename(self.folder)
+        self.assertEqual(set(instances(self.root)), {"recent-uploader_12"})
+
+    def test_only_instances_is_read_when_both_directories_exist(self):
+        self.group("authors", [12])
+        legacy = self.root / "fetchers"
+        legacy.mkdir()
+        (legacy / "other.yaml").write_text("invalid")
+        self.assertEqual(set(instances(self.root)), {"recent-uploader_12"})
 
     def test_bundled_registry_reserves_expanded_ids_even_when_disabled(self):
         self.group("alpha", [12, 34])

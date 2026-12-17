@@ -52,7 +52,7 @@ class DeliveryTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
-        folder = self.root / "fetchers"
+        folder = self.root / "instances"
         folder.mkdir()
         (folder / "recent-keyword_group.yaml").write_text(json.dumps(
             dict(template="recent-keyword", schedule="*/10 * * * *",
@@ -206,7 +206,7 @@ class DeliveryTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):
-        folder = self.root / "fetchers"
+        folder = self.root / "instances"
         folder.mkdir()
         name = "evocalrank_example"
         (folder / f"{name}.yaml").write_text(json.dumps(
