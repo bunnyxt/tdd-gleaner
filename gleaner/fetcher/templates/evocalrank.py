@@ -1,7 +1,8 @@
-"""Collect explicitly configured ranking issues, retrying incomplete observations."""
+"""Discover weekly ranking issues and collect explicitly requested backfills."""
 
 import re
 import sqlite3
+from datetime import date, datetime, timezone
 
 from ...util import parse_aid
 from .exports import ExportedAids
@@ -11,6 +12,14 @@ SECTIONS = {
     "main_rank", "second_rank", "super_hit", "pick_up", "oth_pickup",
     "Vocaloid_pick_up", "history-1-year", "history-10-year", "ed", "op",
 }
+
+
+def expected_issue(end: int) -> int:
+    """Estimate the weekly issue at the run cutoff, independent of host time."""
+    # The nominal slot is Sunday 08:00 UTC+8 (00:00 UTC). The calendar
+    # origin defines the numbering only. Publication can be delayed.
+    day = datetime.fromtimestamp(end, timezone.utc).date()
+    return 1 + (day - date(2012, 8, 12)).days // 7
 
 
 def _ranking(data, issue, record):
@@ -66,13 +75,16 @@ class Evocalrank(ExportedAids):
     default_timeout_seconds = 240
 
     def __init__(self, params):
-        if not isinstance(params, dict) or params.keys() != {"issues"}:
-            raise ValueError("expected only issues for evocalrank")
-        issues = params["issues"]
-        if (not isinstance(issues, list) or not issues
+        if not isinstance(params, dict) or params.keys() - {"issues", "discover_latest"}:
+            raise ValueError("unexpected evocalrank parameters")
+        self.discover_latest = params.get("discover_latest", False)
+        if type(self.discover_latest) is not bool:
+            raise ValueError("discover_latest must be a boolean")
+        issues = params.get("issues", [])
+        if (not isinstance(issues, list) or (not issues and not self.discover_latest)
                 or any(type(i) is not int or i <= 0 for i in issues)
                 or len(set(issues)) != len(issues)):
-            raise ValueError("issues must be a nonempty list of distinct positive integers")
+            raise ValueError("enable discover_latest or supply distinct positive issue numbers")
         self.issues = tuple(issues)
         self.known_issues = set()
         self.completed = set()
@@ -97,7 +109,15 @@ class Evocalrank(ExportedAids):
         """Keep all appearances, irrespective of the publication dates of ranked videos."""
         self.completed.clear()
         candidates, windows = {}, []
-        for issue in self.issues:
+        issues = self.issues
+        if self.discover_latest:
+            expected = expected_issue(end)
+            if expected < 1:
+                raise ValueError("cutoff predates the ranking calendar")
+            # Overlap one week so a late release survives a calendar rollover.
+            recent = (expected, expected - 1) if expected > 1 else (expected,)
+            issues = tuple(dict.fromkeys(recent + issues))
+        for issue in issues:
             if issue in self.known_issues:
                 continue
             first = len(pages.attempts)
@@ -117,4 +137,6 @@ class Evocalrank(ExportedAids):
             windows.append(dict(issue=issue, status=status,
                                 attempts=sum(a["sent"] for a in pages.attempts[first:]),
                                 unique_count=len({aid for aid, _ in rows}) if rows else None))
+            if self.discover_latest:
+                windows[-1]["expected_issue"] = expected
         return candidates, windows

@@ -35,7 +35,7 @@ covers finite runs, per-fetcher export state and runner history. Output stays in
 The [shared API clients](docs/services.md) provide single-page Bilibili requests
 and direct ranking reads. Use the same `tdd-gl fetcher run` command for
 [publication windows](docs/discovery.md#publication-windows) and
-[explicit ranking issues](docs/discovery.md#ranking-issues).
+[automatic weekly ranking discovery or explicit issues](docs/discovery.md#ranking-issues).
 
 For the checker, install `python -m pip install '.[checker]'`. Use
 `tdd-gl checker shadow <aid>` to inspect one video without side effects, and

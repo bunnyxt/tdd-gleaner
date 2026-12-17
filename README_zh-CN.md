@@ -29,7 +29,7 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 配置 Runner 后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
 了解限时运行、各 Fetcher 的导出状态和 Runner 调度记录。候选仅写入本地文件。
 
-[共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[按指定期号读取榜单](docs/discovery.md#ranking-issues)。
+[共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[自动发现每周新榜单或按指定期号补查](docs/discovery.md#ranking-issues)。
 
 checker 需要用 `python -m pip install '.[checker]'` 安装可选依赖。用
 `tdd-gl checker shadow <aid>` 试跑单个视频（不产生任何效果），用 `tdd-gl checker start` 运行服务。参阅 [checker 指南（英文）](docs/checker.md)。

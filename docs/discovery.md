@@ -297,22 +297,33 @@ tdd-gl fetcher run recent-uploader_example-authors --start 1700000000 --end 1700
 
 ## Ranking issues
 
-Register a file such as `evocalrank_example.yaml`. Specify the issue numbers
-explicitly. The default run budget is 240 seconds. Publication bounds do
-not apply to rankings.
+Register a single file such as `evocalrank_example.yaml`. Enable
+`discover_latest` for ongoing discovery. The default run budget is 240
+seconds. Publication bounds for individual videos do not apply to rankings.
 
 ```yaml
 template: evocalrank
 enabled: true
-schedule: "0 8 * * *"
+schedule: "0 * * * *"
 params:
-  issues: [1, 2]
+  discover_latest: true
 ```
 
-The ranking client reads each pending issue directly. A complete issue is
-remembered in the same transaction as the exported IDs. Incomplete issues
-remain eligible for another run. A run with no pending issues sends no
-requests. Add new issue numbers to the list as they become available.
+The expected issue advances every Sunday at 08:00 in UTC+8. Scheduled runs
+use their planned time and manual runs use their start time, regardless of
+the host time zone. The fetcher checks the expected issue first and then
+the previous one to cover a late release across a week boundary. Each
+attempted window records `expected_issue` alongside the requested `issue`.
+
+The calendar predicts an issue number. Only a matching, complete document
+marks the issue complete in the same transaction as the exported IDs.
+A missing document or partial issue stays eligible on the next run while
+in scope. Completed issues are skipped. When both issues are complete,
+further scheduled runs send no requests until the next weekly slot.
+
+For older gaps, add `issues: [1, 2]` under `params` in the same file. Explicit
+issues and automatic targets are combined without duplicate requests.
+Configurations with only `issues` retain explicit-only behavior.
 
 Only ranking rows carry a top-level `force_include: true` in both candidate
 and outbox files. Each observed appearance retains its issue, section and

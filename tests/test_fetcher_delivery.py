@@ -176,6 +176,25 @@ class DeliveryTest(unittest.TestCase):
         self.assertNotIn("uncovered", window)
         self.assertNotIn("next_page", window)
 
+    def test_scheduled_ranking_uses_its_slot_and_retries_an_unavailable_issue(self):
+        instance = Instance("evocalrank_example", "evocalrank", True, "0 * * * *",
+                            {"discover_latest": True}, "digest")
+        self.config = None
+        slot = 1893888000
+        result = self.collect(instance, [(404, b"unavailable"), reply(ranking(908))], scheduled=slot)
+        self.assertEqual([urlsplit(c.args[0]).path for c in self.send.call_args_list],
+                         ["/data/rank_data/909.json", "/data/rank_data/908.json"])
+        self.assertEqual((result["status"], result["failed_attempts"]), ("partial", 1))
+        self.assertEqual(result["windows"][0]["expected_issue"], 909)
+        self.assertTrue(all(row["force_include"] for row in self.rows(result)))
+        late = ranking(909, main_rank=[{"avid": "av42"}])
+        retry = self.collect(instance, [reply(late)], scheduled=slot + 3600)
+        self.assertEqual((retry["status"], retry["requests"]), ("complete", 1))
+        row, = self.rows(retry)
+        self.assertEqual((row["aid"], row["metadata"]["origins"][0]["issue"]), (42, 909))
+        self.assertIs(row["force_include"], True)
+        self.assertEqual(self.collect(instance, [], scheduled=slot + 7200)["requests"], 0)
+
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):
         folder = self.root / "fetchers"
