@@ -194,8 +194,10 @@ Use `GET /v1/requests/{id}` to inspect the eventual decisions.
 
 ## Configuration
 
-Point `--config` or `GLEANER_CHECKER_CONFIG` at a private JSON file outside
-version control. Relative paths are resolved from the file's directory.
+Point `--config` or `GLEANER_CHECKER_CONFIG` at
+[`runtime/config/checker.json`](discovery.md#runtime-layout) outside version
+control. Relative paths are resolved from the file's directory. When moving
+the file, check its references to the service settings, questions and credentials.
 
 ```json
 {

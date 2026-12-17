@@ -28,7 +28,9 @@ When upgrading scripts, insert `lab` before the existing experiment options
 or commands. Existing data directories and environment variables still work.
 
 For discovery, install the optional dependencies
-with `python -m pip install '.[fetcher]'`. After registering instances, run
+with `python -m pip install '.[fetcher]'`. The package includes the
+[instance YAML](gleaner/fetcher/instances). Keep operator settings in
+[`runtime/config/`](docs/discovery.md#runtime-layout). After verifying the enabled instances, run
 `tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
 covers cron and staggered intervals, bounded sessions and per-instance history.
 Fetcher writes local files by default. Set `GLEANER_CHECKER_URL` to enable

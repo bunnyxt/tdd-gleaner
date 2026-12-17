@@ -12,8 +12,10 @@ retain their own transports.
 
 ## Configuration
 
-Set `GLEANER_BILIBILI_CONFIG` to the path of a private JSON file outside
-version control. Treat both worker URLs and User-Agent values as sensitive.
+Store the shared JSON file in [`runtime/config/`](discovery.md#runtime-layout)
+outside version control. Set `GLEANER_BILIBILI_CONFIG` to its path for Fetcher.
+In [Checker](checker.md#configuration), set `bilibili` to the same file.
+Treat both worker URLs and User-Agent values as sensitive.
 Keep them out of commits, logs and pull requests. Every enabled worker serves
 all four paths in [shared/routes.json](../gleaner/service/bilibili/workers/shared/routes.json).
 Replace the synthetic origins and agents below before use.

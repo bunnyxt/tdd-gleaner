@@ -67,7 +67,7 @@ class Scheduler:
         self.end = None if hours is None else now + hours * 3600
         self.children = {}
         self.stopping = False
-        self.instances = {name: instance for name, instance in instances(root).items() if instance.enabled}
+        self.instances = {name: instance for name, instance in instances().items() if instance.enabled}
         self.upcoming = []
         self.waiting_through = None
         for name in self.instances:

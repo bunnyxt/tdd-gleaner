@@ -26,7 +26,8 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 升级已有脚本时，在原有实验选项或命令前加上 `lab`。已有数据目录和环境变量继续有效。
 
 候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
-注册实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
+[实例 YAML](gleaner/fetcher/instances) 随包安装。人工维护的配置放在 [`runtime/config/`](docs/discovery.md#runtime-layout)。
+确认启用的实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
 了解 cron、固定周期自动错峰、限时运行和各实例的调度记录。Fetcher 默认将候选写入本地文件。设置
 `GLEANER_CHECKER_URL` 后，调度器会[在后台向 Checker 投递候选](docs/discovery.md#delivery-to-checker)。
 

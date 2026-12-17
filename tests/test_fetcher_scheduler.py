@@ -26,8 +26,10 @@ class SchedulerTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        (self.root / "fetchers").mkdir()
+        self.root = Path(directory.name) / "runtime"
+        self.folder = Path(directory.name) / "bundle"
+        self.folder.mkdir()
+        self.mock("gleaner.fetcher.config.BUNDLED", new=self.folder)
         self.configure()
         self.now = BASE
         self.elapsed = 0
@@ -45,9 +47,9 @@ class SchedulerTest(unittest.TestCase):
 
     def configure(self, name="alpha", **changes):
         config = dict(template="recent-keyword", schedule="*/5 * * * *", timeout_seconds=480,
-                      params=dict(keyword="Example song", lookback_hours=[24]))
+                      params=dict(keyword=f"Example {name}", lookback_hours=[24]))
         config.update(changes)
-        (self.root / "fetchers" / f"{name}.yaml").write_text(json.dumps(config))
+        (self.folder / f"{name}.yaml").write_text(json.dumps(config))
 
     def tick(self, scheduler, elapsed):
         self.now = BASE + elapsed
@@ -380,8 +382,8 @@ class SchedulerTest(unittest.TestCase):
         self.tick(scheduler, 0)
         args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
         self.assertEqual(args.timezone, "UTC")
-        original = instances(self.root)["alpha"]
-        self.configure(params=dict(keyword="Example song", lookback_hours=[1, 24]))
+        original = instances()["alpha"]
+        self.configure(params=dict(keyword=original.params["keyword"], lookback_hours=[1, 24]))
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             execute(self.root, args)
             latest = run.call_args.args[1]
@@ -398,14 +400,14 @@ class SchedulerTest(unittest.TestCase):
         cli = parser("tdd-gl")
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             for name in ("alpha", "recent-uploader_1"):
-                original = instances(self.root)[name]
+                original = instances()[name]
                 execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
                                                   "--pages", "60"]))
                 self.assertEqual(run.call_args.kwargs["window"], (100, 101))
                 self.assertIsNone(run.call_args.kwargs["interval_seconds"])
                 self.assertIsNone(run.call_args.args[2])
                 self.assertEqual(run.call_args.args[1].params, dict(original.params, pages=60))
-                self.assertEqual(instances(self.root)[name], original)
+                self.assertEqual(instances()[name], original)
             execute(self.root, cli.parse_args(["run", "alpha"]))
             self.assertIsNone(run.call_args.kwargs["window"])
             self.assertEqual(run.call_args.kwargs["interval_seconds"], 300)

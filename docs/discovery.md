@@ -1,7 +1,7 @@
 # Candidate discovery
 
 **Fetcher** is the candidate discovery subsystem. Use `tdd-gl fetcher` to
-register instances, schedule runs and inspect their output. Fetcher writes
+list instances, schedule runs and inspect their output. Fetcher writes
 private files and can submit new candidates to [Checker](checker.md) over HTTP.
 
 - A **template** implements a discovery method such as `recent-keyword`.
@@ -33,12 +33,12 @@ In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 
 ## Register instances
 
-Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
-`GLEANER_FETCHER_ROOT` to a private runtime outside version control.
-The package includes the YAML files in [`instances/`](../gleaner/fetcher/instances).
-The synthetic examples are disabled. To use a private registry, create
-`fetchers/` in the runtime. This directory replaces the entire bundled
-registry, even when empty.
+Define instances in [`gleaner/fetcher/instances/`](../gleaner/fetcher/instances).
+The installed package is the only source of instance YAML. CI checks the
+same definitions used by manual runs and scheduled jobs. The synthetic
+examples are disabled. Edit the source files, install the updated package
+with `python -m pip install '.[fetcher]'` on a POSIX host and verify the
+result with `tdd-gl fetcher list` before restarting the scheduler.
 
 One file can give several instances the same schedule and template settings.
 For example, this file creates `recent-keyword_example-song` and
@@ -72,17 +72,12 @@ Moving batch entries between files or reordering them preserves their IDs
 and state. Keep a filename-based ID stable when changing its schedule.
 To run one entry more often, move it to another file and change the schedule.
 
-Keyword and uploader instances require a private [Bilibili service file](services.md).
-Point `GLEANER_BILIBILI_CONFIG` to its path. Keep worker addresses, user agents
-and retry settings out of the instance YAML. The ranking instance reads
-issues directly. Configuration checks and history queries work offline.
-
 ```sh
 tdd-gl fetcher validate
 tdd-gl fetcher list
-tdd-gl fetcher run recent-keyword_example-song
 ```
 
+`validate` and `list` work offline without a runtime directory.
 `list` shows each `instance_id`, its YAML filename (`config_file`) and the
 next planned time after the query, ignoring capacity. Disabled instances
 have no next time.
@@ -96,14 +91,12 @@ The **Instance uniqueness** check validates the entire bundled registry on
 every pull request. Disabled entries reserve their IDs too. IDs must be
 unique after expansion. For example, `"0012"` and `12` identify the same
 uploader. Duplicate YAML keys are rejected. Keep all ranking issues in a
-single evocalrank definition. The bundled registry also rejects repeated
-exact search keywords. Private registries allow the same keyword under
-different IDs for experiments.
+single evocalrank definition. Each exact search keyword can appear only once.
 
-To check bundled definitions from the repository root, use an empty runtime.
+Use the following command to check source definitions from the repository root.
 
 ```sh
-python -m gleaner fetcher --root "$(mktemp -d)" validate
+python -m gleaner fetcher validate
 ```
 
 ### Review the schedule in a pull request
@@ -122,6 +115,33 @@ The `fetcher-schedule` artifact contains `summary.md` and `schedule.csv`
 for 14 days. Filter the CSV by `overlap` to see new, increased, changed,
 unchanged, reduced or resolved overlaps. Rows include the scheduled time,
 counts and instance IDs for both revisions.
+
+## Runtime layout
+
+Keep the runtime outside version control. Put operator-maintained files in
+`runtime/config/` and give Fetcher write access only to `runtime/fetcher/`.
+
+```text
+runtime/
+  config/
+    bilibili.json     # Shared service settings for keyword and uploader queries
+    fetcher.env       # Environment supplied by the launcher
+    checker.json      # When running Checker on the same host
+  fetcher/            # History, delivery queue, deduplication state and run files
+```
+
+Set `GLEANER_FETCHER_ROOT` to the absolute path of `runtime/fetcher/`.
+Fetcher creates state files on demand. For keyword and uploader instances,
+point `GLEANER_BILIBILI_CONFIG` to [`runtime/config/bilibili.json`](services.md).
+Keep worker addresses, user agents and retry settings out of the YAML.
+The ranking instance reads issues directly.
+
+Supply these variables and the optional [delivery destination](#delivery-to-checker)
+to both manual runs and the scheduler. A service manager can read
+`config/fetcher.env` for this purpose. The CLI reads the environment and
+does not load an env file itself. [Checker](checker.md#configuration) can
+reference the same service file as `"bilibili": "bilibili.json"` from
+`config/checker.json`.
 
 ## Foreground scheduler
 
@@ -157,6 +177,13 @@ or skipped slots.
 ### Upgrading an existing runtime
 
 Stop the old scheduler and back up the entire runtime before upgrading.
+If the Fetcher state directory contains `fetchers/` or `instances/`, both
+`run` and `start` stop before discovery. Compare those declarations with
+the installed registry. Preserve instance IDs and review any declarations
+before including them in the package. Move the old registry outside the
+state directory and keep the databases and run files in place. Verify the
+enabled instances with `tdd-gl fetcher list` before restarting.
+
 The first command that opens the history index renames `fetcher_id` columns
 to `instance_id` and adds the slot decision column if needed. This requires
 SQLite 3.25 or later. Restore the backup before rolling back to an older
