@@ -8,7 +8,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Optional
 
-from ...util import parse_aid
+from ...util import canonical_json, parse_aid, sha256_bytes
+from .. import delivery
 
 
 _SCHEMA = """
@@ -49,6 +50,26 @@ CREATE TABLE IF NOT EXISTS hits (
     PRIMARY KEY (run_id, aid)
 );
 CREATE INDEX IF NOT EXISTS hits_by_aid ON hits(aid);
+CREATE TABLE IF NOT EXISTS delivery_target (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    fingerprint TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    chunk INTEGER NOT NULL,
+    request_key TEXT NOT NULL UNIQUE,
+    items INTEGER NOT NULL,
+    body BLOB,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER,
+    last_attempt_at INTEGER,
+    last_error TEXT,
+    request_id INTEGER,
+    response TEXT,
+    PRIMARY KEY (run_id, chunk)
+);
+CREATE INDEX IF NOT EXISTS pending_deliveries ON deliveries(next_attempt_at) WHERE status='pending';
 """
 
 # Only old manifests can contain multiple instances per run. Preserve the
@@ -93,7 +114,7 @@ def _instance_fields(record):
     return values
 
 
-def _observations(path, expected, manifest, members):
+def _observations(path, expected, manifest, members, outbox=None):
     if not expected and not path.exists():
         return set()
     source = manifest.get("runner_id", manifest.get("instance_id"))
@@ -116,6 +137,8 @@ def _observations(path, expected, manifest, members):
             if pair in pairs:
                 raise ValueError(f"duplicate observation in {path.name}")
             pairs.add(pair)
+            if outbox is not None:
+                outbox.append(row)
     if len(pairs) != (expected or 0):
         raise ValueError(f"unexpected aid count in {path.name}")
     return pairs
@@ -131,8 +154,9 @@ def _summary(rows: list) -> dict:
         counts[row["status"]] += 1
         if row["scheduled_at"] is None:
             counts["manual"] += 1
-    for field in ("requests", "failed_attempts", "candidates", "locally_queued"):
-        counts[field] = sum(row[field] or 0 for row in rows)
+    for field in ("requests", "failed_attempts", "candidates", "locally_queued",
+                  "submitted", "delivery_pending", "delivery_failed"):
+        counts[field] = sum(row.get(field) or 0 for row in rows)
     return counts
 
 
@@ -235,6 +259,20 @@ class History:
             rows = db.execute("SELECT * FROM runs WHERE status='running' AND scheduled_at IS NOT NULL")
             return rows.fetchall()
 
+    def bind_checker(self, url):
+        """Manual runs and the scheduler must agree before claiming any local exports."""
+        fingerprint = sha256_bytes(url.encode()) if url else None
+        with self._connect() as db:
+            if fingerprint:
+                db.execute("INSERT OR IGNORE INTO delivery_target VALUES (1, ?)", (fingerprint,))
+            target = db.execute("SELECT fingerprint FROM delivery_target").fetchone()
+            if target and target[0] != fingerprint:
+                raise ValueError("set the original GLEANER_CHECKER_URL for this runtime or use a separate root")
+
+    def unpublished_instances(self):
+        with self._connect() as db:
+            return [r[0] for r in db.execute("SELECT DISTINCT instance_id FROM runs WHERE directory IS NULL")]
+
     def start(self, instance_id: str, run_id: str, started: int, scheduled: Optional[int]) -> None:
         with self._connect() as db:
             db.execute("""INSERT INTO runs(instance_id, run_id, started_at, scheduled_at)
@@ -278,9 +316,12 @@ class History:
         if owners is not None and len(owners) != len(members):
             raise ValueError("duplicate instance in run")
         hits = _observations(directory / "candidates.jsonl", manifest["candidates"], manifest, owners)
-        queued = _observations(directory / "outbox.jsonl", manifest["locally_queued"], manifest, owners)
+        # Replay the original opt-in even when the publisher has restarted.
+        outbox = [] if manifest.get("delivery_enabled") and members is None else None
+        queued = _observations(directory / "outbox.jsonl", manifest["locally_queued"], manifest, owners, outbox)
         if not queued.issubset(hits):
             raise ValueError("outbox contains an unobserved aid")
+        requests = list(delivery.chunks(manifest, outbox)) if outbox else []
         if members:
             for field, pairs in (("candidates", hits), ("locally_queued", queued)):
                 counts = Counter(owner for owner, _ in pairs)
@@ -309,6 +350,13 @@ class History:
             exported = {aid for _, aid in queued}
             db.executemany("INSERT INTO hits VALUES (?, ?, ?)",
                            ((run_id, aid, aid in exported) for aid in observed))
+            for number, key, count, body in requests:
+                oversized = len(body) > delivery.MAX_BODY
+                db.execute("""
+                    INSERT INTO deliveries(run_id, chunk, request_key, items, body, status, next_attempt_at, last_error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, chunk) DO NOTHING
+                """, (run_id, number, key, count, body, "failed" if oversized else "pending",
+                      None if oversized else manifest["finished_at"], "item exceeds Checker limit" if oversized else None))
             if members is not None:
                 db.execute("DELETE FROM fetcher_runs WHERE run_id=?", (run_id,))
                 db.executemany("""
@@ -317,6 +365,23 @@ class History:
                 """, (dict(f, run_id=run_id, error=f.get("error")) for f in members))
                 db.executemany("INSERT INTO fetcher_hits VALUES (?, ?, ?, ?)",
                                ((run_id, owner, aid, (owner, aid) in queued) for owner, aid in hits))
+
+    def next_delivery(self, now):
+        with self._connect() as db:
+            return db.execute("""
+                SELECT request_key, items, body, attempts FROM deliveries
+                WHERE status='pending' AND next_attempt_at <= ? ORDER BY next_attempt_at, rowid LIMIT 1
+            """, (now,)).fetchone()
+
+    def record_delivery(self, key, now, receipt, error, retry_at):
+        status = "delivered" if receipt else ("pending" if retry_at is not None else "failed")
+        with self._connect() as db:
+            db.execute("""
+                UPDATE deliveries SET status=?, attempts=attempts+1, last_attempt_at=?, last_error=?,
+                    next_attempt_at=?, request_id=?, response=?, body=CASE WHEN ? THEN NULL ELSE body END
+                WHERE request_key=? AND status='pending'
+            """, (status, now, error, retry_at, receipt["request_id"] if receipt else None,
+                  canonical_json(receipt) if receipt else None, bool(receipt), key))
 
     @staticmethod
     def _history(db, instance_id, since, now):
@@ -340,7 +405,13 @@ class History:
                                            WHEN e.decision IS NULL THEN 'missing'
                                            ELSE 'skipped' END) AS status,
                    NULLIF(e.decision, 'pending') AS skip_reason,
-                   r.requests, r.failed_attempts, r.candidates, r.locally_queued, r.error, r.directory
+                   r.requests, r.failed_attempts, r.candidates, r.locally_queued, r.error, r.directory,
+                   (SELECT COALESCE(SUM(items),0) FROM deliveries
+                    WHERE run_id=e.run_id AND status='delivered') AS submitted,
+                   (SELECT COALESCE(SUM(items),0) FROM deliveries
+                    WHERE run_id=e.run_id AND status='pending') AS delivery_pending,
+                   (SELECT COALESCE(SUM(items),0) FROM deliveries
+                    WHERE run_id=e.run_id AND status='failed') AS delivery_failed
             FROM events e LEFT JOIN runs r ON r.run_id=e.run_id
             ORDER BY COALESCE(e.scheduled_at, r.started_at) DESC, e.instance_id, e.run_id
         """, {"id": instance_id, "since": since, "now": now})
@@ -410,6 +481,12 @@ class History:
     def show(self, run_id: str) -> dict:
         with self._connect() as db:
             row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            deliveries = [dict(d, response=json.loads(d["response"]) if d["response"] else None)
+                          for d in db.execute("""
+                              SELECT chunk, request_key, items, status, attempts, next_attempt_at,
+                                     last_attempt_at, last_error, request_id, response
+                              FROM deliveries WHERE run_id=? ORDER BY chunk
+                          """, (run_id,))]
         if row is None:
             raise ValueError("unknown run ID")
         if row["directory"] is None:
@@ -418,6 +495,13 @@ class History:
         manifest = _instance_fields(json.loads(path.read_text(encoding="utf-8")))
         # Old groups name only the runner at the top level.
         manifest.setdefault("instance_id", row["instance_id"])
+        if manifest.get("delivery_enabled"):
+            manifest["deliveries"] = deliveries
+            counts = Counter()
+            for chunk in deliveries:
+                counts[chunk["status"]] += chunk["items"]
+            manifest.update(submitted=counts["delivered"], delivery_pending=counts["pending"],
+                            delivery_failed=counts["failed"])
         for key in ("fetchers", "attempts", "windows"):
             if key in manifest:
                 manifest[key] = [_instance_fields(item) for item in manifest[key]]

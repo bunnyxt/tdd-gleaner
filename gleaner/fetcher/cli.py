@@ -121,7 +121,8 @@ def execute(root, args):
         return history.status(args.id, since, now)
     rows = history.history(args.id, since, now)
     if args.issues:
-        rows = [r for r in rows if r["status"] not in ("complete", "running", "pending")]
+        rows = [r for r in rows if r["status"] not in ("complete", "running", "pending")
+                or r.get("delivery_failed") or r.get("delivery_pending")]
     return rows
 
 

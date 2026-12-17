@@ -2,7 +2,7 @@
 
 **Fetcher** is the candidate discovery subsystem. Use `tdd-gl fetcher` to
 register instances, schedule runs and inspect their output. Fetcher writes
-private files. Delivery to Checker for classification is still pending.
+private files and can submit new candidates to [Checker](checker.md) over HTTP.
 
 - A **template** implements a discovery method such as `recent-keyword`.
 - An **instance** binds a template to one keyword, one uploader MID or the
@@ -15,18 +15,21 @@ private files. Delivery to Checker for classification is still pending.
   pages, retries and issues in that invocation. A manual run has no slot.
 - The **runner** executes a run and publishes files. It has no ID,
   configuration or schedule of its own.
+- **Delivery** runs in one scheduler thread. It sends published batches to
+  Checker independently of the ten discovery slots.
 
 ## Source layout
 
 In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 `config.py` expands the registry into individual instances.
 
-| Directory | Responsibility |
+| Path | Responsibility |
 | --- | --- |
 | `instances/` | YAML files declaring one or more instances each. |
 | `templates/` | Source-specific discovery, listing checks and local deduplication. |
 | `execution/` | Execute an instance, attach provenance, lock state and publish files. |
 | `scheduling/` | Plan and preview slots, supervise children and index runs. |
+| `delivery.py` | Build Checker requests, send them and retry transient failures. |
 
 ## Register instances
 
@@ -195,6 +198,8 @@ limit and SIGKILL after five more seconds. A forced timeout is recorded as
 and allows up to 30 seconds for existing children to finish before termination.
 An in-progress run also remains subject to its own limit and any session end.
 After an interruption, committed exports are recovered on the next run.
+With delivery enabled, scheduler startup also recovers committed exports
+whose publication was interrupted, even for infrequently scheduled instances.
 Uncommitted responses remain in a hidden run directory for inspection.
 Use `tdd-gl fetcher history --issues` to check for interruptions and skipped slots.
 
@@ -234,7 +239,7 @@ Each line has an integer `aid` and `metadata` with `instance_id`, `run_id`,
 `template`, `origins` and, for uploaders, `mid`. Two instances can each
 export the same aid. The manifest records request and failure counts,
 candidate and local export counts, windows and attempts for this run.
-Hidden staging directories are unpublished. No HTTP delivery is performed.
+Hidden staging directories are unpublished.
 
 Keyword and ranking state lives in `data/<instance-id>/state.sqlite`.
 Uploader instances share `uploader-state.sqlite` under the runtime root.
@@ -274,6 +279,58 @@ Older batch archives remain readable. Global history counts an old batch
 once. Filtering by MID includes its recorded observations from those batches.
 Legacy batch details may include `runner_id` and a `fetchers` list.
 New runs identify one instance and report its counts directly.
+
+## Delivery to Checker
+
+By default, runs only publish local files. For delivery, set the private
+Checker or gateway origin in the environment of both the scheduler and any
+manual runs. Use an HTTP(S) origin without credentials, path, query or
+fragment. Keep the endpoint private and restrict access to overrides as
+described in the [Checker guide](checker.md#http-api).
+
+```sh
+export GLEANER_CHECKER_URL=https://checker.example.invalid
+tdd-gl fetcher start
+```
+
+Use one runtime per destination. The first opt-in binds the runtime to a
+fingerprint of the origin. A later `start` or `run` with a missing or
+different origin fails before discovery. Use a separate runtime for local
+experiments. Enabling delivery leaves old files and local deduplication
+intact. It does not replay earlier exports, so start with a fresh runtime
+if those candidates must be discovered again.
+
+Each published run, including a partial run, registers its nonempty
+`outbox.jsonl` in the same SQLite transaction that indexes the run. A
+manual `run` also queues its output. Only `start` sends requests. If the
+scheduler is stopped, outstanding chunks wait for its next start. Back up
+`schedule-history.sqlite` together with the runtime. It holds pending
+request bodies and the receipts for accepted chunks.
+
+- Each `POST /v1/requests` contains at most 1,000 items and 4 MiB of JSON.
+  Chunks follow file order. The key is `<instance_id>:<run_id>:<chunk>`,
+  starting at chunk zero. Items keep their aid and full metadata, including
+  all origins. The evocalrank flag becomes a request-level
+  `override: "force_include"`. Other templates send no override. Check
+  [override precedence](checker.md#receiving-candidates-from-fetcher)
+  before enabling ranking delivery.
+- Discovery uses only the instance's export history. Checker handles
+  cross-instance reuse and stock decisions. All requests use `mode=new`.
+- A valid `202` receipt or a replayed `200` receipt completes that chunk.
+  Timeouts, connection errors, invalid receipts, HTTP 408, 429 and 5xx
+  retry the identical body and key after 10 seconds, doubling up to one hour.
+  Other HTTP errors and an oversized single item require manual review.
+  For a 409, investigate the existing key and payload before any resubmission.
+  Repeating discovery cannot repair a failed delivery.
+
+Use `history --issues` to find pending or failed deliveries alongside
+discovery problems. `history` and `status` report item counts for
+`delivery_pending`, `delivery_failed` and `submitted` by run time.
+`submitted` counts accepted items, including reused decisions. It does
+not measure inclusions. The sealed manifest always reflects publication
+time. `show RUN_ID` adds live counts and per-chunk attempts, errors,
+retry times and receipts. Follow `request_id` to
+[`GET /v1/requests/{id}`](checker.md#reading) for individual decisions.
 
 ## Recent uploads from a list of authors
 

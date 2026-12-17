@@ -24,14 +24,27 @@ def _publish(db, base, history, relative):
         db.execute("DELETE FROM pending_exports WHERE directory=?", (relative,))
 
 
-def _recover(db, base, history, *, shared=False):
+def _recover(db, base, history, *, continue_on_error=False):
     for (relative,) in db.execute("SELECT directory FROM pending_exports").fetchall():
         try:
             _publish(db, base, history, relative)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error) as exc:
-            if not shared:
+            if not continue_on_error:
                 raise
-            logging.getLogger(__name__).warning("Retaining unpublished uploader batch %s: %s", relative, exc)
+            logging.getLogger(__name__).warning("Retaining unpublished batch %s: %s", relative, exc)
+
+
+def recover_publications(history):
+    """Recover committed exports before waiting for another (possibly retired) slot."""
+    paths = [(history.root / "uploader-state.sqlite", history.root)]
+    for name in history.unpublished_instances():
+        home = history.root / "data" / name
+        paths.append((home / "state.sqlite", home))
+    for path, base in paths:
+        if path.is_file():
+            with closing(sqlite3.connect(path, timeout=15)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_exports'").fetchone():
+                    _recover(db, base, history, continue_on_error=True)
 
 
 def _import_group(db, home, history):
@@ -95,7 +108,7 @@ def state(history, home, template, directory):
                 _upgrade_uploaders(db, history)
             except (KeyError, TypeError, AttributeError) as exc:
                 raise ValueError(f"invalid legacy uploader data: {exc}") from exc
-        _recover(db, base, history, shared=shared)
+        _recover(db, base, history, continue_on_error=shared)
         relative = str(directory.relative_to(base))
         yield db, relative
         _publish(db, base, history, relative)

@@ -12,7 +12,9 @@ from subprocess import Popen
 from typing import Optional
 
 from ..config import instances
+from ..delivery import checker_url, delivery_worker
 from ..execution.runner import preserve_interrupted, recover_interrupted
+from ..execution.state import recover_publications
 from .history import History
 from .schedule import DEFAULT_ZONE, interval_seconds, missed_slots, scheduler_lock, ticks
 
@@ -72,6 +74,11 @@ class Scheduler:
             self.advance(name, now - 1)
 
         self.history = History(root)
+        self.checker_url = checker_url()
+        if self.instances:
+            self.history.bind_checker(self.checker_url)
+            if self.checker_url:
+                recover_publications(self.history)
         self.interrupted = self.history.unfinished()
         self.reconcile()
         slots = list(missed_slots(self.history, now)) + [(name, due) for due, name in self.upcoming]
@@ -205,16 +212,17 @@ def start(root, hours=None, zone=DEFAULT_ZONE):
         scheduler = Scheduler(root, int(time.time()), hours, zone)
         handlers = {sig: signal.signal(sig, scheduler.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            while not scheduler.stopping:
-                scheduler.tick()
-                if scheduler.end is not None and time.time() >= scheduler.end:
-                    break
-                time.sleep(1)
+            with delivery_worker(scheduler.history, scheduler.checker_url):
+                try:
+                    while not scheduler.stopping:
+                        scheduler.tick()
+                        if scheduler.end is not None and time.time() >= scheduler.end:
+                            break
+                        time.sleep(1)
+                finally:
+                    scheduler.drain()
+                    scheduler.history.end_session()
         finally:
-            try:
-                scheduler.drain()
-                scheduler.history.end_session()
-            finally:
-                for sig, handler in handlers.items():
-                    signal.signal(sig, handler)
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
         return dict(instances=len(scheduler.instances), stopped_at=int(time.time()))
