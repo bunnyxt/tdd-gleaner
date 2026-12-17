@@ -811,6 +811,15 @@ class DatabaseTest(unittest.TestCase):
                 self.fail("timed out")
             time.sleep(0.2)
 
+    def test_override_then_new_jobs_are_claimed_before_stock(self):
+        from gleaner.checker import store
+        self.submit("stock", [81, 82], mode="stock")
+        self.submit("new", [83])
+        self.submit("force", [84], override="force_include")
+        with self.runtime.pool.connection() as conn:
+            order = [store.claim(conn, 60).aid for _ in range(4)]
+        self.assertEqual(order, [84, 83, 81, 82])
+
     def test_lost_lease_keeps_archive_only(self):
         from gleaner.checker import store
         self.video(71, 0.9, 0.9)

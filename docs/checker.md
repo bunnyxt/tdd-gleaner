@@ -33,6 +33,9 @@ platform calls that were in flight at the crash may be repeated.
   purpose. When several callers suggest the same video for the same purpose,
   they all attach to that job, so the video is judged once. A new-candidate
   job and a stock job for the same aid each apply their own policy.
+- Workers take ready jobs in priority order, oldest first within each:
+  override jobs, then new candidates, then stock review. A manual override or
+  a new candidate is not held up by a bulk stock review queued earlier.
 - A **decision** is the outcome for one aid: `include`, `untrack` or `none`,
   with a reason. Decisions are written first. The emitter then writes
   `include` and `untrack` decisions to the message table in decision order.
@@ -239,6 +242,18 @@ archive.
 A schema created before `job.rate_limits` existed needs, before the new
 version starts: `ALTER TABLE tdd_gleaner.job ADD COLUMN rate_limits integer
 NOT NULL DEFAULT 0;`
+
+A schema created before jobs were claimed in priority order still works, but
+each claim sorts the open jobs. Replace the index without blocking writes, as
+the checker's role, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY job_ready_priority ON tdd_gleaner.job
+    ((CASE kind WHEN 'override' THEN 0 WHEN 'new' THEN 1 ELSE 2 END), id)
+    WHERE status <> 'done';
+DROP INDEX CONCURRENTLY tdd_gleaner.job_ready;
+ALTER INDEX tdd_gleaner.job_ready_priority RENAME TO job_ready;
+```
 
 The checker's role needs `CONNECT` on the database, ownership of its schema,
 `USAGE` on the message table's schema and `INSERT (aid, action, decision_id)`
