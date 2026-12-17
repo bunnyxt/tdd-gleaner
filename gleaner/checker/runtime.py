@@ -270,12 +270,14 @@ class Runtime:
         put back without using a try, in one bounded statement; the next process
         takes them at once. If that fails or times out, their leases bring them
         back later. A worker still in a call is abandoned with the process and
-        its result is dropped.
+        its result is dropped; kept model connections are then left for the
+        operating system to close, since closing one mid-read can block.
         """
         self.stop.set()
         deadline = time.monotonic() + grace
         for thread in self.threads_started:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        stragglers = [t.name for t in self.threads_started if t.is_alive()]
         with self.active_lock:
             unfinished = list(self.active.values())
         if unfinished:
@@ -289,6 +291,10 @@ class Runtime:
                 LOG.warning("could not release %d unfinished jobs (%s); their leases will expire",
                             len(unfinished), exc)
         close = getattr(self.transport, "close", None)
-        if close:
+        if stragglers:
+            # Closing a connection a worker is still reading from can block
+            # with no timeout; the operating system closes it at exit.
+            LOG.warning("abandoning %d threads still busy: %s", len(stragglers), ", ".join(stragglers))
+        elif close:
             close()  # kept model connections
         self.pool.close(timeout=POOL_CLOSE_SECONDS)

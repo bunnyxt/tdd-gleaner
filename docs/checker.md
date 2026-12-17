@@ -158,7 +158,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
   waiting on Bilibili or the model back in the queue (in one statement,
   without using a try), and up to 5 to close connections. The next process
   takes released jobs at once; any not released come back when their lease
-  expires. The result of a call still running at exit is dropped. Restarting
+  expires. The result of a call still running at exit is dropped, and its
+  model connection is left for the operating system to close. Restarting
   in the middle of a batch is safe: no job is lost or decided twice.
 - The emitter holds a PostgreSQL advisory lock on its connection, so only one
   process writes messages. If that connection breaks, it reconnects and takes

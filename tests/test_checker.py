@@ -831,6 +831,13 @@ class DatabaseTest(unittest.TestCase):
             unblock.wait(10)
             raise OSError("cut off")
 
+        closed = threading.Event()
+
+        def close():  # closing a connection mid-read can block with no timeout
+            closed.set()
+            unblock.wait(10)
+
+        stuck.close = close
         self.runtime.transport = stuck
 
         def work():
@@ -846,10 +853,19 @@ class DatabaseTest(unittest.TestCase):
         started = time.monotonic()
         self.runtime.shutdown(grace=0.5)
         self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(closed.is_set())
         self.assertEqual(self.q("SELECT status, tries, claim_token, not_before <= now() FROM job"),
                          [("pending", 0, None, True)])
         unblock.set()
         thread.join(10)
+
+    def test_clean_shutdown_closes_model_connections(self):
+        closed = []
+        transport = lambda *a: model_transport(self.probabilities)(*a)
+        transport.close = lambda: closed.append(1)
+        self.runtime.transport = transport
+        self.runtime.shutdown(grace=0.5)
+        self.assertEqual(closed, [1])
 
     def test_shutdown_keeps_the_newer_claim_of_a_reclaimed_job(self):
         from gleaner.checker import store
