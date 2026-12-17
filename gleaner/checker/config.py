@@ -80,8 +80,6 @@ class Config:
     lease_seconds: int = 300
     max_tries: int = 5
     retry_delay_seconds: float = 60.0
-    max_model_calls: Optional[int] = None
-    max_cost_usd: Optional[float] = None
     failure_window: int = 500
     max_failure_rate: float = 0.02
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -211,6 +209,9 @@ def load(path=None) -> Config:
 
     workers = data.get("workers", {})
     guards = data.get("guards", {})
+    removed = [k for k in ("max_model_calls", "max_cost_usd") if k in guards]
+    if removed:
+        raise ConfigError(f"guards: {', '.join(removed)} no longer exist; remove them")
     credentials = data.get("credentials")
     cfg = Config(
         path=path,
@@ -227,8 +228,6 @@ def load(path=None) -> Config:
         lease_seconds=int(workers.get("lease_seconds", 300)),
         max_tries=int(workers.get("max_tries", 5)),
         retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
-        max_model_calls=guards.get("max_model_calls"),
-        max_cost_usd=guards.get("max_cost_usd"),
         failure_window=int(guards.get("failure_window", 500)),
         max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
     )

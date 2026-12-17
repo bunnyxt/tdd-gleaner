@@ -17,7 +17,7 @@ from psycopg_pool import ConnectionPool
 from ..service import BilibiliService
 from . import store
 from .config import Config
-from .pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
+from .pipeline import AttemptLog, ProviderStop, fetch_snapshot, judge
 from .proxy import ProxyUnavailable
 
 LOG = logging.getLogger("gleaner.checker")
@@ -42,7 +42,7 @@ RATE_ENDPOINTS = ("video_view", "video_tags")
 
 
 class Guards:
-    """Process-wide pauses: rate limits, budget, provider stops and failure rate. Restart to clear."""
+    """Process-wide pauses: rate limits, provider stops and failure rate. Restart to clear."""
 
     def __init__(self, config: Config, emit: bool):
         self.config = config
@@ -103,17 +103,10 @@ class Guards:
         with self.lock:
             self.proxy_backoff = 0.0
 
-    def before_model_call(self) -> bool:
+    def model_call(self) -> None:
+        """Count one HTTP attempt to the model provider, retries included."""
         with self.lock:
-            cap = self.config.max_model_calls
-            if cap is not None and self.model_calls >= cap:
-                self.reasons.setdefault("budget", f"model call cap {cap} reached")
-                return False
-            if self.config.max_cost_usd is not None and self.cost_usd >= self.config.max_cost_usd:
-                self.reasons.setdefault("budget", f"cost cap ${self.config.max_cost_usd} reached")
-                return False
             self.model_calls += 1
-            return True
 
     def after(self, cost: Optional[float], failed: bool) -> None:
         with self.lock:
@@ -170,18 +163,16 @@ class Runtime:
         if snapshot.status == "ok":
             kwargs = {"transport": self.transport} if self.transport else {}
             try:
-                # Every HTTP attempt, retries included, counts against the call cap.
                 judgment = judge(self.config.checker, self.api_key, snapshot.input_text,
-                                 allow_call=self.guards.before_model_call, **kwargs)
+                                 on_call=self.guards.model_call, **kwargs)
             except ProxyUnavailable as exc:
                 # Not the video's fault: put the job back without using a try, and wait.
                 self.guards.proxy_unavailable(str(exc))
                 with self.pool.connection() as conn:
                     store.release(conn, claim, 30)
                 return True
-            except (ProviderStop, BudgetExhausted) as exc:
-                if isinstance(exc, ProviderStop):
-                    self.guards.pause("provider", str(exc))
+            except ProviderStop as exc:
+                self.guards.pause("provider", str(exc))
                 with self.pool.connection() as conn:
                     store.release(conn, claim, 0)
                 return True

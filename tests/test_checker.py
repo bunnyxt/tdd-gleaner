@@ -17,7 +17,7 @@ from pathlib import Path
 
 from gleaner.checker import decide as d
 from gleaner.checker.config import ConfigError, Policy, load
-from gleaner.checker.pipeline import AttemptLog, BudgetExhausted, ProviderStop, fetch_snapshot, judge
+from gleaner.checker.pipeline import AttemptLog, ProviderStop, fetch_snapshot, judge
 from gleaner.lab.providers import HttpResult
 from gleaner.service import ApiError
 
@@ -199,22 +199,21 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((j.status, j.attempts, j.probabilities), ("ok", 2, {"uses_voicebank": 0.5, "is_vocal_work": 0.6}))
         self.assertAlmostEqual(j.cost_usd, 100 * 0.042 / 1e6)
 
-    def test_budget_counts_every_attempt(self):
-        calls, allowed = [], [1]
+    def test_every_attempt_is_counted(self):
+        sent, counted = [], []
 
         def busy(url, headers, body, timeout):
-            calls.append(1)
+            sent.append(1)
             return HttpResult(503, b"busy", {})
 
-        def allow():
-            if allowed[0] <= 0:
-                return False
-            allowed[0] -= 1
-            return True
+        j = judge(_spec(), "k", "{}", transport=busy, sleep=lambda s: None, on_call=lambda: counted.append(1))
+        self.assertEqual((j.status, len(sent), len(counted)), ("server_error", 3, 3))
 
-        with self.assertRaises(BudgetExhausted):
-            judge(_spec(), "k", "{}", transport=busy, sleep=lambda s: None, allow_call=allow)
-        self.assertEqual(len(calls), 1)  # the retry was refused, not sent
+    def test_removed_spending_caps_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = write_config(d, guards={"max_cost_usd": None, "failure_window": 500})
+            with self.assertRaisesRegex(ConfigError, "max_cost_usd no longer exist"):
+                load(path)
 
 
 def _spec():
