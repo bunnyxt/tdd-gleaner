@@ -1,5 +1,6 @@
 """Run one foreground cron scheduler per runtime, with independent child budgets."""
 
+import heapq
 import os
 import signal
 import sys
@@ -15,6 +16,7 @@ from .history import History
 from .schedule import DEFAULT_ZONE, missed_slots, scheduler_lock, ticks
 
 
+MAX_CONCURRENCY = 10
 DRAIN_SECONDS = 30
 KILL_GRACE = 5
 
@@ -24,6 +26,7 @@ class Child:
     process: Popen
     run_id: str
     due: int
+    started_at: int
     expires: float
     reason: Optional[str] = None
     kill_at: Optional[float] = None
@@ -64,15 +67,16 @@ class Scheduler:
         # Only runners own cron slots. Their fetchers execute in the same child.
         self.runners = {name: runner for name, runner in instances(root).items() if runner.enabled}
         self.ticks = {name: ticks(runner.schedule, zone, now - 1) for name, runner in self.runners.items()}
-        self.upcoming = {}
+        self.upcoming = []
+        self.waiting_through = None
         for name in self.ticks:
             self.advance(name)
 
         self.history = History(root)
         self.interrupted = self.history.unfinished()
         self.reconcile()
-        slots = list(missed_slots(self.history, now)) + list(self.upcoming.items())
-        schedules = [(name, self.runners[name].schedule, zone, self.end) for name in self.upcoming]
+        slots = list(missed_slots(self.history, now)) + [(name, due) for due, name in self.upcoming]
+        schedules = [(name, self.runners[name].schedule, zone, self.end) for _, name in self.upcoming]
         self.history.replace_upcoming(now - 1, slots, schedules)
         if not self.runners:
             raise ValueError("no enabled runners")
@@ -82,23 +86,33 @@ class Scheduler:
         self.interrupted = [row for row in self.interrupted
                             if not recover_interrupted(self.history, row)]
 
-    def advance(self, name):
-        due = next(self.ticks[name])
-        if self.end is None or due < self.end:
-            self.upcoming[name] = due
-        else:
-            self.upcoming.pop(name, None)
+    def advance(self, name, *, started=None, through=None):
+        """Keep one heap entry per idle runner. Crossed slots never start a child."""
+        skipped = []
+        for due in self.ticks[name]:
+            if self.end is not None and due >= self.end:
+                break
+            if through is None or due > through:
+                heapq.heappush(self.upcoming, (due, name))
+                return [(name, due)], skipped
+            reason = "previous_pending" if due < started else "previous_running"
+            skipped.append((name, due, reason))
+        return [], skipped
+
+    def reschedule(self, name, started, now):
+        slots, skipped = self.advance(name, started=started, through=now)
+        self.history.plan(slots, skipped=skipped)
 
     def dispatch(self, name, due):
-        if self.history.has_run(name, due):
+        if self.history.decided(name, due):
+            # Same-second restart. A skip is final even though it has no run ID.
+            slots, _ = self.advance(name)
+            self.history.plan(slots)
             return
         now = int(time.time())
-        if self.stopping or now >= due + 60 or (self.end is not None and now >= self.end):
+        if self.stopping or (self.end is not None and now >= self.end):
+            self.history.plan([], missed=[(name, due)])
             return
-        if name in self.children:
-            self.history.record_outcome(name, due, now, "skipped", "runner already active")
-            return
-
         runner = self.runners[name]
         budget = runner.timeout_seconds
         if self.end is not None:
@@ -115,8 +129,9 @@ class Scheduler:
             process = Popen(command, cwd=self.root, start_new_session=True)
         except OSError as exc:
             self.history.record_outcome(name, due, now, "failed", f"unable to start child: {exc}")
+            self.reschedule(name, now, int(time.time()))
             return
-        self.children[name] = Child(process, run_id, due, time.monotonic() + budget)
+        self.children[name] = Child(process, run_id, due, now, time.monotonic() + budget)
 
     def reap(self, stop_by=float("inf")):
         for name, child in list(self.children.items()):
@@ -130,26 +145,36 @@ class Scheduler:
                 self.history.record_outcome(name, child.due, int(time.time()), child.reason or "failed", error)
                 if child.reason or code < 0:
                     preserve_interrupted(self.root, self.history.show(child.run_id))
+            self.reschedule(name, child.started_at, int(time.time()))
 
     def tick(self):
         self.reap()
         if self.interrupted:
             self.reconcile()
-        now = int(time.time())
-        new_slots = []
-        for name, due in list(self.upcoming.items()):
-            if self.stopping or due > now:
-                continue
-            # Record expired slots as missing, including after a machine sleep.
-            while name in self.upcoming and self.upcoming[name] <= now:
-                due = self.upcoming[name]
-                self.advance(name)
-                if name in self.upcoming:
-                    new_slots.append((name, self.upcoming[name]))
-                if now < due + 60:
-                    self.dispatch(name, due)
-        if new_slots:
-            self.history.plan(new_slots)
+        waiting = self.waiting_through
+        self.waiting_through = None
+        active = {row["fetcher_id"] for row in self.interrupted}
+        while self.upcoming and not self.stopping:
+            now = int(time.time())
+            due, name = self.upcoming[0]
+            if due > now:
+                break
+            ended = self.end is not None and now >= self.end
+            # Unobserved cron minutes after sleep are gaps. A slot already
+            # waiting for a process remains eligible regardless of its age.
+            missed = ended or (due + 60 <= now and (waiting is None or due > waiting))
+            if not missed and name not in active and len(self.children) + len(active) >= MAX_CONCURRENCY:
+                self.waiting_through = now
+                break
+            heapq.heappop(self.upcoming)
+            if missed:
+                slots, _ = self.advance(name)
+                self.history.plan(slots, missed=[(name, due)])
+            elif name in active:
+                slots, _ = self.advance(name)
+                self.history.plan(slots, skipped=[(name, due, "previous_running")])
+            else:
+                self.dispatch(name, due)
 
     def stop(self, signum, frame):
         self.stopping = True
@@ -177,6 +202,7 @@ def start(root, hours=None, zone=DEFAULT_ZONE):
         finally:
             try:
                 scheduler.drain()
+                scheduler.history.end_session()
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)

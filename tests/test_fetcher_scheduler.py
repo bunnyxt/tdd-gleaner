@@ -65,16 +65,88 @@ class SchedulerTest(unittest.TestCase):
         command = self.spawn.call_args.args[0]
         self.assertGreater(int(command[command.index("--deadline") + 1]), BASE + 300)
         scheduler.children["beta"].process.poll.return_value = 0
+        self.tick(scheduler, 299)
         self.tick(scheduler, 300)
         self.assertEqual(self.spawn.call_count, 3)
-        skip = self.history.history("alpha", BASE, self.now + 1)[0]
-        self.assertEqual((skip["status"], skip["scheduled_at"]), ("skipped", BASE + 300))
+        self.assertEqual(self.history.status("alpha", BASE, self.now + 1)["totals"]["skipped"], 0)
         scheduler.children["alpha"].process.poll.return_value = 0
         self.tick(scheduler, 420)
+        skip = self.history.history("alpha", BASE, self.now + 1)[0]
+        self.assertEqual((skip["status"], skip["scheduled_at"]), ("skipped", BASE + 300))
+        self.assertEqual(skip["skip_reason"], "previous_running")
         self.assertEqual(self.spawn.call_count, 3)
         self.tick(scheduler, 600)
         self.assertEqual(scheduler.children["alpha"].due, BASE + 600)
         self.kill.assert_not_called()
+
+    def test_one_late_run_accounts_for_both_waiting_and_running_overlaps(self):
+        names = {"alpha"} | {f"recent-keyword_demo-{i}" for i in range(10)}
+        for name in names:
+            self.configure(name, timeout_seconds=1800)
+        scheduler = Scheduler(self.root, BASE, zone="UTC")
+        scheduler.tick()
+        self.assertEqual(len(scheduler.children), 10)
+        waiting, = names.difference(scheduler.children)
+        self.tick(scheduler, 90)
+        pending, = self.history.history(waiting, BASE, BASE + 91)
+        self.assertEqual((pending["status"], pending["run_id"]), ("pending", None))
+
+        self.tick(scheduler, 390)
+        next(iter(scheduler.children.values())).process.poll.return_value = 1
+        self.tick(scheduler, 420)
+        child = scheduler.children[waiting]
+        self.assertEqual(child.due, BASE)
+        self.tick(scheduler, 630)
+        self.history.finish(dict(fetcher_id=waiting, run_id=child.run_id, scheduled_at=BASE,
+                                 started_at=BASE + 420, finished_at=BASE + 660, status="complete",
+                                 requests=1, failed_attempts=0, candidates=0, locally_queued=0),
+                            self.root / waiting / child.run_id)
+        child.process.poll.return_value = 0
+        self.tick(scheduler, 660)
+        rows = self.history.history(waiting, BASE, BASE + 661)
+        self.assertEqual([(r["scheduled_at"] - BASE, r["status"]) for r in rows],
+                         [(600, "skipped"), (300, "skipped"), (0, "complete")])
+        self.assertEqual([r["skip_reason"] for r in rows[:2]], ["previous_running", "previous_pending"])
+        for row in rows[:2]:
+            self.assertEqual((row["run_id"], row["started_at"], row["finished_at"]), (None, None, None))
+        summary = self.history.status(waiting, BASE, BASE + 661)["instances"][waiting]
+        self.assertEqual((summary["planned"], summary["skipped"], summary["missing"]), (3, 2, 0))
+        self.assertEqual(summary["next_scheduled_at"], BASE + 900)
+
+    def test_restart_preserves_missed_slots_despite_manual_run_and_schedule_change(self):
+        Scheduler(self.root, BASE - 1, zone="UTC")
+        self.history.start("alpha", "manual", BASE + 300, None)
+        self.configure("alpha", schedule="0 * * * *")
+        Scheduler(self.root, BASE + 601, zone="UTC")
+        rows = self.history.history("alpha", BASE, BASE + 602)
+        scheduled = [row for row in rows if row["scheduled_at"] is not None]
+        self.assertEqual([row["scheduled_at"] - BASE for row in scheduled], [600, 300, 0])
+        self.assertTrue(all(r["status"] == "missing" and r["run_id"] is None for r in scheduled))
+        totals = self.history.status("alpha", BASE, BASE + 602)["totals"]
+        self.assertEqual((totals["manual"], totals["missing"], totals["skipped"]), (1, 3, 0))
+
+    def test_restart_at_exact_skipped_slot_never_replays_it(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        scheduler.children["alpha"].process.poll.return_value = 1
+        self.tick(scheduler, 300)
+        self.tick(Scheduler(self.root, BASE + 300), 300)
+        self.assertEqual(self.spawn.call_count, 1)
+        latest, first = self.history.history("alpha", BASE, BASE + 301)
+        self.assertEqual((latest["status"], latest["skip_reason"], latest["run_id"]),
+                         ("skipped", "previous_running", None))
+        self.assertEqual(first["status"], "failed")
+
+    def test_slot_first_seen_after_a_clock_jump_is_missing_even_at_capacity(self):
+        for i in range(9):
+            self.configure(f"busy-{i}")
+        self.configure("late", schedule="1-59/5 * * * *")
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.tick(scheduler, 150)
+        row, = self.history.history("late", BASE, BASE + 151)
+        self.assertEqual((row["scheduled_at"], row["status"]), (BASE + 60, "missing"))
+        self.assertEqual(len(scheduler.children), 10)
 
     def test_timeout_escalates_then_allows_the_next_slot(self):
         scheduler = Scheduler(self.root, BASE)
@@ -88,6 +160,7 @@ class SchedulerTest(unittest.TestCase):
         scheduler.children["alpha"].process.poll.return_value = -9
         self.tick(scheduler, 486)
         self.assertEqual(self.history.show(reserved)["status"], "timed_out")
+        self.assertEqual(self.history.history("alpha", BASE, BASE + 487)[0]["skip_reason"], "previous_running")
         self.assertFalse(scheduler.children)
         self.tick(scheduler, 600)
         self.assertEqual(self.spawn.call_count, 2)
@@ -115,7 +188,7 @@ class SchedulerTest(unittest.TestCase):
         self.configure("removed", enabled=False)
         self.configure(schedule="*/20 * * * *")
         scheduler = Scheduler(self.root, BASE + 660)
-        self.assertEqual(scheduler.upcoming, {"alpha": BASE + 1200})
+        self.assertEqual(scheduler.upcoming, [(BASE + 1200, "alpha")])
         self.tick(scheduler, 660)
         self.spawn.assert_not_called()
         rows = self.history.history("alpha", BASE, BASE + 661)

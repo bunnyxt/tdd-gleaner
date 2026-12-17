@@ -124,9 +124,16 @@ Run one scheduler per runtime. It uses five-field cron expressions in
 `tdd-gl fetcher start --timezone UTC --hours 4` for a bounded session.
 The duration starts when the process starts. Each invocation computes a
 fresh schedule. Stop the running scheduler before switching versions.
-Each runner has one upcoming slot. On restart, elapsed slots under the
-previous schedule remain visible as gaps. Only the new schedule controls
-future executions. Already started slots are never replayed.
+Each idle runner has one upcoming slot. The scheduler starts at most ten
+children at once. At capacity it leaves due slots in time order until a
+child exits. Waiting does not consume the execution timeout. A manual
+`run` is outside this scheduler limit.
+
+On restart the scheduler reconciles elapsed slots using the previous
+schedule, then applies the new configuration. It never replays started
+or skipped slots. The first use of the new history index adds a column to
+`slots` in place. Back up the stopped runtime before upgrading if you
+need to roll back to an older writer.
 
 Rolling keyword and uploader runs use the time between the last two cron
 slots up to and including the query cutoff. The manifest records this as
@@ -147,9 +154,12 @@ explicit windows when necessary.
 Set optional top-level `timeout_seconds` alongside `schedule` to override
 the scheduled run budget. Defaults are 240 seconds for keywords and rankings
 and 540 seconds for uploader lists. HTTP timeouts are configured separately.
-With a five-minute schedule and a 480-second run budget, a job still running
-at minute five keeps its budget. The new slot is recorded as `skipped` and
-is never queued. Minute ten remains eligible.
+After a child exits, the scheduler records any intervening slots as
+`skipped` and takes the next future time from the original schedule.
+For example, a five-minute job due at 12:00 starts at 12:07 and exits at
+12:11. The 12:05 slot has `skip_reason=previous_pending`, the 12:10 slot
+has `skip_reason=previous_running`, and the next start is due at 12:15.
+Neither skipped slot creates a run or triggers a catch-up request.
 
 Runner processes stop requesting pages shortly before the run limit to save partial
 observations. The scheduler sends SIGTERM to a stuck process group at the
@@ -226,9 +236,12 @@ tdd-gl fetcher trace 10001
 ```
 
 The shared `schedule-history.sqlite` indexes planned and actual runs. JSON
-timestamps for schedule and run times are Unix seconds. A planned slot with
-no start is pending for one minute and then missing. A manual run leaves that
-slot unfilled. Unfiltered reports describe runners. Pass a logical uploader
+timestamps for schedule and run times are Unix seconds. A slot waiting for
+capacity stays `pending` even after its cron minute. A slot missed during
+downtime has status `missing` after reconciliation. Neither state implies
+an empty API response. A manual run leaves the slot unfilled. Skipped slots
+have no run ID or execution timestamps. Older skip records keep their IDs.
+Unfiltered reports describe runners. Pass a logical uploader
 ID to `history` or `status` to follow that MID across runners. These queries
 report recorded observations only. Check runner history for missed slots,
 skips and hard timeouts. `trace` shows both IDs for each observation and

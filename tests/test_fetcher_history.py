@@ -127,7 +127,7 @@ class HistoryTest(unittest.TestCase):
 
     def test_manual_and_skipped_runs_do_not_hide_missed_slots(self):
         slots = [("alpha", 100), ("alpha", 200), ("beta", 200), ("alpha", 290), ("beta", 300)]
-        self.history.plan(slots)
+        self.history.replace_upcoming(250, slots)
         self.history.plan(slots)
         self.history.start("alpha", "manual", 101, None)
         self.history.start("alpha", "busy", 201, 200)
@@ -147,6 +147,26 @@ class HistoryTest(unittest.TestCase):
         self.assertIsNone(rows[-1]["run_id"])
         self.assertIsNone(rows[-1]["candidates"])
         self.assertEqual(history.show("manual")["status"], "running")
+
+    def test_previous_slot_schema_and_legacy_skip_remain_readable(self):
+        root = self.root / "legacy"
+        root.mkdir()
+        db = sqlite3.connect(root / "schedule-history.sqlite")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE slots(fetcher_id TEXT, scheduled_at INTEGER, PRIMARY KEY(fetcher_id, scheduled_at));
+            INSERT INTO slots VALUES ('alpha', 100), ('alpha', 200);
+        """)
+        history = History(root)
+        history.finish(dict(fetcher_id="alpha", run_id="old", scheduled_at=100, started_at=100,
+                            finished_at=100, status="skipped", requests=0, failed_attempts=0,
+                            candidates=None, locally_queued=0), root / "old")
+        history.plan([("alpha", 400)], skipped=[("alpha", 300, "previous_pending")])
+        rows = History(root).history("alpha", 0, 401)
+        self.assertEqual([(r["status"], r["run_id"]) for r in rows],
+                         [("pending", None), ("skipped", None), ("missing", None), ("skipped", "old")])
+        history.end_session()
+        self.assertEqual(history.history("alpha", 400, 401)[0]["status"], "missing")
 
     def test_replay_and_cross_instance_trace(self):
         self.history.plan([("alpha", 100), ("beta", 100), ("alpha", 200), ("later", 300)])
@@ -189,30 +209,32 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(self.history.show("first")["status"], "complete")
 
     def test_scheduler_outcomes_without_a_child_are_idempotent(self):
-        self.history.plan([("alpha", 100), ("alpha", 200), ("beta", 100)])
+        self.history.plan([("alpha", 100), ("alpha", 200)], missed=[("beta", 100)])
         self.history.start("alpha", "manual", 100, None)
-        self.assertFalse(self.history.has_run("alpha", 100))
-        self.history.record_outcome("alpha", 100, 102, "skipped", "busy")
+        self.assertFalse(self.history.decided("alpha", 100))
+        self.history.plan([], skipped=[("alpha", 100, "previous_running")])
+        self.history.plan([], skipped=[("alpha", 100, "previous_pending")])
         self.history.record_outcome("alpha", 100, 105, "failed", "duplicate event")
-        self.assertFalse(self.history.has_run("beta", 100))
-        self.assertFalse(self.history.has_run("alpha", 200))
+        self.assertFalse(self.history.decided("beta", 100))
+        self.assertFalse(self.history.decided("alpha", 200))
+        self.history.start("alpha", "launch", 200, 200)
         self.history.record_outcome("alpha", 200, 201, "failed", "launch failed")
         history = History(self.root)
-        self.assertTrue(history.has_run("alpha", 100))
+        self.assertTrue(history.decided("alpha", 100))
         rows = history.history("alpha", 100, 300)
         self.assertEqual(len(rows), 3)
         skipped = next(row for row in rows if row["scheduled_at"] == 100)
-        detail = history.show(skipped["run_id"])
-        self.assertEqual((detail["started_at"], detail["finished_at"]), (102, 102))
-        self.assertEqual((detail["status"], detail["error"]), ("skipped", "busy"))
-        self.assertIsNone(detail["directory"])
+        self.assertEqual((skipped["status"], skipped["skip_reason"]), ("skipped", "previous_running"))
+        self.assertIsNone(skipped["run_id"])
+        self.assertIsNone(skipped["directory"])
+        self.assertEqual(history.show("launch")["status"], "failed")
         self.assertEqual(history.show("manual")["status"], "running")
         totals = history.status(None, 100, 300)["totals"]
         self.assertEqual((totals["skipped"], totals["failed"], totals["missing"]), (1, 1, 1))
 
     def test_timeout_preserves_run_identity_and_archived_results(self):
         self.history.start("alpha", "first", 103, 100)
-        self.assertTrue(self.history.has_run("alpha", 100))
+        self.assertTrue(self.history.decided("alpha", 100))
         self.history.record_outcome("alpha", 100, 180, "timed_out", "deadline")
         self.history.record_outcome("alpha", 100, 181, "failed", "late child exit")
         self.archive("alpha", 200, "second", [41], [41])
@@ -235,7 +257,7 @@ class HistoryTest(unittest.TestCase):
         self.history.replace_upcoming(200, [("alpha", 100), ("added", 150), ("new", 400)])
         rows = self.history.history(None, 0, 500)
         self.assertEqual([r["scheduled_at"] for r in rows], [400, 200, 150, 100])
-        self.assertTrue(all(r["status"] == "missing" for r in rows))
+        self.assertEqual([r["status"] for r in rows], ["pending", "missing", "missing", "missing"])
         with self.assertRaises(sqlite3.IntegrityError):
             self.history.replace_upcoming(200, [("other", 250), ("invalid", None)])
         self.assertEqual(self.history.history(None, 0, 500), rows)

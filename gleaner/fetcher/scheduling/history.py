@@ -3,9 +3,9 @@
 import json
 import re
 import sqlite3
-import uuid
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +17,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
     fetcher_id TEXT NOT NULL,
     scheduled_at INTEGER NOT NULL,
+    decision TEXT,
     PRIMARY KEY (fetcher_id, scheduled_at)
 );
 CREATE INDEX IF NOT EXISTS slots_by_time ON slots(scheduled_at);
@@ -134,6 +135,17 @@ class History:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._connect() as db:
             db.executescript(_SCHEMA)
+            # Older indexes only stored the time. Keep their runs and slot keys.
+            if not self._has_decisions(db):
+                db.execute("BEGIN IMMEDIATE")
+                if not self._has_decisions(db):
+                    db.execute("ALTER TABLE slots ADD COLUMN decision TEXT")
+            db.execute("""CREATE INDEX IF NOT EXISTS pending_slots ON slots(scheduled_at)
+                          WHERE decision='pending'""")
+
+    @staticmethod
+    def _has_decisions(db):
+        return any(row["name"] == "decision" for row in db.execute("PRAGMA table_info(slots)"))
 
     @contextmanager
     def _connect(self):
@@ -143,9 +155,25 @@ class History:
             with db:
                 yield db
 
-    def plan(self, slots: list) -> None:
+    @staticmethod
+    def _write_slots(db, rows):
+        # A pending slot can be resolved once. Never overwrite a prior decision.
+        db.executemany("""
+            INSERT INTO slots(fetcher_id, scheduled_at, decision) VALUES (?, ?, ?)
+            ON CONFLICT(fetcher_id, scheduled_at) DO UPDATE SET decision=excluded.decision
+            WHERE slots.decision='pending'
+        """, rows)
+
+    def plan(self, slots, *, skipped=(), missed=()) -> None:
+        """Publish crossed slots and the next pending slot in one transaction."""
         with self._connect() as db:
-            db.executemany("INSERT OR IGNORE INTO slots VALUES (?, ?)", slots)
+            self._write_slots(db, chain(skipped, ((name, due, None) for name, due in missed),
+                                        ((name, due, "pending") for name, due in slots)))
+
+    def end_session(self):
+        """An unstarted slot is no longer waiting once its scheduler exits."""
+        with self._connect() as db:
+            db.execute("UPDATE slots SET decision=NULL WHERE decision='pending'")
 
     def previous_schedules(self):
         """Keep enough of the previous cron settings to account for downtime."""
@@ -160,14 +188,20 @@ class History:
         with self._connect() as db:
             db.execute("DELETE FROM schedules")
             db.executemany("INSERT INTO schedules VALUES (?, ?, ?, ?)", schedules)
-            db.execute("DELETE FROM slots WHERE scheduled_at > ?", (now,))
-            db.executemany("""INSERT INTO slots(fetcher_id, scheduled_at) VALUES (?, ?)
-                              ON CONFLICT(fetcher_id, scheduled_at) DO NOTHING""", slots)
+            db.execute("UPDATE slots SET decision=NULL WHERE decision='pending'")
+            db.execute("DELETE FROM slots WHERE scheduled_at > ? AND decision IS NULL", (now,))
+            self._write_slots(db, ((name, due, "pending" if due is not None and due > now else None)
+                                   for name, due in slots))
 
-    def has_run(self, fetcher_id: str, scheduled_at: int) -> bool:
+    def decided(self, fetcher_id: str, scheduled_at: int) -> bool:
         with self._connect() as db:
-            return db.execute("SELECT 1 FROM runs WHERE fetcher_id=? AND scheduled_at=? LIMIT 1",
-                              (fetcher_id, scheduled_at)).fetchone() is not None
+            return db.execute("""
+                SELECT 1 FROM runs WHERE fetcher_id=?1 AND scheduled_at=?2
+                UNION ALL
+                SELECT 1 FROM slots WHERE fetcher_id=?1 AND scheduled_at=?2
+                  AND decision IN ('previous_pending', 'previous_running')
+                LIMIT 1
+            """, (fetcher_id, scheduled_at)).fetchone() is not None
 
     def unfinished(self):
         with self._connect() as db:
@@ -178,6 +212,10 @@ class History:
         with self._connect() as db:
             db.execute("""INSERT INTO runs(fetcher_id, run_id, started_at, scheduled_at)
                           VALUES (?, ?, ?, ?)""", (fetcher_id, run_id, started, scheduled))
+            if scheduled is not None:
+                db.execute("""UPDATE slots SET decision=NULL
+                              WHERE fetcher_id=? AND scheduled_at=? AND decision='pending'""",
+                           (fetcher_id, scheduled))
 
     def interrupted(self, run_id, now, requests, failed_attempts):
         """Manual runs have no scheduled slot. Close only the interrupted run."""
@@ -188,22 +226,14 @@ class History:
 
     def record_outcome(self, fetcher_id: str, scheduled_at: int, now: int,
                        status: str, error: str) -> None:
-        """Close a reserved run or record a skip without overwriting a finished result."""
-        if status not in ("skipped", "timed_out", "failed") or scheduled_at is None:
-            raise ValueError("expected a scheduled skip, timeout or failure")
+        """Close a reserved run without overwriting a finished result."""
+        if status not in ("timed_out", "failed") or scheduled_at is None:
+            raise ValueError("expected a scheduled timeout or failure")
         with self._connect() as db:
-            # The update acquires the write lock before checking for a missing run.
-            changed = db.execute("""
+            db.execute("""
                 UPDATE runs SET status=?, finished_at=?, error=?
                 WHERE fetcher_id=? AND scheduled_at=? AND status='running'
             """, (status, now, error, fetcher_id, scheduled_at))
-            if not changed.rowcount:
-                db.execute("""
-                    INSERT INTO runs(run_id, fetcher_id, scheduled_at, started_at, finished_at, status, error)
-                    SELECT ?, ?, ?, ?, ?, ?, ?
-                    WHERE NOT EXISTS (SELECT 1 FROM runs WHERE fetcher_id=? AND scheduled_at=?)
-                """, (uuid.uuid4().hex, fetcher_id, scheduled_at, now, now, status, error,
-                      fetcher_id, scheduled_at))
 
     def finish(self, manifest: dict, directory: Path) -> None:
         """Index a sealed result, including after an interrupted index update."""
@@ -273,12 +303,12 @@ class History:
         # An unobserved slot has no run ID. A manual run can never fill it.
         rows = db.execute("""
             WITH events AS (
-                SELECT run_id, fetcher_id, scheduled_at FROM runs
+                SELECT run_id, fetcher_id, scheduled_at, NULL AS decision FROM runs
                 WHERE COALESCE(scheduled_at, started_at) >= :since
                   AND COALESCE(scheduled_at, started_at) < :now
                   AND (:id IS NULL OR fetcher_id=:id)
                 UNION ALL
-                SELECT NULL, s.fetcher_id, s.scheduled_at FROM slots s
+                SELECT NULL, s.fetcher_id, s.scheduled_at, s.decision FROM slots s
                 WHERE s.scheduled_at >= :since AND s.scheduled_at < :now
                   AND (:id IS NULL OR s.fetcher_id=:id)
                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.fetcher_id=s.fetcher_id
@@ -286,8 +316,10 @@ class History:
             )
             SELECT e.fetcher_id, e.fetcher_id AS runner_id, e.scheduled_at, e.run_id, r.started_at, r.finished_at,
                    CASE WHEN e.scheduled_at IS NULL THEN 'manual' ELSE 'scheduled' END AS trigger,
-                   COALESCE(r.status, CASE WHEN e.scheduled_at + 60 > :now THEN 'pending'
-                                          ELSE 'missing' END) AS status,
+                   COALESCE(r.status, CASE WHEN e.decision='pending' THEN 'pending'
+                                           WHEN e.decision IS NULL THEN 'missing'
+                                           ELSE 'skipped' END) AS status,
+                   NULLIF(e.decision, 'pending') AS skip_reason,
                    r.requests, r.failed_attempts, r.candidates, r.locally_queued, r.error, r.directory
             FROM events e LEFT JOIN runs r ON r.run_id=e.run_id
             ORDER BY COALESCE(e.scheduled_at, r.started_at) DESC, e.fetcher_id, e.run_id
