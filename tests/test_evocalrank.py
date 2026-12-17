@@ -38,13 +38,50 @@ class EvocalrankTest(unittest.TestCase):
         hits, windows = template.fetch(100, pages)
         return template, hits, windows, pages.attempts
 
-    def test_only_explicit_distinct_issue_numbers(self):
+    def test_config_requires_discovery_or_explicit_distinct_issue_numbers(self):
         for issues in (None, [], "1", [1, 1], [True], [0], [-1], [1.0], ["1"], [{}]):
             with self.subTest(issues=issues), self.assertRaises(ValueError):
                 Evocalrank({"issues": issues})
-        for params in (None, {}, {"issues": [1], "extra": True}):
+        for params in (None, {}, {"issues": [1], "extra": True}, {"discover_latest": False},
+                       {"discover_latest": 1}, {"discover_latest": "false"},
+                       {"discover_latest": True, "issues": None}):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 Evocalrank(params)
+
+    def test_discovery_uses_the_sunday_cutoff_and_merges_explicit_issues(self):
+        # Sunday 2030-01-06 at 08:00 in UTC+8.
+        cutoff = 1893888000
+        for offset, expected in [(-1, 908), (0, 909), (86400, 909), (604800, 910)]:
+            with self.subTest(offset=offset):
+                template = Evocalrank({"discover_latest": True, "issues": [expected, 2]})
+                template.initialize(self.db)
+                issues = [expected, expected - 1, 2]
+                pages = FakePages({i: ranking(i) for i in issues})
+                hits, windows = template.fetch(cutoff + offset, pages)
+                self.assertEqual([w["issue"] for w in windows], issues)
+                self.assertEqual([o["issue"] for o in hits["10"]], issues)
+                self.assertEqual([a["issue"] for a in pages.attempts], issues)
+
+    def test_delayed_issue_remains_eligible_across_rollover(self):
+        def discover(end, replies):
+            template = Evocalrank({"discover_latest": True})
+            template.initialize(self.db)
+            pages = FakePages(replies)
+            hits, windows = template.fetch(end, pages)
+            new = template.select_new(self.db, hits)
+            with self.db:
+                template.on_exported(self.db, "run", new)
+            return [(w["issue"], w["status"]) for w in windows], set(new)
+
+        cutoff = 1893888000
+        result, new = discover(cutoff, {909: None, 908: ranking(908)})
+        self.assertEqual(result, [(909, "failed"), (908, "complete")])
+        self.assertEqual(len(new), 2)
+        self.assertEqual(discover(cutoff + 1, {909: ranking(908)}), ([(909, "failed")], set()))
+        result, new = discover(cutoff + 604800, {910: ranking(910), 909: ranking(909)})
+        self.assertEqual(result, [(910, "complete"), (909, "complete")])
+        self.assertEqual(new, set())
+        self.assertEqual(discover(cutoff + 604801, {}), ([], set()))
 
     def test_keep_all_appearances_and_original_issue_metadata(self):
         old = ranking(3, legacy=True, collect_start=1, generate_timestamp=2)

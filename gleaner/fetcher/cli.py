@@ -1,4 +1,4 @@
-"""Command line for registered runners, logical fetchers and schedule history."""
+"""Command line for registered instances and schedule history."""
 
 import argparse
 import json
@@ -12,10 +12,10 @@ from dataclasses import asdict, replace
 from zoneinfo import ZoneInfoNotFoundError
 
 from ..util import private_directory
-from .config import instances
+from .config import instances, scheduled_instance
 from .execution.runner import run_instance
 from .scheduling.history import History
-from .scheduling.schedule import DEFAULT_ZONE, planned_interval
+from .scheduling.schedule import DEFAULT_ZONE, planned_interval, ticks
 from .scheduling.scheduler import KILL_GRACE, start
 
 
@@ -31,25 +31,26 @@ def parser(prog):
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
                      help="private runtime directory (or GLEANER_FETCHER_ROOT)")
     commands = cli.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="list registered runners and their fetchers")
+    listing = commands.add_parser("list", help="list registered instances and upcoming slots")
     validate = commands.add_parser("validate", help="check the registry and template parameters")
-    validate.add_argument("id", nargs="?", metavar="runner_id")
-    run = commands.add_parser("run", help="run one runner and its fetchers once")
-    run.add_argument("id", metavar="runner_id")
+    validate.add_argument("id", nargs="?", metavar="instance_id")
+    run = commands.add_parser("run", help="run one instance once")
+    run.add_argument("id", metavar="instance_id")
     run.add_argument("--start", type=int, help="inclusive publication time in Unix seconds (requires --end)")
     run.add_argument("--end", type=int, help="exclusive publication time in Unix seconds (requires --start)")
-    run.add_argument("--pages", type=int, help="page budget per fetcher for this manual window only")
+    run.add_argument("--pages", type=int, help="page budget per instance for this manual window only")
     run.add_argument("--scheduled-at", type=int, help=argparse.SUPPRESS)
     run.add_argument("--deadline", type=int, help=argparse.SUPPRESS)
     run.add_argument("--schedule-sha256", help=argparse.SUPPRESS)
     run.add_argument("--run-id", help=argparse.SUPPRESS)
+    run.add_argument("--config-file", help=argparse.SUPPRESS)
     scheduler = commands.add_parser("start", help="run the foreground scheduler until stopped")
-    for command in (run, scheduler):
+    for command in (listing, run, scheduler):
         command.add_argument("--timezone", default=DEFAULT_ZONE, help="cron time zone (default: %(default)s)")
     scheduler.add_argument("--hours", type=int, help="stop scheduling after this many hours")
     for verb in ("history", "status"):
         query = commands.add_parser(verb)
-        query.add_argument("id", nargs="?", help="runner ID or logical fetcher ID")
+        query.add_argument("id", nargs="?", metavar="instance_id", help="instance ID")
         query.add_argument("--since", default="24h")
         if verb == "history":
             query.add_argument("--issues", action="store_true")
@@ -65,7 +66,8 @@ def manual_window(args, template):
         raise ValueError("provide --start and --end together")
     if not 0 < args.start < args.end:
         raise ValueError("expected positive Unix seconds with --start before --end")
-    if any(v is not None for v in (args.scheduled_at, args.deadline, args.run_id, args.schedule_sha256)):
+    if any(v is not None for v in (args.scheduled_at, args.deadline, args.run_id,
+                                   args.schedule_sha256, args.config_file)):
         raise ValueError("--start and --end cannot be used with a scheduled run")
     if template not in ("recent-keyword", "recent-uploader"):
         raise ValueError(f"{template} does not support --start and --end")
@@ -75,27 +77,35 @@ def manual_window(args, template):
 def execute(root, args):
     command = args.command
     if command in ("list", "validate"):
-        runners = instances(root)
-        selected = getattr(args, "id", None)
-        if selected is not None and selected not in runners:
-            raise ValueError(f"no matching runner: {selected}")
-        return [dict(asdict(runner), runner_id=runner.runner_id,
-                     fetcher_ids=[f.fetcher_id for f in runner.fetchers])
-                for runner in runners.values() if selected is None or runner.name == selected]
+        registered = instances(root, getattr(args, "id", None))
+        now = int(time.time())
+        rows = []
+        for instance in registered.values():
+            row = asdict(instance)
+            if command == "list":
+                row["next_scheduled_at"] = (next(ticks(instance.schedule, args.timezone, now, instance.instance_id))
+                                            if instance.enabled else None)
+            rows.append(row)
+        return rows
     if command == "run":
-        runner = instances(root, args.id)[args.id]
-        window = manual_window(args, runner.template)
+        if args.config_file:
+            if not args.run_id or args.scheduled_at is None or not args.schedule_sha256:
+                raise ValueError("missing scheduler reservation")
+            instance = scheduled_instance(root, args.id, args.config_file, os.environ.get("GLEANER_SCHEDULED_INSTANCE"))
+        else:
+            instance = instances(root, args.id)[args.id]
+        window = manual_window(args, instance.template)
         if args.pages is not None:
             if window is None or args.pages < 1:
                 raise ValueError("--pages requires a positive integer and both --start and --end")
-            runner = replace(runner, params=dict(runner.params, pages=args.pages))
-        if args.schedule_sha256 and args.schedule_sha256 != runner.schedule_digest:
+            instance = replace(instance, params=dict(instance.params, pages=args.pages))
+        if args.schedule_sha256 and args.schedule_sha256 != instance.schedule_digest:
             raise ValueError(f"restart the scheduler to apply scheduling changes for {args.id}")
         cadence = None
-        if window is None and runner.template in ("recent-keyword", "recent-uploader"):
+        if window is None and instance.template in ("recent-keyword", "recent-uploader"):
             cutoff = args.scheduled_at or int(time.time())
-            cadence = planned_interval(runner.schedule, args.timezone, cutoff)
-        result = run_instance(root, runner, args.scheduled_at, deadline=args.deadline,
+            cadence = planned_interval(instance.schedule, args.timezone, cutoff)
+        result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline,
                               run_id=args.run_id, window=window, interval_seconds=cadence)
         return {k: v for k, v in result.items() if k not in ("attempts", "params")}
     if command == "start":

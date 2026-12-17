@@ -14,7 +14,7 @@ from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.schedule import planned_interval, scheduler_lock
 from gleaner.fetcher.scheduling.scheduler import Scheduler, start
 from gleaner.util import sha256_file
-from tests.test_fetcher_delivery import search
+from tests.test_fetcher_delivery import archive, search
 
 
 # A minute aligned to both five- and ten-minute expressions.
@@ -54,6 +54,61 @@ class SchedulerTest(unittest.TestCase):
         self.elapsed = elapsed
         scheduler.tick()
 
+    def test_interval_list_dispatch_and_skips_use_the_same_per_mid_phase(self):
+        self.configure(template="recent-uploader", schedule={"interval": "5m"}, params={"mids": [1, "002"]})
+        cli = parser("tdd-gl")
+        listed = execute(self.root, cli.parse_args(["list", "--timezone", "UTC"]))
+        plan = sorted((row["next_scheduled_at"], row["instance_id"]) for row in listed)
+        first, other = "recent-uploader_2", "recent-uploader_1"
+        self.assertEqual(plan, [(BASE + 29, first), (BASE + 236, other)])
+        scheduler = Scheduler(self.root, BASE)
+        self.assertEqual(sorted(scheduler.upcoming), plan)
+        self.tick(scheduler, 28)
+        self.spawn.assert_not_called()
+        self.tick(scheduler, 31)
+        self.assertEqual(set(scheduler.children), {first})
+        args = cli.parse_args(self.spawn.call_args.args[0][5:])
+        config = self.root / "service.json"
+        config.write_text(json.dumps(dict(workers=[dict(id="example", url="https://example.invalid")])))
+        with patch.dict("os.environ", self.spawn.call_args.kwargs["env"], GLEANER_BILIBILI_CONFIG=str(config)), \
+                patch("gleaner.fetcher.execution.pages.send", return_value=archive(1, 1, (7, BASE))):
+            result = execute(self.root, args)
+        self.assertEqual((result["interval_seconds"], result["windows"][0]["end"]), (300, BASE + 29))
+        self.assertEqual((result["instance_id"], result["locally_queued"]), (first, 1))
+        scheduler.children[first].process.poll.return_value = 0
+        self.tick(scheduler, 236)
+        self.assertEqual(set(scheduler.children), {other})
+        self.tick(scheduler, 329)
+        self.assertEqual(set(scheduler.children), {first, other})
+        scheduler.children[other].process.poll.return_value = 1
+        self.tick(scheduler, 539)
+        rows = self.history.history(other, BASE, self.now + 1)
+        self.assertEqual([(r["scheduled_at"] - BASE, r["status"]) for r in rows],
+                         [(536, "skipped"), (236, "failed")])
+        self.assertEqual(rows[0]["skip_reason"], "previous_running")
+        self.assertEqual(scheduler.upcoming, [(BASE + 836, other)])
+
+    def test_interval_downtime_uses_previous_frequency_across_a_roster_move(self):
+        self.configure(template="recent-uploader", schedule={"interval": "5m"}, params={"mid": 2})
+        Scheduler(self.root, BASE)
+        self.configure(enabled=False)
+        self.configure("beta", template="recent-uploader", schedule={"cron": "0 * * * *"}, params={"mids": [2]})
+        name = "recent-uploader_2"
+        scheduler = Scheduler(self.root, BASE + 630, zone="UTC")
+        self.assertEqual(scheduler.upcoming, [(BASE + 2400, name)])
+        rows = self.history.history(name, BASE, BASE + 631)
+        self.assertEqual([r["scheduled_at"] - BASE for r in rows], [629, 329, 29])
+        self.assertTrue(all(r["status"] == "missing" and r["run_id"] is None for r in rows))
+
+    def test_subminute_interval_after_sleep_uses_the_latest_slot(self):
+        self.configure(schedule={"interval": "10s"})
+        scheduler = Scheduler(self.root, BASE)
+        due, _ = scheduler.upcoming[0]
+        self.tick(scheduler, due - BASE + 75)
+        self.assertEqual(scheduler.children["alpha"].due, due + 70)
+        totals = self.history.status("alpha", BASE, self.now + 1)["totals"]
+        self.assertEqual((totals["missing"], totals["running"], totals["skipped"]), (7, 1, 0))
+
     def test_overlapping_slots_skip_only_the_busy_instance_and_never_queue(self):
         self.configure("beta")
         self.configure("disabled", enabled=False)
@@ -65,16 +120,105 @@ class SchedulerTest(unittest.TestCase):
         command = self.spawn.call_args.args[0]
         self.assertGreater(int(command[command.index("--deadline") + 1]), BASE + 300)
         scheduler.children["beta"].process.poll.return_value = 0
+        self.tick(scheduler, 299)
         self.tick(scheduler, 300)
         self.assertEqual(self.spawn.call_count, 3)
-        skip = self.history.history("alpha", BASE, self.now + 1)[0]
-        self.assertEqual((skip["status"], skip["scheduled_at"]), ("skipped", BASE + 300))
+        self.assertEqual(self.history.status("alpha", BASE, self.now + 1)["totals"]["skipped"], 0)
         scheduler.children["alpha"].process.poll.return_value = 0
         self.tick(scheduler, 420)
+        skip = self.history.history("alpha", BASE, self.now + 1)[0]
+        self.assertEqual((skip["status"], skip["scheduled_at"]), ("skipped", BASE + 300))
+        self.assertEqual(skip["skip_reason"], "previous_running")
         self.assertEqual(self.spawn.call_count, 3)
         self.tick(scheduler, 600)
         self.assertEqual(scheduler.children["alpha"].due, BASE + 600)
         self.kill.assert_not_called()
+
+    def test_one_late_run_accounts_for_both_waiting_and_running_overlaps(self):
+        names = {"alpha"} | {f"recent-keyword_demo-{i}" for i in range(10)}
+        for name in names:
+            self.configure(name, timeout_seconds=1800)
+        scheduler = Scheduler(self.root, BASE, zone="UTC")
+        scheduler.tick()
+        self.assertEqual(len(scheduler.children), 10)
+        waiting, = names.difference(scheduler.children)
+        self.tick(scheduler, 90)
+        pending, = self.history.history(waiting, BASE, BASE + 91)
+        self.assertEqual((pending["status"], pending["run_id"]), ("pending", None))
+
+        self.tick(scheduler, 390)
+        next(iter(scheduler.children.values())).process.poll.return_value = 1
+        self.tick(scheduler, 420)
+        child = scheduler.children[waiting]
+        self.assertEqual(child.due, BASE)
+        self.tick(scheduler, 630)
+        self.history.finish(dict(instance_id=waiting, run_id=child.run_id, scheduled_at=BASE,
+                                 started_at=BASE + 420, finished_at=BASE + 660, status="complete",
+                                 requests=1, failed_attempts=0, candidates=0, locally_queued=0),
+                            self.root / waiting / child.run_id)
+        child.process.poll.return_value = 0
+        self.tick(scheduler, 660)
+        rows = self.history.history(waiting, BASE, BASE + 661)
+        self.assertEqual([(r["scheduled_at"] - BASE, r["status"]) for r in rows],
+                         [(600, "skipped"), (300, "skipped"), (0, "complete")])
+        self.assertEqual([r["skip_reason"] for r in rows[:2]], ["previous_running", "previous_pending"])
+        for row in rows[:2]:
+            self.assertEqual((row["run_id"], row["started_at"], row["finished_at"]), (None, None, None))
+        summary = self.history.status(waiting, BASE, BASE + 661)["instances"][waiting]
+        self.assertEqual((summary["planned"], summary["skipped"], summary["missing"]), (3, 2, 0))
+        self.assertEqual(summary["next_scheduled_at"], BASE + 900)
+
+    def test_restart_preserves_missed_slots_despite_manual_run_and_schedule_change(self):
+        Scheduler(self.root, BASE - 1, zone="UTC")
+        self.history.start("alpha", "manual", BASE + 300, None)
+        self.configure("alpha", schedule="0 * * * *")
+        Scheduler(self.root, BASE + 601, zone="UTC")
+        rows = self.history.history("alpha", BASE, BASE + 602)
+        scheduled = [row for row in rows if row["scheduled_at"] is not None]
+        self.assertEqual([row["scheduled_at"] - BASE for row in scheduled], [600, 300, 0])
+        self.assertTrue(all(r["status"] == "missing" and r["run_id"] is None for r in scheduled))
+        totals = self.history.status("alpha", BASE, BASE + 602)["totals"]
+        self.assertEqual((totals["manual"], totals["missing"], totals["skipped"]), (1, 3, 0))
+
+    def test_restart_at_exact_skipped_slot_never_replays_it(self):
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        scheduler.children["alpha"].process.poll.return_value = 1
+        self.tick(scheduler, 300)
+        self.tick(Scheduler(self.root, BASE + 300), 300)
+        self.assertEqual(self.spawn.call_count, 1)
+        latest, first = self.history.history("alpha", BASE, BASE + 301)
+        self.assertEqual((latest["status"], latest["skip_reason"], latest["run_id"]),
+                         ("skipped", "previous_running", None))
+        self.assertEqual(first["status"], "failed")
+
+    def test_slot_first_seen_after_a_clock_jump_is_missing_even_at_capacity(self):
+        for i in range(9):
+            self.configure(f"busy-{i}")
+        self.configure("late", schedule="1-59/5 * * * *")
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.tick(scheduler, 150)
+        row, = self.history.history("late", BASE, BASE + 151)
+        self.assertEqual((row["scheduled_at"], row["status"]), (BASE + 60, "missing"))
+        self.assertEqual(len(scheduler.children), 10)
+
+    def test_sleep_preserves_a_backlog_without_hiding_missed_slots_behind_it(self):
+        for i in range(10):
+            self.configure(f"busy-{i}")
+        self.configure("late", schedule="1-59/5 * * * *")
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.assertEqual(len(scheduler.children), 10)
+        self.tick(scheduler, 150)
+        row, = self.history.history("late", BASE, BASE + 151)
+        self.assertEqual(row["status"], "missing")
+        for child in list(scheduler.children.values())[:2]:
+            child.process.poll.return_value = 1
+        self.tick(scheduler, 151)
+        self.assertEqual(self.spawn.call_count, 11)
+        self.assertEqual(scheduler.children["busy-9"].due, BASE)
+        self.assertNotIn("late", scheduler.children)
 
     def test_timeout_escalates_then_allows_the_next_slot(self):
         scheduler = Scheduler(self.root, BASE)
@@ -88,6 +232,7 @@ class SchedulerTest(unittest.TestCase):
         scheduler.children["alpha"].process.poll.return_value = -9
         self.tick(scheduler, 486)
         self.assertEqual(self.history.show(reserved)["status"], "timed_out")
+        self.assertEqual(self.history.history("alpha", BASE, BASE + 487)[0]["skip_reason"], "previous_running")
         self.assertFalse(scheduler.children)
         self.tick(scheduler, 600)
         self.assertEqual(self.spawn.call_count, 2)
@@ -115,7 +260,7 @@ class SchedulerTest(unittest.TestCase):
         self.configure("removed", enabled=False)
         self.configure(schedule="*/20 * * * *")
         scheduler = Scheduler(self.root, BASE + 660)
-        self.assertEqual(scheduler.upcoming, {"alpha": BASE + 1200})
+        self.assertEqual(scheduler.upcoming, [(BASE + 1200, "alpha")])
         self.tick(scheduler, 660)
         self.spawn.assert_not_called()
         rows = self.history.history("alpha", BASE, BASE + 661)
@@ -252,7 +397,7 @@ class SchedulerTest(unittest.TestCase):
         self.configure("beta", template="recent-uploader", params=dict(mids=[1]))
         cli = parser("tdd-gl")
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
-            for name in ("alpha", "beta"):
+            for name in ("alpha", "recent-uploader_1"):
                 original = instances(self.root)[name]
                 execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
                                                   "--pages", "60"]))

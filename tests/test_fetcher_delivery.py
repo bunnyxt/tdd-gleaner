@@ -38,8 +38,8 @@ class DeliveryTest(unittest.TestCase):
         self.config = dict(workers=[dict(id="sample", url="https://worker.invalid")], max_attempts=1)
         self.keyword = Instance("recent-keyword_example", "recent-keyword", True, "* * * * *",
                                 dict(keyword="Example", lookback_hours=[24, 1]), "digest")
-        self.uploader = Instance("recent-uploader_group", "recent-uploader", True, "* * * * *",
-                                 dict(mids=[5]), "digest")
+        self.uploader = Instance("recent-uploader_5", "recent-uploader", True, "* * * * *",
+                                 dict(mid=5), "digest")
 
     def collect(self, instance, replies, **options):
         self.send = Mock(side_effect=replies)
@@ -54,9 +54,11 @@ class DeliveryTest(unittest.TestCase):
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
         folder = self.root / "fetchers"
         folder.mkdir()
-        for runner, schedule in [(self.keyword, "*/10 * * * *"), (self.uploader, "0 0 * * *")]:
-            (folder / f"{runner.name}.yaml").write_text(json.dumps(
-                dict(template=runner.template, params=runner.params, schedule=schedule)))
+        (folder / "recent-keyword_group.yaml").write_text(json.dumps(
+            dict(template="recent-keyword", schedule="*/10 * * * *",
+                 params=dict(keywords={"example": "Example", "other": "Other"}, lookback_hours=[24, 1]))))
+        (folder / "recent-uploader_group.yaml").write_text(json.dumps(
+            dict(template="recent-uploader", params=dict(mids=[5, 6]), schedule=dict(interval="1d"))))
         service = self.root / "service.json"
         service.write_text(json.dumps(dict(self.config, pace_seconds=0)))
         end = 1700000400
@@ -67,15 +69,22 @@ class DeliveryTest(unittest.TestCase):
         with patch("time.time", return_value=end), patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
                 patch("gleaner.fetcher.execution.pages.send", side_effect=replies * 2):
             for first in (True, False):
-                keyword = execute(self.root, cli.parse_args(["run", self.keyword.name]))
-                author = execute(self.root, cli.parse_args(["run", self.uploader.name]))
+                keyword = execute(self.root, cli.parse_args(["run", self.keyword.instance_id]))
+                author = execute(self.root, cli.parse_args(["run", self.uploader.instance_id]))
                 self.assertEqual(keyword["interval_seconds"], 600)
                 self.assertEqual([w["pages"] for w in keyword["windows"]], [2, 1])
                 self.assertEqual(keyword["locally_queued"], 3 if first else 0)
+                self.assertEqual(author["instance_id"], "recent-uploader_5")
                 self.assertEqual(author["interval_seconds"], 86400)
+                self.assertEqual([w["mid"] for w in author["windows"]], ["5"])
                 self.assertEqual(author["windows"][0]["start"], end - 48 * 3600)
                 self.assertEqual(author["locally_queued"], 1 if first else 0)
                 self.assertEqual([r["aid"] for r in self.rows(author, "candidates")], [1])
+        history = History(self.root)
+        for sibling in ("recent-keyword_other", "recent-uploader_6"):
+            self.assertEqual(history.history(sibling, 0, end + 1), [])
+        self.assertEqual({home.name for home in (self.root / "data").iterdir()},
+                         {self.keyword.instance_id, self.uploader.instance_id})
 
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
         replies = [search(1, 3, (1, 108), (2, 105)), search(2, 3, (1, 100))]
@@ -107,7 +116,7 @@ class DeliveryTest(unittest.TestCase):
         history = History(self.root)
         row, = history.history(None, 0, 4000000000)
         self.assertEqual((row["status"], row["requests"]), ("failed", 1))
-        staging, = (self.root / "data" / self.keyword.name / "runs").glob("*/.*")
+        staging, = (self.root / "data" / self.keyword.instance_id / "runs").glob("*/.*")
         self.assertTrue((staging / "README.md").exists())
         self.assertIn("raw/1.bin", (staging / "CHECKSUMS.sha256").read_text())
         self.assertEqual(json.loads((staging / "manifest.json").read_text())["error"], "interrupted")
@@ -157,7 +166,7 @@ class DeliveryTest(unittest.TestCase):
     def test_larger_backfill_crosses_empty_pages_and_only_exports_new_hits(self):
         replies = [archive(1, 12, (1, 107)), archive(2, 12), archive(3, 12),
                    archive(4, 12), archive(5, 12, (2, 107)), archive(6, 12)]
-        limited = Instance(self.uploader.name, self.uploader.template, True, "* * * * *",
+        limited = Instance(self.uploader.instance_id, self.uploader.template, True, "* * * * *",
                            dict(self.uploader.params, pages=2), "digest")
         result = self.collect(limited, replies[:2], window=(100, 109))
         self.assertEqual(result["status"], "partial")
@@ -166,7 +175,7 @@ class DeliveryTest(unittest.TestCase):
         window, = result["windows"]
         self.assertEqual((window["stop_reason"], window["next_page"]), ("page_limit", 3))
         self.assertEqual(window["uncovered"], dict(start=100, end=108))
-        larger = Instance(self.uploader.name, self.uploader.template, True, "* * * * *",
+        larger = Instance(self.uploader.instance_id, self.uploader.template, True, "* * * * *",
                           dict(self.uploader.params, pages=6), "digest")
         result = self.collect(larger, replies, window=(100, 109))
         self.assertEqual(result["status"], "complete")
@@ -175,6 +184,25 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual((window["pages"], window["empty_pages"]), (6, 4))
         self.assertNotIn("uncovered", window)
         self.assertNotIn("next_page", window)
+
+    def test_scheduled_ranking_uses_its_slot_and_retries_an_unavailable_issue(self):
+        instance = Instance("evocalrank_example", "evocalrank", True, "0 * * * *",
+                            {"discover_latest": True}, "digest")
+        self.config = None
+        slot = 1893888000
+        result = self.collect(instance, [(404, b"unavailable"), reply(ranking(908))], scheduled=slot)
+        self.assertEqual([urlsplit(c.args[0]).path for c in self.send.call_args_list],
+                         ["/data/rank_data/909.json", "/data/rank_data/908.json"])
+        self.assertEqual((result["status"], result["failed_attempts"]), ("partial", 1))
+        self.assertEqual(result["windows"][0]["expected_issue"], 909)
+        self.assertTrue(all(row["force_include"] for row in self.rows(result)))
+        late = ranking(909, main_rank=[{"avid": "av42"}])
+        retry = self.collect(instance, [reply(late)], scheduled=slot + 3600)
+        self.assertEqual((retry["status"], retry["requests"]), ("complete", 1))
+        row, = self.rows(retry)
+        self.assertEqual((row["aid"], row["metadata"]["origins"][0]["issue"]), (42, 909))
+        self.assertIs(row["force_include"], True)
+        self.assertEqual(self.collect(instance, [], scheduled=slot + 7200)["requests"], 0)
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):

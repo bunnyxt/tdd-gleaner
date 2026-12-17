@@ -1,4 +1,4 @@
-"""Publish committed batches, including those belonging to a retired runner."""
+"""Publish committed batches, including batches from retired groups."""
 
 import json
 import logging
@@ -10,12 +10,12 @@ from ..templates.recent_uploader import RecentUploader
 
 
 def _publish(db, base, history, relative):
-    # Different uploader runners may recover the same pending directory.
+    # Different uploader instances may recover the same pending directory.
     # Serialize publication, but never hold a write transaction during HTTP.
     with db:
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM pending_exports WHERE directory=?", (relative,)).fetchone():
-            return  # Already recovered by another runner.
+            return  # Already recovered by another instance.
         directory = base / relative
         if not directory.exists():
             directory.with_name("." + directory.name).rename(directory)

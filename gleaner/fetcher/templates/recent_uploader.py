@@ -1,4 +1,4 @@
-"""Sample recent uploads for every configured author on each invocation."""
+"""Sample recent uploads for one author, including collaborations."""
 
 import sqlite3
 
@@ -9,15 +9,10 @@ class RecentUploader:
     default_timeout_seconds = 540
 
     def __init__(self, params):
-        allowed = {"mids", "lookback_hours", "pages"}
+        allowed = {"mid", "lookback_hours", "pages"}
         if not isinstance(params, dict) or params.keys() - allowed:
             raise ValueError("unexpected recent-uploader parameters")
-        mids = params.get("mids")
-        if not isinstance(mids, list) or not mids:
-            raise ValueError("mids must be a nonempty list")
-        self.mids = [parse_mid(mid) for mid in mids]
-        if len(set(self.mids)) != len(self.mids):
-            raise ValueError("duplicate mid")
+        self.mid = parse_mid(params.get("mid"))
         self.lookback_hours = params.get("lookback_hours", 24)
         self.pages = params.get("pages", 4)
         if type(self.lookback_hours) is not int or self.lookback_hours < 1:
@@ -27,8 +22,7 @@ class RecentUploader:
 
     @staticmethod
     def create_tables(db):
-        # The canonical MID is the identity within this template, independent
-        # of which runner currently owns the schedule.
+        # Keep claims per queried MID, including uploads published by a collaborator.
         db.execute("""CREATE TABLE IF NOT EXISTS uploader_exports (
             mid TEXT NOT NULL,
             aid TEXT NOT NULL,
@@ -40,22 +34,17 @@ class RecentUploader:
         self.create_tables(db)
 
     def select_new(self, db: sqlite3.Connection, candidates: dict) -> dict:
-        new = {}
-        for aid, origins in candidates.items():
-            unseen = [origin for origin in origins if db.execute(
-                "SELECT 1 FROM uploader_exports WHERE mid=? AND aid=?", (origin["mid"], aid)
-            ).fetchone() is None]
-            if unseen:
-                new[aid] = unseen
-        return new
+        return {aid: origins for aid, origins in candidates.items() if db.execute(
+            "SELECT 1 FROM uploader_exports WHERE mid=? AND aid=?", (self.mid, aid)
+        ).fetchone() is None}
 
     def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
         db.executemany(
             "INSERT INTO uploader_exports VALUES (?, ?, ?) ON CONFLICT(mid, aid) DO NOTHING",
-            ((origin["mid"], aid, run_id) for aid, origins in new.items() for origin in origins),
+            ((self.mid, aid, run_id) for aid in new),
         )
 
-    def _sample(self, mid, start, end, pages, hours):
+    def _sample(self, start, end, pages, hours):
         hits = {}
         first = len(pages.attempts)
         status = "partial"
@@ -66,7 +55,7 @@ class RecentUploader:
         gap = None
         empty_pages = 0
         for page in range(1, self.pages + 1):
-            done = pages.fetch({"mid": mid}, page, start, end, hours, hits)
+            done = pages.fetch({"mid": self.mid}, page, start, end, hours, hits)
             record = pages.attempts[-1]
             if "total" in record:
                 current = (record["size"], record["total"])
@@ -105,7 +94,7 @@ class RecentUploader:
             window_error = "uploader page limit reached"
 
         sent = [attempt for attempt in pages.attempts[first:] if attempt["sent"]]
-        window = dict(mid=mid, start=start, end=end, lookback_hours=hours,
+        window = dict(mid=self.mid, start=start, end=end, lookback_hours=hours,
                       status=status, pages=len({a["page"] for a in sent}),
                       attempts=len(sent), empty_pages=empty_pages, stop_reason=reason,
                       unique_count=len(hits) if status != "failed" else None)
@@ -133,12 +122,8 @@ class RecentUploader:
             hours = seconds // 3600 if seconds % 3600 == 0 else seconds / 3600
         if not 0 < start < end:
             raise ValueError("expected a positive publication window")
-        windows, candidates = [], {}
-        for mid in self.mids:
-            hits, window = self._sample(mid, start, end, pages, hours)
-            windows.append(window)
-            for aid, origins in hits.items():
-                for origin in origins:
-                    origin.update(start=start, end=end)
-                candidates.setdefault(aid, []).extend(origins)
-        return candidates, windows
+        hits, window = self._sample(start, end, pages, hours)
+        for origins in hits.values():
+            for origin in origins:
+                origin.update(start=start, end=end)
+        return hits, [window]

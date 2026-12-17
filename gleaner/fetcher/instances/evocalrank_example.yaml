@@ -1,0 +1,6 @@
+template: evocalrank
+enabled: false
+schedule:
+  cron: "0 * * * *"
+params:
+  discover_latest: true

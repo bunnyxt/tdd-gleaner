@@ -18,24 +18,24 @@ def instance_lock(home):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise AlreadyRunning("fetcher already running") from None
+            raise AlreadyRunning("instance already running") from None
         yield
 
 
 @contextmanager
 def runtime(root, owner):
-    runner_id = owner.get("runner_id") or owner["fetcher_id"]
-    home = root / runner_id
-    identity = dict(runner_id=runner_id, template=owner["template"])
+    home = root / owner["instance_id"]
+    identity = dict(instance_id=owner["instance_id"], template=owner["template"])
     with instance_lock(home):
         binding = home / "identity.json"
         if binding.exists():
             current = json.loads(binding.read_text(encoding="utf8"))
-            legacy = dict(fetcher_id=runner_id, template=owner["template"])
-            if current not in (identity, legacy):
-                raise ValueError("runner_id already bound to a different template")
+            # Old homes use the same ID under an earlier field name.
+            if not any(current == {key: owner["instance_id"], "template": owner["template"]}
+                       for key in ("instance_id", "fetcher_id", "runner_id")):
+                raise ValueError("instance_id already bound to a different template")
         else:
             if (home / "state.sqlite").exists():
-                raise ValueError("unbound fetcher state")
+                raise ValueError("unbound instance state")
             binding.write_text(canonical_json(identity), encoding="utf8")
         yield home

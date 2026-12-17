@@ -27,8 +27,8 @@ class RecentUploaderTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
 
-    def sample(self, mids, replies, max_attempts=4, deadline=None, *, start=None, interval_seconds=None, **options):
-        self.template = RecentUploader(dict(mids=mids, **options))
+    def sample(self, mid, replies, max_attempts=4, deadline=None, *, start=None, interval_seconds=None, **options):
+        self.template = RecentUploader(dict(mid=mid, **options))
         with self.db:
             self.template.initialize(self.db)
         temp = tempfile.TemporaryDirectory()
@@ -49,22 +49,25 @@ class RecentUploaderTest(unittest.TestCase):
         return set(new)
 
     def test_per_author_outcomes_and_export_state(self):
-        mids = [10, "20", 30]
-        hits, attempts, windows = self.sample(
-            mids, [archive(post(1))] + [(412, b"unavailable")] * 4 + [archive()],
-        )
-        self.assertEqual([w["status"] for w in windows], ["complete", "failed", "complete"])
-        self.assertTrue(all("baseline" not in w for w in windows))
-        self.assertEqual([w["unique_count"] for w in windows], [1, None, 0])
-        self.assertEqual([a["target"]["mid"] for a in attempts], ["10"] + ["20"] * 4 + ["30"])
-        self.assertEqual([w["attempts"] for w in windows], [1, 4, 1])
-        self.assertNotIn("baseline", hits["1"][0])
-        self.assertEqual(self.export(hits, "run-a"), {"1"})
+        for mid, replies, status, count in [
+            (10, [archive(post(1))], "complete", 1),
+            ("20", [(412, b"unavailable")] * 4, "failed", None),
+            (30, [archive()], "complete", 0),
+        ]:
+            with self.subTest(mid=mid):
+                hits, attempts, (window,) = self.sample(mid, replies)
+                self.assertEqual((window["status"], window["unique_count"]), (status, count))
+                self.assertEqual([a["target"]["mid"] for a in attempts], [str(mid)] * len(replies))
+                self.assertEqual(window["attempts"], len(replies))
+                self.assertNotIn("baseline", window)
+                self.assertEqual(self.export(hits, f"run-{mid}"), {"1"} if count else set())
 
-        hits, _, windows = self.sample(mids, [archive(post(1)), archive(post(2)), archive(post(3))])
-        self.assertEqual([w["unique_count"] for w in windows], [1, 1, 1])
-        self.assertEqual(hits["2"][0]["mid"], "20")
-        self.assertEqual(self.export(hits, "run-b"), {"2", "3"})
+        for mid, aid in [(10, 1), (20, 2), (30, 3)]:
+            hits, _, (window,) = self.sample(mid, [archive(post(aid))])
+            self.assertEqual(window["unique_count"], 1)
+            self.assertEqual(hits[str(aid)][0]["mid"], str(mid))
+            self.assertNotIn("baseline", hits[str(aid)][0])
+            self.assertEqual(self.export(hits, f"repeat-{mid}"), set() if mid == 10 else {str(aid)})
         self.assertEqual(self.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
                          [("uploader_exports",)])
 
@@ -72,7 +75,7 @@ class RecentUploaderTest(unittest.TestCase):
         for interval, duration in ((None, 3600), (600, 3600), (2700, 5400), (86400, 172800)):
             with self.subTest(interval=interval):
                 hits, attempts, windows = self.sample(
-                    [5], [archive(post(1, duration), post(2, duration + 1))],
+                    5, [archive(post(1, duration), post(2, duration + 1))],
                     lookback_hours=1, interval_seconds=interval,
                 )
                 self.assertEqual(set(hits), {"1"})
@@ -85,7 +88,7 @@ class RecentUploaderTest(unittest.TestCase):
 
     def test_explicit_window_ignores_cadence_and_minimum_lookback(self):
         hits, attempts, windows = self.sample(
-            [5], [archive(post(1, 42), post(2, 43))], start=END - 42, interval_seconds=86400,
+            5, [archive(post(1, 42), post(2, 43))], start=END - 42, interval_seconds=86400,
         )
         self.assertEqual(set(hits), {"1"})
         for record in (attempts[0], windows[0]):
@@ -93,30 +96,28 @@ class RecentUploaderTest(unittest.TestCase):
             self.assertIsNone(record["lookback_hours"])
 
     def test_default_page_budget_limits_each_author_independently(self):
-        hits, attempts, windows = self.sample([5, 6], [
+        hits, attempts, (window,) = self.sample(5, [
             archive(page=1, total=9), archive(page=2, total=9),
             archive(page=3, total=9), archive(post(1), page=4, total=9),
-            archive(post(2)),
         ])
-        self.assertEqual(set(hits), {"1", "2"})
-        self.assertEqual([a["page"] for a in attempts], [1, 2, 3, 4, 1])
-        self.assertEqual([w["status"] for w in windows], ["partial", "complete"])
-        self.assertEqual(windows[0]["next_page"], 5)
+        self.assertEqual(set(hits), {"1"})
+        self.assertEqual([a["page"] for a in attempts], [1, 2, 3, 4])
+        self.assertEqual((window["status"], window["next_page"]), ("partial", 5))
+        hits, attempts, (window,) = self.sample(6, [archive(post(2))])
+        self.assertEqual(set(hits), {"2"})
+        self.assertEqual([a["page"] for a in attempts], [1])
+        self.assertEqual(window["status"], "complete")
 
-    def test_pinned_old_post_boundaries_sparse_page_and_retries(self):
-        hits, attempts, windows = self.sample([1, 2], [
+    def test_pinned_old_post_boundaries_and_retries(self):
+        hits, attempts, (window,) = self.sample(1, [
             archive(post(1, 9000), post(2, 10), total=6),
             TimeoutError(), archive(post(3, 3600), post(4, 0), page=2, total=6),
-            archive(post(5, 9000), total=3), archive(post(6), page=2, total=3),
         ], lookback_hours=1, pages=2)
-        self.assertEqual(set(hits), {"2", "3", "6"})
-        self.assertEqual([w["status"] for w in windows], ["partial", "complete"])
-        self.assertEqual([w["attempts"] for w in windows], [3, 2])
-        self.assertEqual([w["pages"] for w in windows], [2, 2])
+        self.assertEqual(set(hits), {"2", "3"})
+        self.assertEqual((window["status"], window["attempts"], window["pages"]), ("partial", 3, 2))
         self.assertEqual(hits["3"][0]["request"], 3)
         self.assertEqual(hits["3"][0]["start"], END - 3600)
         self.assertEqual(hits["3"][0]["end"], END)
-        self.assertTrue(attempts[3]["short_page"])
         self.assertEqual(attempts[2]["attempt"], 2)
         for attempt, request in zip(attempts, self.transport.call_args_list):
             query = parse_qs(urlsplit(request.args[0]).query, keep_blank_values=True)
@@ -124,18 +125,26 @@ class RecentUploaderTest(unittest.TestCase):
             self.assertEqual(query["pn"], [str(attempt["page"])])
             self.assertEqual(query["keywords"], [""])
 
+    def test_sparse_page_with_one_old_post_does_not_end_pagination(self):
+        hits, attempts, (window,) = self.sample(2, [
+            archive(post(5, 9000), total=3), archive(post(6), page=2, total=3),
+        ], lookback_hours=1, pages=2)
+        self.assertEqual(set(hits), {"6"})
+        self.assertTrue(attempts[0]["short_page"])
+        self.assertEqual((window["status"], window["attempts"], window["pages"]), ("complete", 2, 2))
+
     def test_unordered_old_page_does_not_establish_the_cutoff(self):
         old = archive(post(1, 9000), post(2, 8000), total=3)
-        _, _, windows = self.sample([1], [old], lookback_hours=1, pages=1)
+        _, _, windows = self.sample(1, [old], lookback_hours=1, pages=1)
         self.assertEqual(windows[0]["status"], "partial")
         self.assertEqual(windows[0]["stop_reason"], "page_limit")
-        hits, _, windows = self.sample([1], [old, archive(post(3), page=2, total=3)], lookback_hours=1)
+        hits, _, windows = self.sample(1, [old, archive(post(3), page=2, total=3)], lookback_hours=1)
         self.assertEqual(set(hits), {"3"})
         self.assertEqual(windows[0]["pages"], 2)
         self.assertEqual(windows[0]["status"], "complete")
 
     def test_early_cutoff_tracks_order_across_empty_pages_and_equal_timestamps(self):
-        hits, _, windows = self.sample([1], [
+        hits, _, windows = self.sample(1, [
             archive(post(1, 3600), total=7), archive(page=2, total=7),
             archive(post(2, 3599), post(3, 3700), page=3, total=7),
             archive(post(4, 3600), page=4, total=7),
@@ -146,7 +155,7 @@ class RecentUploaderTest(unittest.TestCase):
     def test_sorted_sparse_old_page_can_establish_the_cutoff(self):
         meta = dict(num=1, size=4, total=12)
         payload = dict(page=meta, archives=[post(1), post(2, 3601), post(3, 3602)])
-        hits, _, windows = self.sample([1], [(200, json.dumps(dict(code=0, data=payload)).encode())],
+        hits, _, windows = self.sample(1, [(200, json.dumps(dict(code=0, data=payload)).encode())],
                                        pages=1, lookback_hours=1)
         self.assertEqual(set(hits), {"1"})
         self.assertEqual(windows[0]["stop_reason"], "cutoff")
@@ -157,7 +166,7 @@ class RecentUploaderTest(unittest.TestCase):
             meta = dict(num=2, size=2, total=4)
             meta.update(change)
             payload = dict(page=meta, archives=[post(2)])
-            hits, _, windows = self.sample([1], [
+            hits, _, windows = self.sample(1, [
                 archive(post(1), total=4), (200, json.dumps(dict(code=0, data=payload)).encode()),
             ], lookback_hours=1)
             self.assertEqual(set(hits), {"1", "2"})
@@ -167,75 +176,82 @@ class RecentUploaderTest(unittest.TestCase):
             self.assertEqual(window["uncovered"], dict(start=END - 3600, end=END))
 
     def test_excess_rows_remain_an_error(self):
-        hits, attempts, windows = self.sample([1], [archive(post(1), post(2), total=1)])
+        hits, attempts, windows = self.sample(1, [archive(post(1), post(2), total=1)])
         self.assertEqual(set(hits), {"1", "2"})
         self.assertEqual(attempts[0]["errors"], ["inconsistent page length"])
         self.assertEqual(windows[0]["status"], "partial")
         self.assertEqual(windows[0]["stop_reason"], "invalid_page")
 
-    def test_retry_can_recover_one_author_without_repeating_earlier_authors(self):
-        hits, attempts, windows = self.sample(
-            [1, 2], [archive(post(1)), (412, b"unavailable"), archive(post(2))],
-        )
-        self.assertEqual([w["status"] for w in windows], ["complete", "complete"])
-        self.assertEqual([a["attempt"] for a in attempts], [1, 1, 2])
-        self.assertEqual(attempts[1]["call_id"], attempts[2]["call_id"])
-        self.assertEqual(hits["2"][0]["request"], 3)
+    def test_retry_keeps_the_same_call_id(self):
+        hits, attempts, (window,) = self.sample(2, [(412, b"unavailable"), archive(post(2))])
+        self.assertEqual(window["status"], "complete")
+        self.assertEqual([a["attempt"] for a in attempts], [1, 2])
+        self.assertEqual(attempts[0]["call_id"], attempts[1]["call_id"])
+        self.assertEqual(hits["2"][0]["request"], 2)
 
     def test_deadline_preserves_the_first_page_and_counts_only_sent_requests(self):
         with patch("gleaner.fetcher.execution.pages.time.time", return_value=END - 1), \
                 patch("gleaner.service.base.time.monotonic", return_value=10.0):
-            hits, attempts, windows = self.sample(
-                [1, 2], [archive(post(1), post(2), total=4)], deadline=END,
-            )
-        self.assertEqual(set(hits), {"1", "2"})
-        self.assertEqual([a["sent"] for a in attempts], [True, False, False])
-        self.assertEqual([w["status"] for w in windows], ["partial", "failed"])
-        self.assertEqual([w["attempts"] for w in windows], [1, 0])
-        self.assertEqual([w["pages"] for w in windows], [1, 0])
-        self.assertEqual([w["next_page"] for w in windows], [2, 1])
-        self.assertEqual([w["stop_reason"] for w in windows], ["request_error"] * 2)
-        self.transport.assert_called_once()
+            hits, attempts, (window,) = self.sample(1, [archive(post(1), post(2), total=4)], deadline=END)
+            self.assertEqual(set(hits), {"1", "2"})
+            self.assertEqual([a["sent"] for a in attempts], [True, False])
+            self.assertEqual((window["status"], window["attempts"], window["pages"]), ("partial", 1, 1))
+            self.assertEqual((window["next_page"], window["stop_reason"]), (2, "request_error"))
+            self.transport.assert_called_once()
+
+            hits, attempts, (window,) = self.sample(2, [], deadline=END - 1)
+            self.assertEqual(hits, {})
+            self.assertEqual([a["sent"] for a in attempts], [False])
+            self.assertEqual((window["status"], window["attempts"], window["pages"]), ("failed", 0, 0))
+            self.assertEqual((window["next_page"], window["stop_reason"]), (1, "request_error"))
+            self.transport.assert_not_called()
 
     def test_sparse_window_crossing_needs_confirmation_on_the_next_page(self):
         def sparse(page, *items):
             meta = dict(num=page, size=4, total=16)
             return 200, json.dumps(dict(code=0, data=dict(page=meta, archives=items))).encode()
 
-        hits, attempts, windows = self.sample([1, 2, 3], [
-            sparse(1, post(1), post(2, 3601)),
-            sparse(2, post(3, 3700), post(4, 3800)),
-            sparse(1, post(5), post(6, 4000)),
-            sparse(2, post(7, 3700), post(8, 3800)),
-            sparse(1, post(9), post(10, 4000)),
-            sparse(2, post(11, 4500)),
-        ], lookback_hours=1, pages=2)
-        self.assertEqual(set(hits), {"1", "5", "9"})
-        self.assertEqual([w["status"] for w in windows], ["complete", "partial", "partial"])
-        self.assertEqual([w["pages"] for w in windows], [2, 2, 2])
-        self.assertEqual(len(attempts), 6)
+        for age, next_page, expected in [
+            (3601, [post(3, 3700), post(4, 3800)], "complete"),
+            (4000, [post(3, 3700), post(4, 3800)], "partial"),
+            (4000, [post(3, 4500)], "partial"),
+        ]:
+            with self.subTest(age=age, next_page=next_page):
+                hits, attempts, (window,) = self.sample(1, [
+                    sparse(1, post(1), post(2, age)), sparse(2, *next_page),
+                ], lookback_hours=1, pages=2)
+                self.assertEqual(set(hits), {"1"})
+                self.assertEqual((window["status"], window["pages"], len(attempts)), (expected, 2, 2))
 
     def test_partial_results_keep_origins_and_deduplicate_next_run(self):
-        hits, _, windows = self.sample([1, 2, 3], [
+        hits, _, (window,) = self.sample(1, [
             archive(post(1), post(2), total=4), (504, b"timeout"),
-            archive(post(2), {"aid": 3}), archive(post(4, 95000), post(5, 100000), total=8),
         ], max_attempts=1)
-        self.assertEqual([w["status"] for w in windows], ["partial", "partial", "complete"])
-        self.assertEqual([o["mid"] for o in hits["2"]], ["1", "2"])
+        self.assertEqual(window["status"], "partial")
+        self.assertEqual(hits["2"][0]["mid"], "1")
         self.assertEqual(self.export(hits, "run-a"), {"1", "2"})
-        hits, _, windows = self.sample([1, 2], [archive(post(1), post(3)), archive()])
-        self.assertEqual([w["status"] for w in windows], ["complete", "complete"])
-        self.assertEqual(self.export(hits, "run-b"), {"3"})
+
+        hits, _, (window,) = self.sample(2, [archive(post(2), {"aid": 3})], max_attempts=1)
+        self.assertEqual(window["status"], "partial")
+        self.assertEqual(hits["2"][0]["mid"], "2")
+        self.assertEqual(self.export(hits, "run-b"), {"2"})
+
+        hits, _, (window,) = self.sample(3, [archive(post(4, 95000), post(5, 100000), total=8)])
+        self.assertEqual(window["status"], "complete")
+        self.assertEqual(hits, {})
+        hits, _, (window,) = self.sample(1, [archive(post(1), post(3))])
+        self.assertEqual(window["status"], "complete")
+        self.assertEqual(self.export(hits, "run-c"), {"3"})
 
     def test_rollback_reverts_export(self):
-        hits, _, _ = self.sample([1], [archive(post(10))])
+        hits, _, _ = self.sample(1, [archive(post(10))])
         self.template.on_exported(self.db, "run-a", hits)
         self.db.rollback()
-        hits, _, _ = self.sample([1], [archive(post(10))])
+        hits, _, _ = self.sample(1, [archive(post(10))])
         self.assertEqual(self.export(hits, "run-b"), {"10"})
 
     def test_other_publishers_do_not_interrupt_pagination_or_window_checks(self):
-        hits, attempts, windows = self.sample([50], [
+        hits, attempts, windows = self.sample(50, [
             archive(dict(post(1), upMid="51", owner={"mid": 51}), post(2), total=5),
             archive(post(3), dict(post(4, 3601), upMid=52), page=2, total=5),
         ], lookback_hours=1)
@@ -248,41 +264,47 @@ class RecentUploaderTest(unittest.TestCase):
         for fields in (dict(upMid=0), dict(upMid=True), dict(upMid="invalid"), dict(upMid=" 51"),
                        dict(upMid=51, mid=50), dict(upMid=51, owner={"mid": 52})):
             with self.subTest(fields=fields):
-                hits, attempts, windows = self.sample([50], [archive(post(1), dict(post(2), **fields))])
+                hits, attempts, windows = self.sample(50, [archive(post(1), dict(post(2), **fields))])
                 self.assertEqual(set(hits), {"1"})
                 self.assertEqual(attempts[0]["invalid_rows"], 1)
                 self.assertEqual(windows[0]["status"], "partial")
 
     def test_explicit_owner_mismatch_is_not_attributed_to_the_requested_mid(self):
-        hits, attempts, windows = self.sample(["50", 51], [
+        hits, attempts, windows = self.sample("50", [
             archive(dict(post(1), owner={"mid": 50}), dict(post(2), mid=50, owner={"mid": 52})),
-            archive(post(3)),
         ])
-        self.assertEqual(set(hits), {"1", "3"})
+        self.assertEqual(set(hits), {"1"})
         self.assertEqual(hits["1"][0]["publisher_mid"], "50")
-        self.assertEqual(hits["3"][0]["mid"], "51")
         self.assertEqual(windows[0]["status"], "partial")
         self.assertTrue(attempts[0]["errors"])
 
     def test_full_sorted_page_crosses_window_and_service_timeout_retries(self):
-        hits, attempts, windows = self.sample([10, 20], [
+        hits, attempts, (window,) = self.sample(10, [
             (200, b'{"code": -504}'), archive(post(1), post(2, 3601), total=10),
+        ], lookback_hours=1)
+        self.assertEqual(set(hits), {"1"})
+        self.assertEqual(window["pages"], 1)
+        self.assertEqual([a["attempt"] for a in attempts], [1, 2])
+
+        hits, attempts, (window,) = self.sample(20, [
             archive(post(3, 3600), post(4, 3600), total=3),
             archive(post(5, 3600), total=3, page=2),
         ], lookback_hours=1)
-        self.assertEqual(set(hits), {"1", "3", "4", "5"})
-        self.assertEqual([w["pages"] for w in windows], [1, 2])
-        self.assertEqual([a["attempt"] for a in attempts], [1, 2, 1, 1])
+        self.assertEqual(set(hits), {"3", "4", "5"})
+        self.assertEqual(window["pages"], 2)
+        self.assertEqual([a["attempt"] for a in attempts], [1, 1])
 
     def test_invalid_parameters(self):
         for interval in (0, -1, True, 1.5, "60"):
             with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "interval_seconds"):
-                self.sample([1], [], interval_seconds=interval)
+                self.sample(1, [], interval_seconds=interval)
             self.transport.assert_not_called()
-        for mids in [None, [], "12", [1, "01"], [True], [1.1], [" 1"], ["-1"], [0]]:
-            with self.subTest(mids=mids), self.assertRaises(ValueError):
-                RecentUploader({"mids": mids})
+        for mid in [None, [], [1], [1, "01"], True, 1.1, " 1", "-1", 0]:
+            with self.subTest(mid=mid), self.assertRaises(ValueError):
+                RecentUploader({"mid": mid})
+        with self.assertRaises(ValueError):
+            RecentUploader({"mids": [1]})
         for options in [dict(lookback_hours=[24]), dict(pages=0), dict(retries=-1),
                         dict(delay_seconds=True), dict(keyword="Sample")]:
             with self.subTest(options=options), self.assertRaises(ValueError):
-                RecentUploader(dict(mids=[1], **options))
+                RecentUploader(dict(mid=1, **options))
