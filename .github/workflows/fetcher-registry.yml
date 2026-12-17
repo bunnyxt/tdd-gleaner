@@ -14,6 +14,8 @@ jobs:
     name: Instance uniqueness
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      preview: ${{ steps.report.outputs.preview }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -24,11 +26,6 @@ jobs:
       - run: python -m pip install '.[fetcher]'
       - name: Validate all bundled definitions
         run: python -m gleaner fetcher validate > /dev/null
-      - name: Test instances, scheduling and history
-        run: |
-          python -m unittest discover -s tests -t . -p 'test_fetcher*.py'
-          python -m unittest tests.test_schedule_preview tests.test_recent_keyword \
-            tests.test_recent_uploader tests.test_uploader_state tests.test_evocalrank
       - name: Read base definitions
         if: github.event_name == 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -42,7 +39,6 @@ jobs:
         run: |
           python -m gleaner.fetcher.scheduling.preview \
             .schedule-base/gleaner/fetcher/instances "$RUNNER_TEMP/schedule"
-          cat "$RUNNER_TEMP/schedule/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Share the schedule
         if: github.event_name == 'pull_request'
         id: schedule
@@ -54,6 +50,57 @@ jobs:
           retention-days: 14
       - name: Link the report
         if: github.event_name == 'pull_request'
+        id: report
         env:
           REPORT_URL: ${{ steps.schedule.outputs.artifact-url }}
-        run: echo "[Download the schedule and summary]($REPORT_URL)" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          {
+            cat "$RUNNER_TEMP/schedule/summary.md"
+            echo "[Download the schedule and summary]($REPORT_URL)"
+          } | tee -a "$GITHUB_STEP_SUMMARY" | jq -Rsr '"preview=" + tojson' >> "$GITHUB_OUTPUT"
+
+  comment:
+    name: PR schedule preview
+    needs: validate
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    concurrency: fetcher-preview-${{ github.event.pull_request.number }}
+    # Only this job can comment. It never checks out or runs pull request code.
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the schedule comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PREVIEW_JSON: ${{ needs.validate.outputs.preview }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          marker='<!-- fetcher-schedule-preview -->'
+          comments="$repo/issues/$PR/comments"
+          id=$(gh api --paginate "$comments?per_page=100" | jq -sr --arg marker "$marker" '
+            first(.[][] | select(.user.login == "github-actions[bot]" and
+              (.body | startswith($marker))) | .id) // empty')
+
+          # A slower run or a rerun of an older commit must not replace the current preview.
+          head=$(gh api "$repo/pulls/$PR" --jq 'select(.state == "open") | .head.sha')
+          [[ "$head" == "$HEAD_SHA" ]] || exit 0
+
+          if [[ -n "$PREVIEW_JSON" ]]; then
+            preview=$(jq -r . <<< "$PREVIEW_JSON")
+          else
+            preview="## Fetcher schedule preview unavailable"
+          fi
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf -v body '%s\n%s\n\n[Registry check for `%.7s`](%s)' "$marker" "$preview" "$HEAD_SHA" "$run"
+          if [[ -n "$id" ]]; then
+            gh api --silent --method PATCH "$repo/issues/comments/$id" -f body="$body"
+          else
+            gh api --silent --method POST "$comments" -f body="$body"
+          fi

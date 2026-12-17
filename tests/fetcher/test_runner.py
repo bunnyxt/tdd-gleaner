@@ -11,8 +11,7 @@ from gleaner.fetcher.execution.runner import run_instance, write_checksums
 from gleaner.fetcher.execution.runtime import runtime
 from gleaner.fetcher.scheduling.history import History
 from gleaner.util import sha256_file
-from tests.test_recent_keyword import END, PARAMS, page
-from tests.test_recent_uploader import archive, post
+from tests.fetcher.listings import END, PARAMS, archive, page, post
 
 
 class RunnerTest(unittest.TestCase):

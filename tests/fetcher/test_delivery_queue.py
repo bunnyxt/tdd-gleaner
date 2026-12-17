@@ -16,8 +16,7 @@ from gleaner.fetcher.execution.state import recover_publications
 from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.scheduler import start
 from gleaner.util import sha256_file
-from tests.test_evocalrank import ranking
-from tests.test_fetcher_delivery import archive, reply, search
+from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 URL = "http://checker.invalid"

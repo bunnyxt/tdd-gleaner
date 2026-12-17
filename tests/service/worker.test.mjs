@@ -3,8 +3,8 @@ import { EventEmitter } from "node:events";
 import https from "node:https";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { handler } from "../gleaner/service/bilibili/workers/aws.js";
-import { bilibili } from "../gleaner/service/bilibili/workers/index.js";
+import { handler } from "../../gleaner/service/bilibili/workers/aws.js";
+import { bilibili } from "../../gleaner/service/bilibili/workers/index.js";
 
 const search = "/x/web-interface/wbi/search/type";
 const uploads = "/x/series/recArchivesByKeywords";

@@ -12,22 +12,7 @@ from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import Instance, load_registry
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
-from tests.test_evocalrank import ranking
-
-
-def reply(data):
-    return 200, json.dumps(data).encode()
-
-
-def search(page, total, *items):
-    rows = [dict(aid=aid, pubdate=date) for aid, date in items]
-    return reply(dict(code=0, data=dict(page=page, pagesize=2, numResults=total, result=rows)))
-
-
-def archive(page, total, *items):
-    rows = [dict(aid=aid, pubdate=date) for aid, date in items]
-    meta = dict(num=page, size=2, total=total)
-    return reply(dict(code=0, data=dict(page=meta, archives=rows)))
+from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class DeliveryTest(unittest.TestCase):

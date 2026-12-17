@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
-from tests.test_recent_uploader import END, archive, post
+from tests.fetcher.listings import END, archive, post
 
 
 class UploaderStateTest(unittest.TestCase):

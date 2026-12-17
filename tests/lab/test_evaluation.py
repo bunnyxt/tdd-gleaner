@@ -17,7 +17,8 @@ from gleaner.lab.providers import FLAGS, PROVIDERS, HttpResult
 from gleaner.lab.store import StoreError, init_store, open_store
 from gleaner.util import canonical_json, sha256_bytes
 
-from tests.test_workflow import Clock, ScriptedTransport as BiliTransport, ok as bili_ok, tags_body, view_body
+from tests import REPO_ROOT
+from tests.lab.fixtures import Clock, ScriptedTransport as BiliTransport, ok as bili_ok, tags_body, view_body
 
 QUESTIONS = {"question_set_id": "qs-test", "questions": {"uses_voicebank": "Q1?", "is_vocal_work": "Q2?"}}
 SECRET = "sk-test-SECRET-value-123"
@@ -695,7 +696,7 @@ class EvaluationTests(EvalCase):
 
 class CliTests(unittest.TestCase):
     def test_synthetic_end_to_end(self):
-        examples = Path(__file__).resolve().parent.parent / "examples"
+        examples = REPO_ROOT / "examples"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = io.StringIO()

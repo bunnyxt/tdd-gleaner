@@ -2,16 +2,7 @@ import sqlite3
 import unittest
 
 from gleaner.fetcher.templates.evocalrank import Evocalrank
-
-
-def ranking(issue, legacy=False, **updates):
-    data = dict(ranknum=issue, version=1.0 if legacy else "1.2",
-                pubdate=["example"] if legacy else "example",
-                main_rank=[dict(avid="av9007199254740993", rank="A", pubdate="original")],
-                second_rank=[], pick_up=[], ed=[], op=[], thanks_list=[dict(avid="av2")])
-    data["Vocaloid_pick_up" if legacy else "oth_pickup"] = [dict(avid="av10")]
-    data.update(updates)
-    return data
+from tests.fetcher.fixtures import ranking
 
 
 class FakePages:

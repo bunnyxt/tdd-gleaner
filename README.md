@@ -51,7 +51,6 @@ The experiment store uses only the Python 3.9+ standard library. Its `tdd-gl lab
 
 ```bash
 tdd-gl lab --data-dir /path/outside/the/repo init
-python -m unittest discover -s tests -t .
 ```
 
 See the [experiment store guide](docs/experiment-store.md) for the full workflow and an offline walkthrough with synthetic data.
@@ -59,6 +58,24 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 ## Evaluation harness
 
 `tdd-gl lab` builds hashed dataset manifests with fixed dev and acceptance splits, sends each snapshot to Jev and OpenAI Decisions with both questions in one request, keeps every attempt with its request, response, usage, timing and errors, stops at configured call and cost limits, and computes thresholds and reports offline. See the [evaluation harness guide](docs/evaluation-harness.md).
+
+## Tests
+
+The [test suite](tests/) follows the `fetcher`, `checker`, `service` and
+`lab` packages. Cross-module tests live in `tests/integration/`.
+Run these commands from the repository root.
+
+```sh
+python -m pip install '.[fetcher,checker]'
+python -m unittest discover -s tests -t .
+node --test tests/service/*.test.mjs
+```
+
+Without `GLEANER_CHECKER_TEST_DSN`, Python skips the database and
+Fetcher-to-Checker HTTP tests. For a full run, use a
+[dedicated disposable PostgreSQL instance](docs/checker.md#tests).
+CI runs the full suite with PostgreSQL and Node.js 22. External APIs use
+synthetic responses.
 
 ## Documentation
 

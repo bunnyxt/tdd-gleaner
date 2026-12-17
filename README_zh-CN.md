@@ -42,7 +42,6 @@ checker 需要用 `python -m pip install '.[checker]'` 安装可选依赖。用
 
 ```bash
 tdd-gl lab --data-dir /path/outside/the/repo init
-python -m unittest discover -s tests -t .
 ```
 
 完整流程与使用虚构数据的离线演示见[实验资料库说明（英文）](docs/experiment-store.md)。
@@ -50,6 +49,21 @@ python -m unittest discover -s tests -t .
 ## 评测工具
 
 `tdd-gl lab` 可生成带哈希、开发集与验收集划分固定的数据集清单。它把每个快照发给 Jev 和 OpenAI Decisions，一次请求同时问两个问题，保存每次尝试的请求、响应、用量、耗时和错误，达到预设的调用次数或费用上限即停止，并在本地计算阈值和报告。见[评测工具说明（英文）](docs/evaluation-harness.md)。
+
+## 测试
+
+[测试目录](tests/) 按 `fetcher`、`checker`、`service` 和 `lab` 分组，跨模块测试放在 `tests/integration/`。
+在仓库根目录执行以下命令。
+
+```sh
+python -m pip install '.[fetcher,checker]'
+python -m unittest discover -s tests -t .
+node --test tests/service/*.test.mjs
+```
+
+未设置 `GLEANER_CHECKER_TEST_DSN` 时，Python 会跳过数据库测试和 Fetcher 到 Checker 的 HTTP 测试。
+运行全部用例需要[独占的临时 PostgreSQL 实例](docs/checker.md#tests)。CI 使用 PostgreSQL 和 Node.js 22
+运行全套测试。外部 API 均使用合成响应。
 
 ## 文档
 

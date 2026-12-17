@@ -160,5 +160,5 @@ an upstream HTTP error, the worker keeps that status and discards the partial
 body. Unmarked responses, including replies from older workers, follow normal
 HTTP handling. Direct ranking requests ignore worker headers.
 
-Run the offline checks with `python -m unittest tests.test_service_http tests.test_service_endpoints`
-and `node --test tests/service-worker.test.mjs`.
+Run the offline checks with `python -m unittest discover -s tests/service -t .`
+and `node --test tests/service/*.test.mjs`.

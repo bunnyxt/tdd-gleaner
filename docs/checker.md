@@ -283,10 +283,19 @@ model input is.
 ## Tests
 
 ```bash
-python -m unittest tests.test_checker
-GLEANER_CHECKER_TEST_DSN="host=/tmp dbname=scratch" python -m unittest tests.test_checker tests.test_fetcher_checker_http
+python -m unittest discover -s tests/checker -t .
 ```
 
-The second form runs the database tests against a disposable PostgreSQL
-database. Each test creates and drops its own schemas. The Fetcher tests
+For the full suite, install both extras and point `GLEANER_CHECKER_TEST_DSN`
+at a **dedicated disposable PostgreSQL instance**. The test user needs to
+create schemas and roles. The reconnection test terminates its own emitter
+connection. Run the suite serially because emitters share an advisory lock.
+
+```sh
+python -m pip install '.[fetcher,checker]'
+GLEANER_CHECKER_TEST_DSN="host=/tmp dbname=scratch" python -m unittest discover -s tests -t .
+```
+
+Each database test creates and drops its own schemas. The
+[Fetcher integration tests](../tests/integration/test_fetcher_checker_http.py)
 use a loopback HTTP server and synthetic upstream responses.

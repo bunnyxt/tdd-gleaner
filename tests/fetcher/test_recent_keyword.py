@@ -8,17 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.execution.pages import Pages
 from gleaner.fetcher.templates.recent_keyword import RecentKeyword
-
-
-END = 1700000000
-PARAMS = {"keyword": "Example song", "lookback_hours": [24, 12, 1]}
-
-
-def page(*rows, total=None, number=1, size=3):
-    items = [dict(aid=aid, pubdate=END - age) for aid, age in rows]
-    count = len(items) if total is None else total
-    data = dict(page=number, pagesize=size, numResults=count, numPages=(count + size - 1) // size, result=items)
-    return 200, json.dumps(dict(code=0, data=data)).encode()
+from tests.fetcher.listings import END, PARAMS, page
 
 
 class RecentKeywordTest(unittest.TestCase):
