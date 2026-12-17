@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from importlib.util import find_spec
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gleaner.fetcher.cli import execute, parser
-from gleaner.fetcher.config import Fetcher, Instance, Runner, instances, read_instance
+from gleaner.fetcher.config import Fetcher, instances, load_registry
 from gleaner.fetcher.scheduling.scheduler import Scheduler
 from gleaner.util import canonical_json, sha256_bytes
 
@@ -15,30 +16,14 @@ KEYWORD = dict(keyword="Example song", lookback_hours=[1])
 SCHEDULE = "* * * * *"
 
 
-class InstanceTest(unittest.TestCase):
-    def test_six_argument_constructor_uses_template_defaults(self):
-        keyword = Instance("alpha", "recent-keyword", True, SCHEDULE, KEYWORD, "digest")
-        authors = Instance("beta", "recent-uploader", True, SCHEDULE, {"mids": [1]}, "digest")
+class FetcherTest(unittest.TestCase):
+    def test_identity_and_timeout_defaults(self):
+        keyword = Fetcher("alpha", "recent-keyword", True, SCHEDULE, KEYWORD, "digest")
+        author = Fetcher("recent-uploader_1", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
         self.assertEqual(keyword.timeout_seconds, 240)
-        self.assertEqual(authors.timeout_seconds, 540)
-
-    def test_uploaders_keep_their_fetcher_ids_when_reassigned(self):
-        params = dict(mids=["0012", 34], pages=3, lookback_hours=6)
-        group = Instance("authors", "recent-uploader", True, SCHEDULE, params, "digest")
-        self.assertIsInstance(group, Runner)
-        self.assertEqual(group.runner_id, group.name)
-        first, second = group.fetchers
-        self.assertEqual(first, Fetcher("recent-uploader_12", group.template, dict(params, mids=["12"])))
-        self.assertEqual(second.build().mids, ["34"])
-        self.assertEqual(group.params["mids"], ["0012", 34])
-        moved = Runner("another", group.template, True, "0 * * * *", {"mids": [12]}, "digest")
-        self.assertEqual(moved.fetchers[0].fetcher_id, first.fetcher_id)
-
-    def test_other_templates_keep_the_runner_id_as_their_only_fetcher(self):
-        for template, params in (("recent-keyword", KEYWORD), ("evocalrank", {"issues": [1, 2]})):
-            runner = Runner("example", template, True, SCHEDULE, params, "digest")
-            self.assertEqual(runner.fetchers, (Fetcher("example", template, params),))
-            self.assertIsInstance(runner.fetchers[0].build(), type(runner.build()))
+        self.assertEqual(author.timeout_seconds, 540)
+        with self.assertRaisesRegex(ValueError, "canonical MID"):
+            Fetcher("recent-uploader_2", "recent-uploader", True, SCHEDULE, {"mid": "1"}, "digest")
 
 
 @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
@@ -69,8 +54,9 @@ class ConfigTest(unittest.TestCase):
         config = dict(template="recent-keyword", schedule=SCHEDULE, params=KEYWORD)
         config.update(overrides)
         data = json.dumps(config).encode("utf-8")
-        with patch.object(Path, "read_bytes", return_value=data):
-            instance = read_instance(Path("example.yaml"))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "example.yaml").write_bytes(data)
+            instance, = load_registry(Path(directory)).values()
         self.assertEqual(instance.digest, sha256_bytes(data))
         return instance
 
@@ -120,8 +106,8 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"recent-uploader_12.*alpha\.yaml.*beta\.yaml"):
             self.validate_bundled()
         self.group("beta", [56], enabled=False)
-        self.assertEqual([row["fetcher_ids"] for row in self.validate_bundled()],
-                         [["recent-uploader_12", "recent-uploader_34"], ["recent-uploader_56"]])
+        self.assertEqual([row["fetcher_id"] for row in self.validate_bundled()],
+                         ["recent-uploader_12", "recent-uploader_34", "recent-uploader_56"])
 
     def test_bundled_keyword_cannot_be_registered_again_under_another_id(self):
         config = dict(template="recent-keyword", params=KEYWORD, schedule=SCHEDULE)
@@ -134,7 +120,7 @@ class RegistryTest(unittest.TestCase):
     def test_bundled_ranking_is_one_fetcher_across_issues(self):
         config = dict(template="evocalrank", params={"issues": [1, 2]}, schedule=SCHEDULE)
         (self.folder / "alpha.yaml").write_text(json.dumps(config))
-        self.assertEqual(self.validate_bundled()[0]["fetcher_ids"], ["alpha"])
+        self.assertEqual(self.validate_bundled()[0]["fetcher_id"], "alpha")
         config.update(params={"issues": [3]}, enabled=False)
         (self.folder / "beta.yml").write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, r"duplicate evocalrank.*alpha\.yaml.*beta\.yml"):
@@ -145,41 +131,95 @@ class RegistryTest(unittest.TestCase):
         for params in ("params: {mids: [1]}\nparams: {mids: [2]}", "params:\n  mids: [1]\n  mids: [2]"):
             with self.subTest(params=params):
                 path.write_text(f'template: recent-uploader\nschedule: "{SCHEDULE}"\n{params}\n')
-                with self.assertRaisesRegex(ValueError, r"duplicate YAML key.*alpha\.yaml"):
+                with self.assertRaisesRegex(ValueError, r"alpha\.yaml.*duplicate YAML key"):
                     self.validate_bundled()
 
-    def test_only_enabled_runners_must_have_disjoint_uploader_lists(self):
+    def test_one_entry_per_id_even_for_private_lists(self):
         self.group("alpha", [12, 34])
-        self.group("beta", ["0012"], enabled=False)
+        self.group("beta", ["0056"], enabled=False)
         rows = execute(self.root, self.cli.parse_args(["list"]))
-        self.assertEqual([row["runner_id"] for row in rows], ["alpha", "beta"])
-        self.assertEqual(rows[0]["name"], "alpha")
-        self.assertEqual(rows[0]["params"]["mids"], [12, 34])
-        self.assertEqual(rows[0]["fetcher_ids"], ["recent-uploader_12", "recent-uploader_34"])
-        self.assertEqual(rows[1]["fetcher_ids"], ["recent-uploader_12"])
-        self.assertEqual(execute(self.root, self.cli.parse_args(["validate", "alpha"])), rows[:1])
-        self.group("beta", ["0012"])
+        self.assertEqual([row["fetcher_id"] for row in rows],
+                         ["recent-uploader_12", "recent-uploader_34", "recent-uploader_56"])
+        self.assertEqual([row["params"] for row in rows], [{"mid": str(n)} for n in (12, 34, 56)])
+        self.assertNotIn("runner_id", rows[0])
+        self.assertIsNone(rows[-1]["next_scheduled_at"])
+        selected, = execute(self.root, self.cli.parse_args(["validate", "recent-uploader_12"]))
+        self.assertEqual(selected["params"], {"mid": "12"})
+        self.group("beta", ["0012"], enabled=False)
         with self.assertRaisesRegex(ValueError, "recent-uploader_12.*alpha.*beta"):
-            execute(self.root, self.cli.parse_args(["validate", "alpha"]))
+            execute(self.root, self.cli.parse_args(["validate", "recent-uploader_12"]))
         with self.assertRaisesRegex(ValueError, "duplicate"):
             Scheduler(self.root, 120)
 
-    def test_numeric_uploader_runner_ids_are_reserved(self):
-        self.group("recent-uploader_0012", [34], enabled=False)
-        with self.assertRaisesRegex(ValueError, "reserved"):
+    def test_duplicate_mid_inside_one_batch_is_rejected(self):
+        self.group("authors", [12, "0012"])
+        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID recent-uploader_12"):
             instances(self.root)
 
-    def test_one_scheduled_child_reads_only_its_runner(self):
+    def test_yaml_integers_never_redirect_a_request_to_another_mid(self):
+        path = self.folder / "authors.yaml"
+        header = "template: recent-uploader\nschedule: {interval: 1h}\nparams:\n  mids: "
+        path.write_text(header + "[0012, 12]")
+        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID recent-uploader_12"):
+            instances(self.root)
+        for value in ("1:12", "0x12"):
+            path.write_text(header + f"[{value}]")
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "decimal"):
+                instances(self.root)
+
+    def test_stable_keyword_ids_do_not_depend_on_batch_name_or_order(self):
+        entries = {"demo-song": "Demo song", "another": "Another"}
+        path = self.folder / "first.yaml"
+        data = dict(template="recent-keyword", schedule={"interval": "1h"},
+                    params=dict(keywords=entries, lookback_hours=[24, 1]))
+        path.write_text(json.dumps(data))
+        batch = instances(self.root)
+        self.assertEqual(list(batch), ["recent-keyword_demo-song", "recent-keyword_another"])
+        self.assertEqual(batch["recent-keyword_demo-song"].params, dict(keyword="Demo song", lookback_hours=[24, 1]))
+        data["params"]["keywords"] = dict(reversed(list(entries.items())))
+        path.rename(self.folder / "second.yaml")
+        (self.folder / "second.yaml").write_text(json.dumps(data))
+        self.assertEqual(set(instances(self.root)), set(batch))
+        (self.folder / "recent-keyword_demo-song.yaml").write_text(json.dumps(
+            dict(template="recent-keyword", schedule=SCHEDULE, params=KEYWORD)))
+        with self.assertRaisesRegex(ValueError, "duplicate fetcher ID"):
+            instances(self.root)
+
+    def test_bad_batch_and_schedule_forms_are_rejected(self):
+        path = self.folder / "demo.yaml"
+        for params in ({"keywords": []}, {"keywords": {}}, {"keywords": {"bad_id": "Example"}},
+                       {"keyword": "Example", "keywords": {"sample": "Other"}}):
+            path.write_text(json.dumps(dict(template="recent-keyword", schedule=SCHEDULE,
+                                            params=dict(params, lookback_hours=[1]))))
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                instances(self.root)
+        for schedule in ({}, {"cron": "bad"}, {"interval": "0m"}, {"interval": 60},
+                         {"interval": "1h", "cron": SCHEDULE}, {"cron": "1h"}, "1h",
+                         "R * * * *", "r(1-30)/2 * * * *", "0 0 31 2 *"):
+            path.write_text(json.dumps(dict(template="recent-keyword", schedule=schedule, params=KEYWORD)))
+            with self.subTest(schedule=schedule), self.assertRaises(ValueError):
+                instances(self.root)
+
+    def test_calendar_names_are_not_random_fields(self):
+        self.group("alpha", [12])
+        path = self.folder / "alpha.yaml"
+        path.write_text(path.read_text().replace(SCHEDULE, "0 0 * MAR FRI"))
+        self.assertEqual(instances(self.root)["recent-uploader_12"].schedule, "0 0 * MAR FRI")
+
+    def test_scheduled_child_does_not_expand_a_batch_again(self):
         self.group("alpha", [12, 34])
         with patch("gleaner.fetcher.scheduling.scheduler.Popen") as spawn, patch("time.time", return_value=120):
             Scheduler(self.root, 120).tick()
-        spawn.assert_called_once()
-        args = self.cli.parse_args(spawn.call_args.args[0][5:])
-        self.assertEqual(args.id, "alpha")
+        self.assertEqual(spawn.call_count, 2)
         (self.folder / "other.yaml").write_text("invalid")
-        with patch.object(Path, "iterdir", side_effect=AssertionError("registry scan")), \
-                patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
-            execute(self.root, args)
-        self.assertEqual(len(run.call_args.args[1].fetchers), 2)
-        with self.assertRaisesRegex(ValueError, "instance ID"):
+        for call, mid in zip(spawn.call_args_list, ("12", "34")):
+            args = self.cli.parse_args(call.args[0][5:])
+            self.assertEqual(args.id, f"recent-uploader_{mid}")
+            with patch.dict(os.environ, call.kwargs["env"]), \
+                    patch.object(Path, "iterdir", side_effect=AssertionError("registry scan")), \
+                    patch("gleaner.fetcher.config._definition", side_effect=AssertionError("YAML read")), \
+                    patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
+                execute(self.root, args)
+            self.assertEqual(run.call_args.args[1].params, {"mid": mid})
+        with self.assertRaisesRegex(ValueError, "fetcher ID"):
             instances(self.root, "../alpha")

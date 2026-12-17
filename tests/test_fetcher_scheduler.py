@@ -14,7 +14,7 @@ from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.schedule import planned_interval, scheduler_lock
 from gleaner.fetcher.scheduling.scheduler import Scheduler, start
 from gleaner.util import sha256_file
-from tests.test_fetcher_delivery import search
+from tests.test_fetcher_delivery import archive, search
 
 
 # A minute aligned to both five- and ten-minute expressions.
@@ -53,6 +53,61 @@ class SchedulerTest(unittest.TestCase):
         self.now = BASE + elapsed
         self.elapsed = elapsed
         scheduler.tick()
+
+    def test_interval_list_dispatch_and_skips_use_the_same_per_mid_phase(self):
+        self.configure(template="recent-uploader", schedule={"interval": "5m"}, params={"mids": [1, "002"]})
+        cli = parser("tdd-gl")
+        listed = execute(self.root, cli.parse_args(["list", "--timezone", "UTC"]))
+        plan = sorted((row["next_scheduled_at"], row["fetcher_id"]) for row in listed)
+        first, other = "recent-uploader_2", "recent-uploader_1"
+        self.assertEqual(plan, [(BASE + 29, first), (BASE + 236, other)])
+        scheduler = Scheduler(self.root, BASE)
+        self.assertEqual(sorted(scheduler.upcoming), plan)
+        self.tick(scheduler, 28)
+        self.spawn.assert_not_called()
+        self.tick(scheduler, 31)
+        self.assertEqual(set(scheduler.children), {first})
+        args = cli.parse_args(self.spawn.call_args.args[0][5:])
+        config = self.root / "service.json"
+        config.write_text(json.dumps(dict(workers=[dict(id="example", url="https://example.invalid")])))
+        with patch.dict("os.environ", self.spawn.call_args.kwargs["env"], GLEANER_BILIBILI_CONFIG=str(config)), \
+                patch("gleaner.fetcher.execution.pages.send", return_value=archive(1, 1, (7, BASE))):
+            result = execute(self.root, args)
+        self.assertEqual((result["interval_seconds"], result["windows"][0]["end"]), (300, BASE + 29))
+        self.assertEqual((result["fetcher_id"], result["locally_queued"]), (first, 1))
+        scheduler.children[first].process.poll.return_value = 0
+        self.tick(scheduler, 236)
+        self.assertEqual(set(scheduler.children), {other})
+        self.tick(scheduler, 329)
+        self.assertEqual(set(scheduler.children), {first, other})
+        scheduler.children[other].process.poll.return_value = 1
+        self.tick(scheduler, 539)
+        rows = self.history.history(other, BASE, self.now + 1)
+        self.assertEqual([(r["scheduled_at"] - BASE, r["status"]) for r in rows],
+                         [(536, "skipped"), (236, "failed")])
+        self.assertEqual(rows[0]["skip_reason"], "previous_running")
+        self.assertEqual(scheduler.upcoming, [(BASE + 836, other)])
+
+    def test_interval_downtime_uses_previous_frequency_across_a_roster_move(self):
+        self.configure(template="recent-uploader", schedule={"interval": "5m"}, params={"mid": 2})
+        Scheduler(self.root, BASE)
+        self.configure(enabled=False)
+        self.configure("beta", template="recent-uploader", schedule={"cron": "0 * * * *"}, params={"mids": [2]})
+        name = "recent-uploader_2"
+        scheduler = Scheduler(self.root, BASE + 630, zone="UTC")
+        self.assertEqual(scheduler.upcoming, [(BASE + 2400, name)])
+        rows = self.history.history(name, BASE, BASE + 631)
+        self.assertEqual([r["scheduled_at"] - BASE for r in rows], [629, 329, 29])
+        self.assertTrue(all(r["status"] == "missing" and r["run_id"] is None for r in rows))
+
+    def test_subminute_interval_after_sleep_uses_the_latest_slot(self):
+        self.configure(schedule={"interval": "10s"})
+        scheduler = Scheduler(self.root, BASE)
+        due, _ = scheduler.upcoming[0]
+        self.tick(scheduler, due - BASE + 75)
+        self.assertEqual(scheduler.children["alpha"].due, due + 70)
+        totals = self.history.status("alpha", BASE, self.now + 1)["totals"]
+        self.assertEqual((totals["missing"], totals["running"], totals["skipped"]), (7, 1, 0))
 
     def test_overlapping_slots_skip_only_the_busy_instance_and_never_queue(self):
         self.configure("beta")
@@ -147,6 +202,23 @@ class SchedulerTest(unittest.TestCase):
         row, = self.history.history("late", BASE, BASE + 151)
         self.assertEqual((row["scheduled_at"], row["status"]), (BASE + 60, "missing"))
         self.assertEqual(len(scheduler.children), 10)
+
+    def test_sleep_preserves_a_backlog_without_hiding_missed_slots_behind_it(self):
+        for i in range(10):
+            self.configure(f"busy-{i}")
+        self.configure("late", schedule="1-59/5 * * * *")
+        scheduler = Scheduler(self.root, BASE)
+        self.tick(scheduler, 0)
+        self.assertEqual(len(scheduler.children), 10)
+        self.tick(scheduler, 150)
+        row, = self.history.history("late", BASE, BASE + 151)
+        self.assertEqual(row["status"], "missing")
+        for child in list(scheduler.children.values())[:2]:
+            child.process.poll.return_value = 1
+        self.tick(scheduler, 151)
+        self.assertEqual(self.spawn.call_count, 11)
+        self.assertEqual(scheduler.children["busy-9"].due, BASE)
+        self.assertNotIn("late", scheduler.children)
 
     def test_timeout_escalates_then_allows_the_next_slot(self):
         scheduler = Scheduler(self.root, BASE)
@@ -325,7 +397,7 @@ class SchedulerTest(unittest.TestCase):
         self.configure("beta", template="recent-uploader", params=dict(mids=[1]))
         cli = parser("tdd-gl")
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
-            for name in ("alpha", "beta"):
+            for name in ("alpha", "recent-uploader_1"):
                 original = instances(self.root)[name]
                 execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
                                                   "--pages", "60"]))

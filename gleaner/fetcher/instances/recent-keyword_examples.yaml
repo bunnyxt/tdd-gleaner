@@ -2,5 +2,7 @@ template: recent-keyword
 enabled: false
 schedule: "*/10 * * * *"
 params:
-  keyword: Example song
+  keywords:
+    example-song: "Example song"
+    another-song: "Another song"
   lookback_hours: [24, 1]

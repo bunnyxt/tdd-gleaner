@@ -24,16 +24,15 @@ def instance_lock(home):
 
 @contextmanager
 def runtime(root, owner):
-    runner_id = owner.get("runner_id") or owner["fetcher_id"]
-    home = root / runner_id
-    identity = dict(runner_id=runner_id, template=owner["template"])
+    home = root / owner["fetcher_id"]
+    identity = dict(fetcher_id=owner["fetcher_id"], template=owner["template"])
     with instance_lock(home):
         binding = home / "identity.json"
         if binding.exists():
             current = json.loads(binding.read_text(encoding="utf8"))
-            legacy = dict(fetcher_id=runner_id, template=owner["template"])
+            legacy = dict(runner_id=owner["fetcher_id"], template=owner["template"])
             if current not in (identity, legacy):
-                raise ValueError("runner_id already bound to a different template")
+                raise ValueError("fetcher_id already bound to a different template")
         else:
             if (home / "state.sqlite").exists():
                 raise ValueError("unbound fetcher state")

@@ -1,66 +1,75 @@
 # Candidate discovery
 
-Use `tdd-gl fetcher` to discover candidates and write private files.
-Discovery does not classify or submit videos.
+Use `tdd-gl fetcher` to discover candidate videos and write private files.
+Discovery leaves classification and inclusion decisions to the checker.
+Delivery to the checker is still pending.
 
-A **fetcher** identifies one source and remembers which aids it exported.
-A **runner** owns a YAML file, cron schedule, process, timeout and run directory.
-The scheduler starts one process per due runner. Each process visits its
-fetchers sequentially using one service client. There is no second timer.
-
-| Runner ID (filename stem) | Logical fetcher IDs |
-| --- | --- |
-| `recent-keyword_example-song` | `recent-keyword_example-song` |
-| `recent-uploader_example-authors` | `recent-uploader_10001`, `recent-uploader_10002` |
-| `evocalrank_example` | `evocalrank_example` |
+- A **fetcher** owns one keyword, one uploader MID or the entire evocalrank
+  feed. Its `fetcher_id` identifies its schedule, export history and observations.
+- The **scheduler** computes planned times (slots), limits concurrency and
+  supervises children. A manual invocation can also start a run.
+- A **run** executes one fetcher once. Its `run_id` covers all windows,
+  pages, retries and issues in that invocation.
+- The **runner** is the internal code that executes a run and publishes files.
+  It has no ID, configuration or schedule of its own.
 
 ## Source layout
 
 In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
-`config.py` registers templates and reads instance definitions.
+`config.py` expands the registry into individual fetchers.
 
 | Directory | Responsibility |
 | --- | --- |
-| `instances/` | One YAML file per runner. |
-| `templates/` | Source-specific discovery, listing checks and per-fetcher deduplication. |
-| `execution/` | Execute a runner, attach request provenance, lock state and publish files. |
-| `scheduling/` | Plan cron slots, supervise child processes and index manual and scheduled runs. |
+| `instances/` | YAML files declaring one or more fetchers each. |
+| `templates/` | Source-specific discovery, listing checks and local deduplication. |
+| `execution/` | Execute a fetcher, attach provenance, lock state and publish files. |
+| `scheduling/` | Plan and preview slots, supervise children and index runs. |
 
-## Register a runner
+## Register fetchers
 
 Install with `python -m pip install '.[fetcher]'` on a POSIX host. Set
 `GLEANER_FETCHER_ROOT` to a private runtime outside version control.
-Put shared definitions in `gleaner/fetcher/instances/` and install them with
-the package. The bundled example is disabled. For local definitions, create
-`fetchers/` in the runtime instead. This directory replaces the entire bundled
-set, even if empty. For example, create `recent-keyword_example-song.yaml`.
-The filename without the extension registers a unique runner ID of up to
-64 characters.
+The package includes the YAML files in [`instances/`](../gleaner/fetcher/instances).
+The synthetic examples are disabled. To use a private registry, create
+`fetchers/` in the runtime. This directory replaces the entire bundled
+registry, even when empty.
 
-Use `<template-name>_<parameter-description>` for new runners. Separate the
-two kebab-case parts with a single underscore. The first part must match the
-YAML `template` exactly. Use lowercase letters, digits and single hyphens to
-describe the keyword or author group. Keep the ID stable when changing the
-schedule or lookback windows. A new keyword needs its own ID.
-
-Existing IDs without an underscore still work. Reserve `recent-uploader_<digits>`
-for logical uploader IDs. Use a named suffix such as `s-001` for a group.
-Renaming a runner starts a new schedule history. Keyword and ranking fetchers
-also get new export state. Uploader fetchers retain their identity across groups.
+One file can give several fetchers the same schedule and template settings.
+For example, this file creates `recent-keyword_example-song` and
+`recent-keyword_another-song`. Each fetcher queries both lookback windows.
 
 ```yaml
 template: recent-keyword
 enabled: true
-schedule: "*/10 * * * *"
+schedule:
+  interval: 10m
 params:
-  keyword: "Example song"
+  keywords:
+    example-song: "Example song"
+    another-song: "Another song"
   lookback_hours: [24, 1]
 ```
 
-Keyword and uploader instances require a private [Bilibili service file](services.md).
-Point `GLEANER_BILIBILI_CONFIG` to its path. Keep worker addresses, agent
-lists and retry settings out of the instance YAML. Ranking instances read
-issues directly. Configuration checks and history queries require no network.
+| Declaration | Fetcher ID |
+| --- | --- |
+| `params.keywords` mapping | `recent-keyword_<key>` for each kebab-case key |
+| `params.mids` list or a single `params.mid` | `recent-uploader_<decimal-mid>` for each MID |
+| Single `params.keyword` or one evocalrank definition | Filename without `.yaml` or `.yml` |
+
+Use `<template>_<kebab-case-description>` for new IDs. IDs use up to 64
+lowercase ASCII letters, digits, hyphens and one separating underscore.
+Existing file-based IDs without an underscore still work. A keyword is
+bound to its ID on first use. Give a different keyword a new key. When
+moving a single keyword to a batch, retain the suffix of its existing ID.
+
+Moving batch entries between files or reordering them preserves their IDs
+and state. Keep a filename-based ID stable when changing its schedule.
+To run one entry more often, move it to another file and change the schedule.
+
+Keyword and uploader fetchers require a private [Bilibili service file](services.md).
+Point `GLEANER_BILIBILI_CONFIG` to its path. Keep worker addresses, user agents
+and retry settings out of the instance YAML. The ranking fetcher reads
+issues directly. Configuration checks and history queries work offline.
 
 ```sh
 tdd-gl fetcher validate
@@ -68,50 +77,44 @@ tdd-gl fetcher list
 tdd-gl fetcher run recent-keyword_example-song
 ```
 
-`list` and `validate` show the runner ID and its fetcher IDs. Each child reads
-only its own file. `run` accepts an enabled runner ID and uses the same
-per-fetcher export state as a scheduled run. It performs real requests.
+`list` shows each fetcher, its source file and the next planned time after
+the query, ignoring capacity. Disabled fetchers have no next time.
+`validate [fetcher_id]` checks the whole registry before selecting any ID.
+`run` takes one enabled fetcher ID, makes real requests and uses the same
+export state as the scheduler.
 
 ### Registry uniqueness
 
-The **Fetcher uniqueness** CI check loads the entire bundled registry on
-every pull request, including disabled definitions. It checks runner IDs
-across both file extensions and fetcher IDs after expanding uploader groups.
-For example, `"0012"` and `12` identify the same uploader. Each exact search
-keyword can appear only once, even under different names or schedules.
-Keep all ranking issues in a single evocalrank definition. Duplicate YAML
-keys fail validation before they can overwrite another entry.
+The **Fetcher uniqueness** check validates the entire bundled registry on
+every pull request. Disabled entries reserve their IDs too. IDs must be
+unique after expansion. For example, `"0012"` and `12` identify the same
+uploader. Duplicate YAML keys are rejected. Keep all ranking issues in a
+single evocalrank definition. The bundled registry also rejects repeated
+exact search keywords. Private registries allow the same keyword under
+different IDs for experiments.
 
-To check the bundled files locally, run this from the repository root
-with the fetcher dependencies installed. The empty runtime prevents private
-definitions from replacing the bundled registry.
+To check bundled definitions from the repository root, use an empty runtime.
 
 ```sh
 python -m gleaner fetcher --root "$(mktemp -d)" validate
 ```
 
-Private registries still allow keyword experiments with different IDs
-and require disjoint MID lists across enabled groups. Validate the entire
-registry before changing a running scheduler's roster.
-
 ### Review the schedule in a pull request
 
-Open the **Fetcher registry** workflow summary to compare the base and
-proposed definitions over the same upcoming 30 days in `Asia/Shanghai`.
-The preview uses the scheduler's cron iterator and skips disabled entries.
-It runs offline and reads only bundled definitions.
+The **Fetcher registry** workflow compares the base and proposed definitions
+over the same upcoming 30 days in `Asia/Shanghai`. It applies the proposed
+configuration loader and scheduler calculations to both sets of files.
+Only enabled bundled fetchers contribute planned starts.
 
-Two or more groups due at the same second count as an overlap. New or
-larger overlaps produce a warning and leave the check passing. Review the
-peak and affected IDs before adding more fixed-time schedules. A group
-of ten uploaders counts as one process start and ten logical fetchers.
-Actual durations, request counts and concurrent load depend on execution.
+Two or more fetchers due in the same second count as an overlap. New or
+larger overlaps produce a warning. Review the peak and affected IDs before
+adding more fixed-time schedules. Actual concurrency and request rates
+depend on the work each run performs.
 
-The downloadable `fetcher-schedule` artifact contains `summary.md` and
-`schedule.csv` for 14 days. Filter the CSV by `overlap` to see new,
-increased, changed, unchanged, reduced or resolved collisions. Rows
-include the scheduled time, both sets of group IDs and the proposed
-fetcher count. The report contains no responses or service settings.
+The `fetcher-schedule` artifact contains `summary.md` and `schedule.csv`
+for 14 days. Filter the CSV by `overlap` to see new, increased, changed,
+unchanged, reduced or resolved overlaps. Rows include the scheduled time,
+counts and fetcher IDs for both revisions.
 
 ## Foreground scheduler
 
@@ -119,41 +122,50 @@ fetcher count. The report contains no responses or service settings.
 tdd-gl fetcher start
 ```
 
-Run one scheduler per runtime. It uses five-field cron expressions in
-`Asia/Shanghai` by default and leaves the host crontab untouched. Use
+Run one scheduler per runtime. The host crontab stays untouched. Use
 `tdd-gl fetcher start --timezone UTC --hours 4` for a bounded session.
-The duration starts when the process starts. Each invocation computes a
-fresh schedule. Stop the running scheduler before switching versions.
-Each idle runner has one upcoming slot. The scheduler starts at most ten
-children at once. At capacity it leaves due slots in time order until a
-child exits. Waiting does not consume the execution timeout. A manual
-`run` is outside this scheduler limit.
+Choose one schedule per declaration.
 
-On restart the scheduler reconciles elapsed slots using the previous
+- `schedule: {interval: 30d}` sets a fixed duration in seconds (`s`),
+  minutes (`m`), hours (`h`) or 24-hour days (`d`). Starts are spread across
+  each period to the second. The offset from the Unix epoch is the first
+  eight bytes of SHA-256 of the UTF-8 fetcher ID, interpreted as an unsigned
+  big-endian integer, modulo the period in seconds. A restart, a manual run
+  or a late finish leaves the phase unchanged.
+- `schedule: {cron: "0 8 * * *"}` sets a calendar time in the scheduler's
+  time zone (default `Asia/Shanghai`). Bare five-field expressions such as
+  `schedule: "*/10 * * * *"` still work. Cron times stay aligned with the
+  expression. Random cron fields are rejected.
+
+Each idle fetcher has one upcoming slot. The scheduler polls about once a
+second and supervises up to ten concurrent runs. At capacity, due slots
+wait in time order until a child exits. A backlog has no expiration time.
+The timeout starts at dispatch. A manual `run` is outside this concurrency
+limit and uses the same per-fetcher lock.
+
+On restart the scheduler accounts for elapsed slots using the previous
 schedule, then applies the new configuration. It never replays started
-or skipped slots. The first use of the new history index adds a column to
-`slots` in place. Back up the stopped runtime before upgrading if you
-need to roll back to an older writer.
+or skipped slots. Back up the stopped runtime before upgrading. The
+first use of the new history index adds a column to `slots` in place.
 
-Rolling keyword and uploader runs use the time between the last two cron
-slots up to and including the query cutoff. The manifest records this as
-`interval_seconds`. For scheduled runs the cutoff is the planned slot.
-A one-off `run` uses the current time and the same cron calculation.
-Use `run --timezone UTC` if the scheduler uses UTC. The calculation
-respects calendar changes and never consults past runs. Missed or failed
-slots do not extend the interval. Check history for gaps and backfill
-explicit windows when necessary.
+Rolling keyword and uploader runs record the planned cadence as
+`interval_seconds`. This is the fixed duration or the time between the
+last two cron slots up to and including the query cutoff. For scheduled
+runs the cutoff is the planned slot, even after waiting. A manual run
+uses the current time. Use `run --timezone UTC` if the scheduler uses UTC.
+Missed or failed slots do not extend the interval. Check history for gaps
+and backfill explicit windows when necessary.
 
 | Change | When it takes effect |
 | --- | --- |
-| Adding or removing runners, template selection, enablement, cron, timeout, time zone or scheduler code | Restart the scheduler. A run with changed scheduling fields is rejected until restart. |
-| Compatible `params` such as lookback windows or the author list | The next child reads the updated YAML. Keep the keyword binding stable. |
+| Roster, filenames, template selection, enablement, schedule, timeout, time zone or scheduler code | Restart the scheduler. A child rejects changed scheduling fields until restart. |
+| Compatible parameters such as lookback windows and page limits | The next child checks the source file and reloads its definition if the file changed. |
 | Template or service implementation | The next child imports the installed code from the same environment. Restart if scheduler dependencies changed. |
 | Contents of the configured service file | The next child reads the file. Restart to change its environment path. |
 
 Set optional top-level `timeout_seconds` alongside `schedule` to override
 the scheduled run budget. Defaults are 240 seconds for keywords and rankings
-and 540 seconds for uploader lists. HTTP timeouts are configured separately.
+and 540 seconds per uploader. HTTP timeouts are configured separately.
 After a child exits, the scheduler records any intervening slots as
 `skipped` and takes the next future time from the original schedule.
 For example, a five-minute job due at 12:00 starts at 12:07 and exits at
@@ -161,7 +173,7 @@ For example, a five-minute job due at 12:00 starts at 12:07 and exits at
 has `skip_reason=previous_running`, and the next start is due at 12:15.
 Neither skipped slot creates a run or triggers a catch-up request.
 
-Runner processes stop requesting pages shortly before the run limit to save partial
+Child processes stop requesting pages shortly before the run limit to save partial
 observations. The scheduler sends SIGTERM to a stuck process group at the
 limit and SIGKILL after five more seconds. A forced timeout is recorded as
 `timed_out`. SIGINT or SIGTERM to the scheduler stops dispatch immediately
@@ -201,23 +213,22 @@ worker and agent IDs, response hash when available, and outcome. Scheduled
 runs use the planned time as the cutoff. An unsent page has
 `sent: false` and does not count as an HTTP attempt.
 
-Published packages live under `data/<runner-id>/runs/<UTC-date>/<run-id>/`.
+Published packages live under `data/<fetcher-id>/runs/<UTC-date>/<run-id>/`.
 Read all observations from `candidates.jsonl` and new items from `outbox.jsonl`.
-Each line has an integer `aid` and `metadata` with `fetcher_id`, `runner_id`,
-`run_id`, `template`, `origins` and, for uploaders, `mid`. A batch can contain
-the same aid once per logical source. The manifest reports row counts and
-a `fetchers` breakdown with request counts, failures, candidates and local
-exports. Windows and attempts also identify the logical fetcher.
+Each line has an integer `aid` and `metadata` with `fetcher_id`, `run_id`,
+`template`, `origins` and, for uploaders, `mid`. Two fetchers can each
+export the same aid. The manifest records request and failure counts,
+candidate and local export counts, windows and attempts for this run.
 Hidden staging directories are unpublished. No HTTP delivery is performed.
 
-Keyword and ranking state lives in `data/<runner-id>/state.sqlite`.
-Uploader runners share `uploader-state.sqlite` under the runtime root.
-Exports are keyed by MID and aid. A change of group or cadence retains
-the MID's export history. The next uploader
+Keyword and ranking state lives in `data/<fetcher-id>/state.sqlite`.
+Uploader fetchers share `uploader-state.sqlite` under the runtime root.
+Export keys include the queried MID and aid. Changing frequency or moving
+a MID to a different file preserves its export history. The next uploader
 run can publish a committed batch even if its original group was retired.
 If recovery of a shared batch fails, the process logs its path to stderr,
-keeps it pending and continues with the current group. Restore the affected
-files from backup. Recovery retries on the next uploader run.
+keeps it pending and continues with the current fetcher. Restore the
+affected files from backup. Recovery retries on the next uploader run.
 
 When upgrading, stop old processes and back up the entire runtime together.
 The first uploader run upgrading from per-group state matches exported
@@ -229,7 +240,7 @@ New runs no longer track or emit a `baseline` flag.
 ```sh
 tdd-gl fetcher status --since 24h
 tdd-gl fetcher history recent-keyword_example-song --issues
-tdd-gl fetcher history recent-uploader_example-authors --since 24h
+tdd-gl fetcher history recent-uploader_10001 --since 24h
 tdd-gl fetcher status recent-uploader_10001 --since 7d
 tdd-gl fetcher show RUN_ID
 tdd-gl fetcher trace 10001
@@ -241,30 +252,33 @@ capacity stays `pending` even after its cron minute. A slot missed during
 downtime has status `missing` after reconciliation. Neither state implies
 an empty API response. A manual run leaves the slot unfilled. Skipped slots
 have no run ID or execution timestamps. Older skip records keep their IDs.
-Unfiltered reports describe runners. Pass a logical uploader
-ID to `history` or `status` to follow that MID across runners. These queries
-report recorded observations only. Check runner history for missed slots,
-skips and hard timeouts. `trace` shows both IDs for each observation and
-whether it was locally queued. Status counts distinct aids separately from
-export rows. The monitoring index never controls deduplication.
+`trace` shows which fetcher saw a video, the run ID and whether it was
+locally queued. Status counts distinct aids separately from export rows.
+The monitoring index never controls deduplication.
+
+Older batch archives remain readable. Global history counts an old batch
+once. Filtering by MID includes its recorded observations from those batches.
+Only legacy results may include `runner_id`. New runs have one fetcher,
+one set of counts and no nested `fetchers` list.
 
 ## Recent uploads from a list of authors
 
-Register a batch runner with a YAML file, for example
-`fetchers/recent-uploader_example-authors.yaml`. Use the same commands and worker settings.
+A file such as `recent-uploader_examples.yaml` can declare two independent
+fetchers with a common cadence.
 
 ```yaml
 template: recent-uploader
 enabled: true
-schedule: "*/10 * * * *"
+schedule:
+  interval: 1h
 params:
   mids: ["10001", "10002"]
   lookback_hours: 24
   pages: 4
 ```
 
-Group authors by activity and assign each list its own cron schedule and ID.
-Each invocation visits every listed author. Use distinct positive decimal IDs.
+Each run visits one author. For example, `tdd-gl fetcher run recent-uploader_10001`
+only queries the first MID. Use distinct positive decimal IDs.
 `lookback_hours` sets a minimum of 24 hours by default. Rolling runs use
 the longer of this minimum and two planned intervals, so a daily schedule
 normally checks 48 hours. The window records the actual duration and
@@ -286,8 +300,8 @@ For example, a video uploaded by 101 and listed by both 101 and 102 can
 produce one export for each MID. Conflicting publisher fields within a
 single item still make that item invalid.
 
-If one lookup fails, the template keeps partial results and moves on to
-the next author. Each author window records `pages`, `empty_pages` and
+A failed page preserves the results already collected for this author.
+Each window records `pages`, `empty_pages` and
 `stop_reason`. A change to the reported total or page size, or reaching
 the budget before covering the lookback, leaves a partial window.
 `next_page` identifies the first gap and `uncovered` gives a conservative
@@ -302,13 +316,13 @@ path as every subsequent run.
 Use both bounds to backfill a keyword or uploader instance. Times are positive
 Unix seconds with an inclusive start and exclusive end. A manual window
 replaces the configured lookback for this run. It bypasses cadence-based
-pagination and leaves the cron schedule unchanged. Optional `--pages` overrides the
+pagination and leaves the schedule unchanged. Optional `--pages` overrides the
 per-fetcher page budget only for this manual window. The manifest records
 the effective `params` alongside the original YAML digest.
 
 ```sh
 tdd-gl fetcher run recent-keyword_example-song --start 1700000000 --end 1700003600
-tdd-gl fetcher run recent-uploader_example-authors --start 1700000000 --end 1700003600 --pages 60
+tdd-gl fetcher run recent-uploader_10001 --start 1700000000 --end 1700003600 --pages 60
 ```
 
 - **Keyword** runs traverse WBI pages up to `params.pages` (default 10).

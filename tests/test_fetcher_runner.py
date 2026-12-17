@@ -1,11 +1,12 @@
 import json
 import tempfile
 import unittest
+import uuid
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gleaner.fetcher.config import Instance, instances
+from gleaner.fetcher.config import Fetcher, instances
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.execution.runtime import runtime
 from gleaner.fetcher.scheduling.history import History
@@ -19,7 +20,7 @@ class RunnerTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.instance = Instance("example", "recent-keyword", True, "*/5 * * * *", PARAMS, "digest")
+        self.instance = Fetcher("example", "recent-keyword", True, "*/5 * * * *", PARAMS, "digest")
         self.config = {"workers": [{"id": "example", "url": "https://example.invalid"}]}
         clock = patch("time.time", return_value=END)
         clock.start()
@@ -42,7 +43,7 @@ class RunnerTest(unittest.TestCase):
             digest, path = row.split("  ")
             self.assertEqual(sha256_file(directory / path), digest)
         item = json.loads((directory / "outbox.jsonl").read_text().splitlines()[0])
-        self.assertEqual(item["metadata"]["fetcher_id"], self.instance.name)
+        self.assertEqual(item["metadata"]["fetcher_id"], self.instance.fetcher_id)
         self.assertEqual(len(item["metadata"]["origins"]), 2)
         self.assertEqual(self.run_sample()["locally_queued"], 0)
         self.assertEqual(len(history.trace(1)), 2)
@@ -71,6 +72,18 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(sorted(hit["locally_queued"] for hit in History(self.root).trace(1)),
                          [False, True])
 
+    def test_previous_identity_binding_keeps_keyword_exports(self):
+        first = self.run_sample()
+        self.assertEqual(first["locally_queued"], 2)
+        identity = self.root / "data" / self.instance.fetcher_id / "identity.json"
+        self.assertEqual(json.loads(identity.read_text()), dict(
+            fetcher_id=self.instance.fetcher_id, template=self.instance.template))
+        identity.write_text(json.dumps(dict(runner_id=self.instance.fetcher_id, template=self.instance.template)))
+        self.assertEqual(self.run_sample()["locally_queued"], 0)
+        with self.assertRaisesRegex(ValueError, "different template"):
+            with runtime(self.root / "data", dict(fetcher_id=self.instance.fetcher_id, template="evocalrank")):
+                self.fail("rebound a keyword fetcher to a ranking")
+
     def test_overlapping_process_has_an_independent_skipped_record(self):
         with runtime(self.root / "data", dict(fetcher_id="example", template="recent-keyword")):
             skipped = self.run_sample()
@@ -86,19 +99,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((failure["status"], failure["candidates"]), ("failed", None))
         self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
 
+    def test_scheduler_reservation_cannot_be_claimed_by_another_mid(self):
+        first, second = [Fetcher(f"recent-uploader_{mid}", "recent-uploader", True, "* * * * *",
+                                 dict(mid=mid), "digest") for mid in ("1", "2")]
+        run_id = uuid.uuid4().hex
+        history = History(self.root)
+        history.start(first.fetcher_id, run_id, END, END - 1)
+        transport = Mock(return_value=archive(post(7)))
+        with self.assertRaisesRegex(ValueError, "reservation"):
+            run_instance(self.root, second, END - 1, config=self.config, transport=transport, run_id=run_id)
+        transport.assert_not_called()
+        self.assertEqual(history.show(run_id)["status"], "running")
+        run = run_instance(self.root, first, END - 1, config=self.config, transport=transport, run_id=run_id)
+        self.assertEqual((run["run_id"], run["fetcher_id"], run["locally_queued"]), (run_id, first.fetcher_id, 1))
+        self.assertEqual(len(history.history(None, END - 1, END + 1)), 1)
+
     def test_uploader_page_limit_is_partial_without_a_failed_request(self):
-        instance = Instance("authors", "recent-uploader", True, "*/10 * * * *",
-                            dict(mids=[1, 2], pages=1), "digest")
-        replies = [archive(post(1), post(2), total=3), archive(post(4))]
+        instance = Fetcher("recent-uploader_1", "recent-uploader", True, "*/10 * * * *",
+                           dict(mid="1", pages=1), "digest")
+        replies = [archive(post(1), post(2), total=3)]
         result = run_instance(self.root, instance, config=self.config, transport=Mock(side_effect=replies),
                               sleep=lambda _: None)
         self.assertEqual(result["status"], "partial")
-        self.assertEqual((result["requests"], result["failed_attempts"]), (2, 0))
-        self.assertEqual(result["locally_queued"], 3)
+        self.assertEqual((result["requests"], result["failed_attempts"]), (1, 0))
+        self.assertEqual(result["locally_queued"], 2)
         self.assertEqual(result["error"], "uploader page limit reached")
         self.assertEqual(result["windows"][0]["error"], result["error"])
-        self.assertEqual([w["status"] for w in result["windows"]], ["partial", "complete"])
-        self.assertEqual([w["stop_reason"] for w in result["windows"]], ["page_limit", "last_page"])
+        self.assertEqual([w["status"] for w in result["windows"]], ["partial"])
+        self.assertEqual([w["stop_reason"] for w in result["windows"]], ["page_limit"])
 
     def test_deadline_preserves_completed_windows_and_counts_only_sends(self):
         config = self.root / "api.json"
@@ -126,7 +154,7 @@ class RunnerTest(unittest.TestCase):
         (folder / f"{authors}.yml").write_text(json.dumps(
             dict(template="recent-uploader", schedule="*/10 * * * *", params=dict(mids=[1]))))
         registered = instances(self.root)
-        self.assertEqual(set(registered), {name, authors})
+        self.assertEqual(set(registered), {name, "recent-uploader_1"})
         self.instance = registered[name]
         first = self.run_sample()
         self.assertEqual(first["fetcher_id"], name)
@@ -145,9 +173,11 @@ class RunnerTest(unittest.TestCase):
                      "recent-keyword_-sample", "recent-keyword_sample-", "recent-keyword_a--b",
                      "recent-keyword_Sample", "recent-keyword_" + "a" * 50):
             with self.subTest(name=name):
-                (folder / f"{name}.yaml").write_text(json.dumps(config))
-                with self.assertRaisesRegex(ValueError, "instance ID"):
-                    instances(self.root, name)
+                path = folder / f"{name}.yaml"
+                path.write_text(json.dumps(config))
+                with self.assertRaisesRegex(ValueError, "fetcher ID|lowercase name"):
+                    instances(self.root)
+                path.unlink()
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_duplicate_registration_across_file_extensions_is_rejected(self):

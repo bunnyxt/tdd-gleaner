@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import tempfile
 import unittest
@@ -21,8 +22,8 @@ class SchedulePreviewTest(unittest.TestCase):
         self.pr.mkdir()
         self.start = int(datetime(2030, 1, 1, 8, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
 
-    def add(self, folder, name, cron, mids, enabled=True):
-        config = dict(template="recent-uploader", schedule=cron, enabled=enabled, params={"mids": mids})
+    def add(self, folder, name, schedule, mids, enabled=True):
+        config = dict(template="recent-uploader", schedule=schedule, enabled=enabled, params={"mids": mids})
         (folder / name).write_text(json.dumps(config))
 
     def report(self):
@@ -31,7 +32,7 @@ class SchedulePreviewTest(unittest.TestCase):
         with (self.out / "schedule.csv").open(newline="") as stream:
             return warnings, summary, list(csv.DictReader(stream))
 
-    def test_compares_the_same_window_and_counts_one_launch_per_group(self):
+    def test_compares_the_same_window_and_counts_one_start_per_mid(self):
         for folder in (self.base, self.pr):
             self.add(folder, "group-a.yaml", "0 8 * * *", [1, 2])
         self.add(self.pr, "group-b.yml", "0 8 * * 1", [3])
@@ -41,12 +42,46 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:00:00+08:00")
         self.assertEqual(rows[-1]["scheduled_at"], "2030-01-30T08:00:00+08:00")
         self.assertEqual(warnings, 4)
-        self.assertIn("| Planned starts | 30 | 34 |", summary)
-        self.assertIn("| Peak starts in one second | 1 | 2 |", summary)
-        collisions = [r for r in rows if r["overlap"] == "new"]
+        self.assertIn("| Enabled fetchers | 2 | 3 |", summary)
+        self.assertIn("| Planned starts | 60 | 64 |", summary)
+        self.assertIn("| Peak starts in one second | 2 | 3 |", summary)
+        collisions = [r for r in rows if r["overlap"] == "increased"]
         self.assertEqual(len(collisions), 4)
-        self.assertEqual(collisions[0]["pr_runner_ids"], "group-a group-b")
-        self.assertEqual(collisions[0]["pr_fetchers"], "3")
+        self.assertEqual(collisions[0]["pr_fetcher_ids"], "recent-uploader_1 recent-uploader_2 recent-uploader_3")
+        self.assertEqual(collisions[0]["pr_starts"], "3")
+
+    def test_interval_phases_survive_renaming_splitting_and_reordering(self):
+        self.add(self.base, "original.yaml", {"interval": "30d"}, [101, 102, 103])
+        self.add(self.pr, "small.yaml", {"interval": "30d"}, [103, 101])
+        self.add(self.pr, "more.yaml", {"interval": "30d"}, [102])
+        warnings, summary, rows = self.report()
+        self.assertEqual(warnings, 0)
+        self.assertIn("| Planned starts | 3 | 3 |", summary)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["pr_fetcher_ids"] for r in rows}, {f"recent-uploader_{n}" for n in (101, 102, 103)})
+        period = 30 * 86400
+        for row in rows:
+            self.assertEqual(row["base_fetcher_ids"], row["pr_fetcher_ids"])
+            digest = hashlib.sha256(row["pr_fetcher_ids"].encode()).digest()
+            phase = int.from_bytes(digest[:8], "big") % period
+            self.assertEqual(datetime.fromisoformat(row["scheduled_at"]).timestamp(),
+                             self.start + (phase - self.start) % period)
+
+    def test_cron_and_interval_collisions_use_fetcher_ids_only(self):
+        # The synthetic uploader's stable hourly offset is 30 minutes.
+        self.add(self.pr, "authors.yaml", {"interval": "1h"}, [5])
+        data = dict(template="recent-keyword", schedule={"cron": "30 8 * * *"},
+                    params=dict(keywords={"example": "Example song", "more": "Another song"},
+                                lookback_hours=[24, 1]))
+        (self.pr / "songs.yaml").write_text(json.dumps(data))
+        warnings, summary, rows = self.report()
+        self.assertEqual(warnings, 30)
+        self.assertEqual(len(rows), 720)
+        self.assertIn("| Planned starts | 0 | 780 |", summary)
+        self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:30:00+08:00")
+        self.assertEqual(rows[0]["overlap"], "new")
+        self.assertEqual(rows[0]["pr_fetcher_ids"], "recent-keyword_example recent-keyword_more recent-uploader_5")
+        self.assertNotIn("Example song", summary + (self.out / "schedule.csv").read_text())
 
     def test_resolved_and_unchanged_collisions_do_not_warn(self):
         for folder in (self.base, self.pr):

@@ -14,17 +14,23 @@ class HistoryTest(unittest.TestCase):
         self.root = Path(private.name)
         self.history = History(self.root)
 
-    def archive(self, fetcher_id, scheduled, run_id, hits, new):
+    def archive(self, fetcher_id, scheduled, run_id, hits, new, *, legacy=False):
         path = self.root / fetcher_id / run_id
         path.mkdir(parents=True)
+        metadata = {"origins": []}
+        if not legacy:
+            metadata.update(fetcher_id=fetcher_id, run_id=run_id)
         for name, aids in (("candidates", hits), ("outbox", new)):
             with (path / f"{name}.jsonl").open("w") as stream:
                 for aid in aids:
-                    print(json.dumps({"aid": aid, "metadata": {"origins": []}}), file=stream)
-        manifest = dict(fetcher_id=fetcher_id, run_id=run_id, started_at=scheduled + 1,
-                        scheduled_at=scheduled, finished_at=scheduled + 3, status="complete",
+                    print(json.dumps({"aid": aid, "metadata": metadata}), file=stream)
+        started = (scheduled if scheduled is not None else 400) + 1
+        manifest = dict(fetcher_id=fetcher_id, run_id=run_id, started_at=started,
+                        scheduled_at=scheduled, finished_at=started + 2, status="complete",
                         requests=2, failed_attempts=0, candidates=len(hits),
                         locally_queued=len(new), windows=[{"lookback_hours": 2}])
+        if not legacy:
+            manifest["template"] = "recent-uploader" if fetcher_id.startswith("recent-uploader_") else "recent-keyword"
         (path / "manifest.json").write_text(json.dumps(manifest))
         self.history.finish(manifest, path)
         return manifest, path
@@ -85,15 +91,75 @@ class HistoryTest(unittest.TestCase):
                           (first, beta, "three", False)])
 
     def test_empty_runner_and_legacy_hits_remain_visible(self):
-        self.archive("legacy", 100, "one", [41], [41])
+        self.archive("legacy", 100, "one", [41], [41], legacy=True)
         self.batch("empty", 200, "two", [])
         history = History(self.root)
-        self.assertEqual(history.history("empty", 0, 300)[0]["runner_id"], "empty")
+        self.assertEqual(history.history("empty", 0, 300)[0]["fetcher_id"], "empty")
         self.assertEqual(history.status("empty", 0, 300)["instances"]["empty"]["complete"], 1)
         self.assertEqual(history.show("two")["fetchers"], [])
-        self.assertEqual(history.show("one")["runner_id"], "legacy")
+        self.assertEqual(history.show("two")["runner_id"], "empty")
+        self.assertEqual(history.show("one")["fetcher_id"], "legacy")
         hit, = history.trace(41)
-        self.assertEqual((hit["runner_id"], hit["fetcher_id"], hit["locally_queued"]), ("legacy", "legacy", True))
+        self.assertEqual((hit["fetcher_id"], hit["locally_queued"]), ("legacy", True))
+
+    def test_independent_source_uses_only_one_run_and_hit_index(self):
+        name = "recent-uploader_101"
+        self.history.start(name, "run", 101, 100)
+        self.assertNotIn("runner_id", self.history.show("run"))
+        manifest, path = self.archive(name, 100, "run", [41, 42], [41])
+        self.history.finish(manifest, path)
+        with self.history._connect() as db:
+            tables = {r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertEqual(tables, {"slots", "schedules", "runs", "hits"})
+            self.assertEqual(db.execute("SELECT count(*) FROM hits").fetchone()[0], 2)
+        row, = self.history.history(name, 0, 300)
+        hit, = self.history.trace(41)
+        for result in (row, hit, self.history.show("run")):
+            self.assertNotIn("runner_id", result)
+            self.assertEqual((result["fetcher_id"], result["run_id"]), (name, "run"))
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.history.finish(dict(manifest, fetchers=[]), path)
+        for meta in ({"fetcher_id": name, "run_id": "different"}, {"run_id": "run"},
+                     {"fetcher_id": name, "run_id": "run", "runner_id": name}):
+            (path / "outbox.jsonl").write_text(json.dumps(dict(aid=41, metadata=meta)))
+            with self.assertRaisesRegex(ValueError, "identity"):
+                self.history.finish(manifest, path)
+        self.assertTrue(self.history.trace(41)[0]["locally_queued"])
+
+    def test_uploader_history_combines_old_membership_with_independent_slots(self):
+        name = "recent-uploader_101"
+        self.batch("group", 100, "old", [(name, [41], [41]), ("recent-uploader_102", [42], [42])])
+        self.history.plan([(name, 300), (name, 490), (name, 600)],
+                          missed=[(name, 200)], skipped=[(name, 400, "previous_running")])
+        self.archive(name, 300, "new", [41, 43], [43])
+        self.archive(name, None, "manual", [44], [44])
+        history = History(self.root)
+        rows = history.history(name, 0, 500)
+        self.assertEqual([r["status"] for r in rows],
+                         ["pending", "complete", "skipped", "complete", "missing", "complete"])
+        self.assertEqual([r.get("runner_id") for r in rows if "runner_id" in r], ["group"])
+        self.assertEqual(rows[1]["trigger"], "manual")
+        self.assertEqual(rows[2]["skip_reason"], "previous_running")
+        instance = history.status(name, 0, 500)["instances"][name]
+        self.assertEqual((instance["planned"], instance["manual"], instance["next_scheduled_at"]), (5, 1, 600))
+        self.assertEqual((instance["candidates"], instance["unique_aids"], instance["locally_queued"]), (4, 3, 3))
+        totals = history.status(None, 0, 500)["totals"]
+        self.assertEqual((totals["complete"], totals["unique_aids"], totals["candidates"]), (3, 4, 5))
+        old, current = history.trace(41)
+        self.assertEqual((old["runner_id"], old["fetcher_id"], old["locally_queued"]), ("group", name, True))
+        self.assertNotIn("runner_id", current)
+        self.assertEqual((current["fetcher_id"], current["locally_queued"]), (name, False))
+        with history._connect() as db:
+            for table in ("fetcher_runs", "fetcher_hits"):
+                self.assertEqual([r[0] for r in db.execute(f"SELECT DISTINCT run_id FROM {table}")], ["old"])
+
+    def test_same_named_legacy_owner_is_not_counted_as_a_second_run(self):
+        name = "recent-keyword_sample"
+        self.batch(name, 100, "old", [(name, [41], [41])])
+        self.archive(name, 200, "new", [41], [])
+        self.assertEqual(len(self.history.history(name, 0, 300)), 2)
+        totals = self.history.status(name, 0, 300)["totals"]
+        self.assertEqual((totals["complete"], totals["candidates"], totals["unique_aids"]), (2, 2, 1))
 
     def test_replay_rejects_wrong_owner_even_if_aid_and_counts_match(self):
         first, second = "recent-uploader_101", "recent-uploader_102"
@@ -195,7 +261,7 @@ class HistoryTest(unittest.TestCase):
         manifest, path = self.archive("alpha", 100, "first", [41], [41])
         with self.assertRaisesRegex(ValueError, "identity"):
             self.history.finish(dict(manifest, fetcher_id="beta"), path)
-        (path / "outbox.jsonl").write_text('{"aid": 42}\n')
+        (path / "outbox.jsonl").write_text('{"aid":42,"metadata":{"run_id":"first","fetcher_id":"alpha"}}\n')
         with self.assertRaisesRegex(ValueError, "unobserved"):
             self.history.finish(manifest, path)
         self.assertEqual(self.history.trace(41)[0]["fetcher_id"], "alpha")
