@@ -119,7 +119,7 @@ class HistoryTest(unittest.TestCase):
         self.history.finish(manifest, path)
         with self.history._connect() as db:
             tables = {r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertEqual(tables, {"slots", "schedules", "runs", "hits"})
+            self.assertEqual(tables, {"slots", "schedules", "runs", "hits", "deliveries", "delivery_target"})
             self.assertEqual(db.execute("SELECT count(*) FROM hits").fetchone()[0], 2)
         row, = self.history.history(name, 0, 300)
         hit, = self.history.trace(41)

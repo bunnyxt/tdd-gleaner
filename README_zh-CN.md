@@ -27,7 +27,8 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 
 候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
 注册实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，
-了解 cron、固定周期自动错峰、限时运行和各实例的调度记录。候选仅写入本地文件。
+了解 cron、固定周期自动错峰、限时运行和各实例的调度记录。Fetcher 默认将候选写入本地文件。设置
+`GLEANER_CHECKER_URL` 后，调度器会[在后台向 Checker 投递候选](docs/discovery.md#delivery-to-checker)。
 
 [共享 API 客户端](docs/services.md)支持 B 站单页请求和榜单直连。用同一个 `tdd-gl fetcher run` 命令可以[按投稿时间窗回补](docs/discovery.md#publication-windows)，也可以[自动发现每周新榜单或按指定期号补查](docs/discovery.md#ranking-issues)。
 
@@ -65,4 +66,4 @@ python -m unittest discover -s tests -t .
 - 管理员设置的持久强制收录或排除优先于自动判断。
 - 新收录视频的持续采集，以频率控制和按追踪状态过滤为前提。
 
-Checker 的请求接口和存储见 [checker 指南（英文）](docs/checker.md)。部署、前置 gateway 和 Fetcher 交接尚未完成。评测样本格式不是服务接口。
+[Checker 指南（英文）](docs/checker.md)介绍了请求接口、存储和前置网关需要实施的访问控制。评测样本使用独立格式。

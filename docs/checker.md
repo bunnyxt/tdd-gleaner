@@ -121,7 +121,8 @@ in front of it that only lets administrators pass `force_include` or
   `stock-2026-12`, so they can be found together later. It is 1 to 100
   characters of `a-z`, `0-9`, `.`, `_`, `:` and `-`, starting with a letter
   or digit. It is part of the hashed content.
-- `items` holds 1 to 1,000 entries. Repeated aids are merged; the first
+- The entire JSON request body must fit in 4 MiB (HTTP `413` otherwise).
+  `items` holds 1 to 1,000 entries. Repeated aids are merged. The first
   entry's metadata is kept, and the full original body is hashed. Metadata is
   stored as is and never reaches the model.
 
@@ -175,14 +176,18 @@ Processing is asynchronous. Callers do not need to wait or poll.
 
 ## Receiving candidates from Fetcher
 
-Each [Fetcher instance](discovery.md) keeps its own local output. For HTTP
-delivery, post new aids in chunks of at most 1,000 with `mode=new`.
-Build `request_key` from the source, the run and the chunk number. Retry
-a failed post with the same key. Use `override=force_include` for ranking
-entries that must be collected. Checker reuses
-earlier decisions for aids it has already judged. It has no access to the
-collector's tables. Fetcher should omit already collected aids to avoid
-having them judged as new candidates.
+[Fetcher delivery](discovery.md#delivery-to-checker) submits each instance's
+new exports with `mode=new`. The source is the instance ID. Each request key
+identifies one instance, run and chunk. The item metadata preserves all
+origins. Only the evocalrank template requests `override=force_include` for
+the entire chunk. Restrict that privilege to trusted callers at the gateway.
+
+Fetcher does no collection-wide filtering. Each instance can report the
+same aid, preserving attribution even when Checker reuses a completed
+stock decision. A failed acquisition or judgment can be tried again.
+If stock review is still pending, a new job can run independently under
+the new-candidate policy. A receipt confirms acceptance of the request.
+Use `GET /v1/requests/{id}` to inspect the eventual decisions.
 
 ## Configuration
 
@@ -274,8 +279,9 @@ model input is.
 
 ```bash
 python -m unittest tests.test_checker
-GLEANER_CHECKER_TEST_DSN="host=/tmp dbname=scratch" python -m unittest tests.test_checker
+GLEANER_CHECKER_TEST_DSN="host=/tmp dbname=scratch" python -m unittest tests.test_checker tests.test_fetcher_checker_http
 ```
 
 The second form runs the database tests against a disposable PostgreSQL
-database. Each test creates and drops its own schemas.
+database. Each test creates and drops its own schemas. The Fetcher tests
+use a loopback HTTP server and synthetic upstream responses.

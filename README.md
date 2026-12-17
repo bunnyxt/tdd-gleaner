@@ -30,7 +30,9 @@ or commands. Existing data directories and environment variables still work.
 For discovery, install the optional dependencies
 with `python -m pip install '.[fetcher]'`. After registering instances, run
 `tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
-covers cron and staggered intervals, bounded sessions and per-instance history. Output stays in local files.
+covers cron and staggered intervals, bounded sessions and per-instance history.
+Fetcher writes local files by default. Set `GLEANER_CHECKER_URL` to enable
+[background delivery to Checker](docs/discovery.md#delivery-to-checker).
 
 The [shared API clients](docs/services.md) provide single-page Bilibili requests
 and direct ranking reads. Use the same `tdd-gl fetcher run` command for
@@ -72,4 +74,4 @@ See the [experiment store guide](docs/experiment-store.md) for the full workflow
 - Persistent administrator overrides for inclusion or exclusion take precedence over automated decisions.
 - Ongoing collection for newly included videos requires frequency controls and filtering by tracking status.
 
-Checker's request interface and storage are described in the [checker guide](docs/checker.md). Deployment, the gateway in front of it and the Fetcher hand-off remain to be done. The evaluation sample format is not the service interface.
+The [checker guide](docs/checker.md) describes the request interface, storage and access controls required at the gateway. Evaluation samples have a separate format.

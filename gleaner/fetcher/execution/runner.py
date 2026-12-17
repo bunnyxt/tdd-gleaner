@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ...service import BilibiliService, EvocalrankService
 from ...util import canonical_json, sha256_file
+from ..delivery import checker_url
 from ..scheduling.history import History
 from .pages import Pages
 from .runtime import AlreadyRunning, instance_lock, runtime
@@ -40,7 +41,7 @@ def seal(directory, manifest, candidates, new, raw_hashes=None):
     (directory / "README.md").write_text(
         "# Discovery sample\n\nThe manifest lists each query and raw response. "
         "Candidates retain all observations. The outbox contains only newly exported items "
-        "for this instance. No items were submitted. Verify with "
+        "for this instance. Check live delivery receipts with fetcher show. Verify with "
         "`shasum -a 256 -c CHECKSUMS.sha256`.\n", encoding="utf-8")
     write_checksums(directory, raw_hashes)
 
@@ -148,7 +149,9 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
     if window is not None and (scheduled is not None or instance.template == "evocalrank"
                                or not 0 < window[0] < window[1]):
         raise ValueError("expected a manual video listing window with positive ordered bounds")
+    url = checker_url()
     history = History(root)
+    history.bind_checker(url)
     if run_id is None:
         started = int(time.time())
         run_id = uuid.uuid4().hex
@@ -165,6 +168,7 @@ def run_instance(root: Path, instance, scheduled=None, *, transport=None, config
     directory = home / "runs" / date / run_id
     staging = directory.with_name("." + run_id)
     manifest = dict(owner, run_id=run_id, scheduled_at=scheduled, started_at=started,
+                    delivery_enabled=bool(url),
                     config_sha256=instance.digest, params=instance.params,
                     requests=0, failed_attempts=0, windows=[], attempts=[], error=None)
     if window is not None:
