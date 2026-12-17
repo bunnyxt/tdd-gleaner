@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import threading
-import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.request import urlopen
@@ -13,22 +12,17 @@ from gleaner.fetcher.config import Instance
 from gleaner.fetcher.delivery import deliver_one
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
-from tests import test_checker
-from tests.test_evocalrank import ranking
-from tests.test_fetcher_delivery import reply, search
+from tests.checker.database import DatabaseCase
+from tests.fetcher.fixtures import ranking, reply, search
 
 
-@unittest.skipUnless(test_checker.TEST_DSN and test_checker.HAVE_PSYCOPG,
-                     "set GLEANER_CHECKER_TEST_DSN to a disposable PostgreSQL database")
-class CheckerHttpTest(unittest.TestCase):
+class CheckerHttpTest(DatabaseCase):
     def setUp(self):
         from gleaner.checker.api import make_server
 
-        self.checker = test_checker.DatabaseTest()
-        self.checker.setUp()
-        self.addCleanup(self.checker.tearDown)
-        self.root = Path(self.checker.tmp.name) / "fetcher"
-        server = make_server(self.checker.runtime, "127.0.0.1", 0)
+        super().setUp()
+        self.root = Path(self.tmp.name) / "fetcher"
+        server = make_server(self.runtime, "127.0.0.1", 0)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -50,9 +44,9 @@ class CheckerHttpTest(unittest.TestCase):
         return view
 
     def test_keyword_keeps_both_origins_when_checker_reuses_stock_decision(self):
-        self.checker.video(41, 0.9, 0.9)
-        self.checker.submit("stock:1", [41], mode="stock")
-        self.checker.drain()
+        self.video(41, 0.9, 0.9)
+        self.submit("stock:1", [41], mode="stock")
+        self.drain()
         instance = Instance("recent-keyword_example", "recent-keyword", True, "* * * * *",
                             dict(keyword="Example", lookback_hours=[24, 1]), "digest")
         end = 1700000400
@@ -67,7 +61,7 @@ class CheckerHttpTest(unittest.TestCase):
         self.assertEqual([o["lookback_hours"] for o in item["metadata"]["origins"]], [24, 1])
 
     def test_replaying_a_ranking_after_a_lost_receipt_applies_the_override_once(self):
-        self.checker.video(42, 0.0, 0.0)
+        self.video(42, 0.0, 0.0)
         instance = Instance("evocalrank_example", "evocalrank", True, "0 * * * *", dict(issues=[1]), "digest")
         issue = ranking(1, main_rank=[dict(avid="av42")], oth_pickup=[])
         run = run_instance(self.root, instance, config={}, transport=Mock(return_value=reply(issue)))
@@ -77,7 +71,7 @@ class CheckerHttpTest(unittest.TestCase):
         again = self.deliver(restart, run)
         self.assertEqual(first["result"], again["result"])
         self.assertEqual(first["override"], "force_include")
-        self.assertEqual(self.checker.q("SELECT aid FROM override_event"), [(42,)])
-        self.checker.drain()
-        self.checker.emit()
-        self.assertEqual(self.checker.messages(), [(42, "include")])
+        self.assertEqual(self.q("SELECT aid FROM override_event"), [(42,)])
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(42, "include")])

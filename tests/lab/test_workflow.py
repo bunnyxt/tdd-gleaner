@@ -16,48 +16,10 @@ from gleaner.lab.bundle import export_bundle, restore_bundle, verify_bundle, ver
 from gleaner.cli import main
 from gleaner.lab.store import StoreError, init_store, open_store, resolve_data_dir
 
-EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "synthetic"
+from tests import REPO_ROOT
+from tests.lab.fixtures import Clock, ScriptedTransport, ok, tags_body, view_body
 
-
-def view_body(aid, title="标题", desc="简介", **extra):
-    data = {"aid": aid, "title": title, "desc": desc, **extra}
-    return json.dumps({"code": 0, "message": "0", "ttl": 1, "data": data}, ensure_ascii=False).encode()
-
-
-def tags_body(names):
-    data = [{"tag_id": i, "tag_name": n} for i, n in enumerate(names)]
-    return json.dumps({"code": 0, "message": "0", "ttl": 1, "data": data}, ensure_ascii=False).encode()
-
-
-class ScriptedTransport:
-    """Returns queued responses per (endpoint, aid); records every call."""
-
-    def __init__(self):
-        self.queue = {}
-        self.calls = []
-
-    def add(self, endpoint, aid, *responses):
-        self.queue.setdefault((endpoint, aid), []).extend(responses)
-
-    def __call__(self, endpoint, aid):
-        self.calls.append((endpoint, aid))
-        items = self.queue.get((endpoint, aid))
-        if not items:
-            return bilibili.Response(None, None, "no scripted response")
-        return items.pop(0)
-
-
-def ok(body):
-    return bilibili.Response(200, body)
-
-
-class Clock:
-    def __init__(self):
-        self.n = 0
-
-    def __call__(self):
-        self.n += 1
-        return f"2026-01-01T00:00:{self.n:02d}.000Z" if self.n < 60 else f"2026-01-01T00:{self.n // 60:02d}:{self.n % 60:02d}.000Z"
+EXAMPLES = REPO_ROOT / "examples" / "synthetic"
 
 
 class StoreTestCase(unittest.TestCase):
@@ -620,38 +582,6 @@ class BundleTests(StoreTestCase):
         (out / "x").write_text("x")
         with self.assertRaises(StoreError):
             export_bundle(self.store, out)
-
-
-class CommandNameTests(unittest.TestCase):
-    def test_root_only_lists_command_groups(self):
-        with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
-            main(["--help"])
-        self.assertIn("fetcher", output.getvalue())
-        self.assertIn("lab", output.getvalue())
-        for option in ("--data-dir", "import-candidates", "dataset-manifest", "eval-run"):
-            self.assertNotIn(option, output.getvalue())
-
-    def test_lab_and_fetcher_keep_their_own_data_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            (repo / ".git").mkdir(parents=True)
-            data = Path(tmp) / "data"
-            with unittest.mock.patch.dict(os.environ, {"GLEANER_DATA_DIR": str(data)}), \
-                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(main(["lab", "init"]), 0)
-                self.assertEqual(main(["fetcher", "--root", str(repo), "status"]), 2)
-            self.assertTrue((data / "gleaner.sqlite").is_file())
-            self.assertFalse((repo / "schedule-history.sqlite").exists())
-            self.assertFalse((data / "schedule-history.sqlite").exists())
-
-    def test_help_uses_the_invoked_command(self):
-        for name in ("tdd-gl", "gleaner", "tdd-gleaner"):
-            for args in ([], ["fetcher"], ["fetcher", "run"], ["lab"], ["lab", "eval-run"]):
-                with self.subTest(name=name, args=args), unittest.mock.patch("sys.argv", [name]):
-                    with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_:
-                        main([*args, "--help"])
-                    self.assertEqual(exit_.exception.code, 0)
-                    self.assertEqual(out.getvalue().splitlines()[0].split()[1:2 + len(args)], [name, *args])
 
 
 class SyntheticExampleTests(unittest.TestCase):

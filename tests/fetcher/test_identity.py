@@ -9,8 +9,7 @@ from unittest.mock import Mock
 from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
-from tests.test_evocalrank import ranking
-from tests.test_fetcher_delivery import archive, reply, search
+from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class InstanceIdentityTest(unittest.TestCase):

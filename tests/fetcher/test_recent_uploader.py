@@ -8,18 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.execution.pages import Pages
 from gleaner.fetcher.templates.recent_uploader import RecentUploader
-
-
-END = 1700000000
-
-
-def archive(*items, page=1, total=None):
-    meta = dict(num=page, size=2, total=len(items) if total is None else total)
-    return 200, json.dumps(dict(code=0, data=dict(page=meta, archives=items))).encode()
-
-
-def post(aid, age=10):
-    return dict(aid=aid, pubdate=END - age)
+from tests.fetcher.listings import END, archive, post
 
 
 class RecentUploaderTest(unittest.TestCase):

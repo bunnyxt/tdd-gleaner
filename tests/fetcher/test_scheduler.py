@@ -14,7 +14,7 @@ from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.schedule import planned_interval, scheduler_lock
 from gleaner.fetcher.scheduling.scheduler import Scheduler, start
 from gleaner.util import sha256_file
-from tests.test_fetcher_delivery import archive, search
+from tests.fetcher.fixtures import archive, search
 
 
 # A minute aligned to both five- and ten-minute expressions.

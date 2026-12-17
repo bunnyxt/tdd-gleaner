@@ -127,5 +127,5 @@ python -m gleaner lab status
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .
+python -m unittest discover -s tests/lab -t .
 ```
