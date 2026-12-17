@@ -2,6 +2,7 @@
 
 import csv
 import heapq
+import math
 import sys
 import time
 from collections import Counter, defaultdict
@@ -69,6 +70,22 @@ def overlap(before, after):
     return "unchanged" if before == after else "changed"
 
 
+def _hourly_chart(base, proposed):
+    """Use a shared scale for both rows and reserve dots for empty hours."""
+    peak = max(max(base), max(proposed))
+
+    def bars(counts):
+        levels = "·▁▂▃▄▅▆▇█"
+        row = "".join(levels[math.ceil(8 * count / peak)] if count else "·" for count in counts)
+        return " ".join(row[i:i + 6] for i in range(0, 24, 6))
+
+    scale = (f"Both rows share a scale from zero (`·`) to {peak:,} starts."
+             if peak else "No starts planned in either revision.")
+    return ["", f"**Planned starts by hour** (30-day totals in {DEFAULT_ZONE})", "",
+            "```text", "Hour  00-05  06-11  12-17  18-23",
+            f"Base  {bars(base)}", f"PR    {bars(proposed)}", "```", scale]
+
+
 def preview(base, proposed, output, start):
     end = start + 30 * 86400
     zone = ZoneInfo(DEFAULT_ZONE)
@@ -79,6 +96,7 @@ def preview(base, proposed, output, start):
     queue = []
     stats = [_load(queue, side, folder, start, end) for side, folder in enumerate((base, proposed))]
     output.mkdir(parents=True, exist_ok=True)
+    hourly = ([0] * 24, [0] * 24)
     changes = Counter()
     examples = {}
 
@@ -90,7 +108,9 @@ def preview(base, proposed, output, start):
         writer.writerow(["scheduled_at", "base_starts", "pr_starts", "overlap",
                          "base_instance_ids", "pr_instance_ids"])
         for due, before, after in _slots(queue, end):
-            for counts, ids in zip(stats, (before, after)):
+            local = datetime.fromtimestamp(due, zone)
+            for counts, hours, ids in zip(stats, hourly, (before, after)):
+                hours[local.hour] += len(ids)
                 counts["total"] += len(ids)
                 counts["peak"] = max(counts["peak"], len(ids))
                 counts["overlaps"] += len(ids) >= 2
@@ -102,7 +122,7 @@ def preview(base, proposed, output, start):
                 examples.setdefault(key, due)
                 if len(examples) > 5:
                     del examples[max(examples, key=example_order)]
-            writer.writerow([stamp(due), len(before), len(after), flag, " ".join(before), " ".join(after)])
+            writer.writerow([local.isoformat(), len(before), len(after), flag, " ".join(before), " ".join(after)])
 
     lines = ["## Fetcher schedule preview", "",
              f"30 days in {DEFAULT_ZONE} from {stamp(start)} up to {stamp(end)} (exclusive).", "",
@@ -117,6 +137,7 @@ def preview(base, proposed, output, start):
               f"{changes['resolved']} resolved overlap slots.**", "",
               "Each enabled instance has its own schedule. Actual starts depend on available capacity "
               "and the duration of earlier runs."]
+    lines.extend(_hourly_chart(*hourly))
     if examples:
         lines += ["", "### Overlap examples", "",
                   "| First occurrence | Base → PR | Overlap | PR instances |", "| --- | ---: | --- | --- |"]

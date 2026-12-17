@@ -51,6 +51,25 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(collisions[0]["pr_instance_ids"], "recent-uploader_1 recent-uploader_2 recent-uploader_3")
         self.assertEqual(collisions[0]["pr_starts"], "3")
 
+    def test_hourly_chart_groups_local_hours_and_shares_one_scale(self):
+        self.add(self.base, "early.yaml", "0 0 * * *", [1])
+        self.add(self.pr, "late.yaml", "59 23 * * *", [2, 3])
+        self.add(self.pr, "rare.yaml", "0 6 2 * *", [4])
+        self.add(self.pr, "off.yaml", "0 12 * * *", [5], enabled=False)
+        _, summary, _ = self.report()
+        self.assertIn("30-day totals in Asia/Shanghai", summary)
+        self.assertIn("Base  ▄····· ······ ······ ······", summary)
+        self.assertIn("PR    ······ ▁····· ······ ·····█", summary)
+        self.assertIn("to 60 starts", summary)
+        self.assertIn("| Planned starts | 30 | 61 |", summary)
+
+    def test_empty_chart_has_no_artificial_bars(self):
+        self.add(self.pr, "off.yaml", "0 8 * * *", [1], enabled=False)
+        _, summary, rows = self.report()
+        self.assertEqual(rows, [])
+        self.assertEqual(summary.count("······ ······ ······ ······"), 2)
+        self.assertIn("No starts planned in either revision.", summary)
+
     def test_interval_phases_survive_renaming_splitting_and_reordering(self):
         self.add(self.base, "original.yaml", {"interval": "30d"}, [101, 102, 103])
         self.add(self.pr, "small.yaml", {"interval": "30d"}, [103, 101])
@@ -79,6 +98,8 @@ class SchedulePreviewTest(unittest.TestCase):
         self.assertEqual(warnings, 30)
         self.assertEqual(len(rows), 720)
         self.assertIn("| Planned starts | 0 | 780 |", summary)
+        self.assertIn("Base  ······ ······ ······ ······", summary)
+        self.assertIn("PR    ▃▃▃▃▃▃ ▃▃█▃▃▃ ▃▃▃▃▃▃ ▃▃▃▃▃▃", summary)
         self.assertEqual(rows[0]["scheduled_at"], "2030-01-01T08:30:00+08:00")
         self.assertEqual(rows[0]["overlap"], "new")
         self.assertEqual(rows[0]["pr_instance_ids"], "recent-keyword_example recent-keyword_more recent-uploader_5")

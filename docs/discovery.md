@@ -113,6 +113,10 @@ If the registry check fails, the comment links to the failed run instead of
 showing the previous schedule. Fork and Dependabot pull requests can use
 the workflow summary and artifact without granting comment access.
 
+The hourly chart groups all 30 days by local hour, from midnight through
+23:59. Each bar counts planned instance starts in that hour across the
+whole window. Both rows share a scale and a dot means zero starts.
+
 Two or more instances due in the same second count as an overlap. New or
 larger overlaps produce a warning. Review the peak and affected IDs before
 adding more fixed-time schedules. Actual concurrency and request rates
