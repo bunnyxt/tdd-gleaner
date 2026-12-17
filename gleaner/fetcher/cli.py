@@ -29,7 +29,7 @@ def interval(value):
 def parser(prog):
     cli = argparse.ArgumentParser(prog=f"{prog} fetcher")
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
-                     help="private runtime directory (or GLEANER_FETCHER_ROOT)")
+                     help="state directory (or GLEANER_FETCHER_ROOT), optional for list and validate")
     commands = cli.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="list registered instances and upcoming slots")
     validate = commands.add_parser("validate", help="check the registry and template parameters")
@@ -77,7 +77,7 @@ def manual_window(args, template):
 def execute(root, args):
     command = args.command
     if command in ("list", "validate"):
-        registered = instances(root, getattr(args, "id", None))
+        registered = instances(getattr(args, "id", None))
         now = int(time.time())
         rows = []
         for instance in registered.values():
@@ -87,13 +87,19 @@ def execute(root, args):
                                             if instance.enabled else None)
             rows.append(row)
         return rows
+    if command in ("run", "start"):
+        # An upgrade must not silently switch a running installation to another roster.
+        for folder in (root / "fetchers", root / "instances"):
+            if folder.exists() or folder.is_symlink():
+                raise ValueError(f"runtime registry {folder.name}/ is unsupported. "
+                                 "Move it outside the runtime and verify the bundled instances.")
     if command == "run":
         if args.config_file:
             if not args.run_id or args.scheduled_at is None or not args.schedule_sha256:
                 raise ValueError("missing scheduler reservation")
-            instance = scheduled_instance(root, args.id, args.config_file, os.environ.get("GLEANER_SCHEDULED_INSTANCE"))
+            instance = scheduled_instance(args.id, args.config_file, os.environ.get("GLEANER_SCHEDULED_INSTANCE"))
         else:
-            instance = instances(root, args.id)[args.id]
+            instance = instances(args.id)[args.id]
         window = manual_window(args, instance.template)
         if args.pages is not None:
             if window is None or args.pages < 1:
@@ -131,13 +137,16 @@ def main(argv=None, *, prog="tdd-gl"):
     previous_mask = os.umask(0o077)
     supervised = args.command == "run" and args.run_id and args.deadline
     try:
-        if not args.root:
-            raise ValueError("set GLEANER_FETCHER_ROOT or pass --root before the subcommand")
+        root = None
+        if args.command not in ("list", "validate"):
+            if not args.root:
+                raise ValueError("set GLEANER_FETCHER_ROOT or pass --root before the subcommand")
+            root = private_directory(args.root)
         if supervised:
             # Bound a child even if its scheduler dies while it holds the lock.
             # The parent normally terminates the process group well before this.
             signal.alarm(max(1, args.deadline - int(time.time()) + KILL_GRACE + 15))
-        result = execute(private_directory(args.root), args)
+        result = execute(root, args)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if args.command == "run" and result["status"] != "complete":
             return 1

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.cli import execute, parser
-from gleaner.fetcher.config import Instance, instances
+from gleaner.fetcher.config import Instance, load_registry
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from tests.test_evocalrank import ranking
@@ -52,21 +52,25 @@ class DeliveryTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
-        folder = self.root / "instances"
+        folder = self.root / "bundle"
         folder.mkdir()
         (folder / "recent-keyword_group.yaml").write_text(json.dumps(
             dict(template="recent-keyword", schedule="*/10 * * * *",
                  params=dict(keywords={"example": "Example", "other": "Other"}, lookback_hours=[24, 1]))))
         (folder / "recent-uploader_group.yaml").write_text(json.dumps(
             dict(template="recent-uploader", params=dict(mids=[5, 6]), schedule=dict(interval="1d"))))
-        service = self.root / "service.json"
+        runtime = self.root / "runtime"
+        self.root = runtime / "fetcher"
+        service = runtime / "config" / "bilibili.json"
+        service.parent.mkdir(parents=True)
         service.write_text(json.dumps(dict(self.config, pace_seconds=0)))
         end = 1700000400
         replies = [search(1, 3, (1, end - 120), (2, end - 500)),
                    search(2, 3, (3, end - 600)), search(1, 1, (3, end - 600)),
                    archive(1, 1, (1, end - 36 * 3600))]
         cli = parser("tdd-gl")
-        with patch("time.time", return_value=end), patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
+        with patch("gleaner.fetcher.config.BUNDLED", folder), patch("time.time", return_value=end), \
+                patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
                 patch("gleaner.fetcher.execution.pages.send", side_effect=replies * 2):
             for first in (True, False):
                 keyword = execute(self.root, cli.parse_args(["run", self.keyword.instance_id]))
@@ -80,6 +84,8 @@ class DeliveryTest(unittest.TestCase):
                 self.assertEqual(author["windows"][0]["start"], end - 48 * 3600)
                 self.assertEqual(author["locally_queued"], 1 if first else 0)
                 self.assertEqual([r["aid"] for r in self.rows(author, "candidates")], [1])
+        self.assertEqual(list(service.parent.iterdir()), [service])
+        self.assertFalse((self.root / "instances").exists())
         history = History(self.root)
         for sibling in ("recent-keyword_other", "recent-uploader_6"):
             self.assertEqual(history.history(sibling, 0, end + 1), [])
@@ -206,12 +212,12 @@ class DeliveryTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_only_rankings_force_inclusion_and_completed_issues_are_not_requested_again(self):
-        folder = self.root / "instances"
+        folder = self.root / "bundle"
         folder.mkdir()
         name = "evocalrank_example"
         (folder / f"{name}.yaml").write_text(json.dumps(
             dict(template="evocalrank", params={"issues": [1, 2]}, schedule="0 * * * *")))
-        instance = instances(self.root)[name]
+        instance = load_registry(folder)[name]
         self.config = None
         with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG="unused"):
             result = self.collect(instance, [reply(ranking(1, legacy=True)), reply(ranking(2))])

@@ -6,7 +6,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gleaner.fetcher.config import Instance, instances
+from gleaner.fetcher.config import Instance, load_registry
 from gleaner.fetcher.execution.runner import run_instance, write_checksums
 from gleaner.fetcher.execution.runtime import runtime
 from gleaner.fetcher.scheduling.history import History
@@ -175,7 +175,7 @@ class RunnerTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_template_and_description_register_one_stable_id(self):
-        folder = self.root / "instances"
+        folder = self.root / "bundle"
         folder.mkdir()
         name = "recent-keyword_example-song"
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
@@ -184,20 +184,20 @@ class RunnerTest(unittest.TestCase):
         authors = "recent-uploader_active-01"
         (folder / f"{authors}.yml").write_text(json.dumps(
             dict(template="recent-uploader", schedule="*/10 * * * *", params=dict(mids=[1]))))
-        registered = instances(self.root)
+        registered = load_registry(folder)
         self.assertEqual(set(registered), {name, "recent-uploader_1"})
         self.instance = registered[name]
         first = self.run_sample()
         self.assertEqual(first["instance_id"], name)
         self.assertTrue((self.root / "data" / name / "state.sqlite").is_file())
         path.write_text(json.dumps(dict(config, schedule="*/15 * * * *")))
-        self.instance = instances(self.root, name)[name]
+        self.instance = load_registry(folder)[name]
         self.assertEqual(self.run_sample()["locally_queued"], 0)
         self.assertEqual(len(History(self.root).history(name, END, END + 1)), 2)
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_template_prefix_and_kebab_description_are_checked(self):
-        folder = self.root / "instances"
+        folder = self.root / "bundle"
         folder.mkdir()
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
         for name in ("recent-uploader_sample", "recent-keyword_", "recent-keyword_two_words",
@@ -207,15 +207,15 @@ class RunnerTest(unittest.TestCase):
                 path = folder / f"{name}.yaml"
                 path.write_text(json.dumps(config))
                 with self.assertRaisesRegex(ValueError, "instance ID|lowercase name"):
-                    instances(self.root)
+                    load_registry(folder)
                 path.unlink()
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_duplicate_registration_across_file_extensions_is_rejected(self):
-        folder = self.root / "instances"
+        folder = self.root / "bundle"
         folder.mkdir()
         config = dict(template="recent-keyword", schedule="*/5 * * * *", params=PARAMS)
         (folder / "alpha.yaml").write_text(json.dumps(config))
         (folder / "alpha.yml").write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            instances(self.root)
+            load_registry(folder)

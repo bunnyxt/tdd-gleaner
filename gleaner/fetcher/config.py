@@ -133,7 +133,7 @@ def _read(path):
     return path.read_bytes()
 
 
-def load_registry(folder: Path, *, allow_empty=False, private=False) -> dict:
+def load_registry(folder: Path, *, allow_empty=False) -> dict:
     result, keywords = {}, {}
     ranking = None
     for path in sorted(folder.iterdir()):
@@ -145,8 +145,7 @@ def load_registry(folder: Path, *, allow_empty=False, private=False) -> dict:
                 if key in result:
                     raise ValueError(f"duplicate instance ID {key} in {result[key].config_file} and {path.name}")
                 result[key] = instance
-                # Private registries can run side-by-side keyword experiments.
-                if instance.template == "recent-keyword" and not private:
+                if instance.template == "recent-keyword":
                     word = instance.params["keyword"]
                     if word in keywords:
                         raise ValueError(f"duplicate keyword in {keywords[word]} and {path.name}")
@@ -162,26 +161,10 @@ def load_registry(folder: Path, *, allow_empty=False, private=False) -> dict:
     return result
 
 
-def registry_folder(root):
-    folder = root / "instances"
-    try:
-        folder.lstat()
-    except FileNotFoundError:
-        # Never silently switch an existing private runtime to the bundled registry.
-        legacy = root / "fetchers"
-        if legacy.exists() or legacy.is_symlink():
-            raise ValueError("rename the runtime directory fetchers/ to instances/") from None
-        return BUNDLED
-    if folder.is_symlink() or not folder.is_dir():
-        raise ValueError("expected a regular instances directory")
-    return folder
-
-
-def instances(root: Path, name=None) -> dict:
+def instances(name=None) -> dict:
     if name is not None and not IDENTIFIER.fullmatch(name):
         raise ValueError("invalid instance ID")
-    folder = registry_folder(root)
-    registered = load_registry(folder, private=folder != BUNDLED)
+    registered = load_registry(BUNDLED)
     if name is None:
         return registered
     if name not in registered:
@@ -189,11 +172,11 @@ def instances(root: Path, name=None) -> dict:
     return {name: registered[name]}
 
 
-def scheduled_instance(root, name, config_file, snapshot):
+def scheduled_instance(name, config_file, snapshot):
     """Use one validated expansion when the file is unchanged, reloading edits."""
     if Path(config_file).name != config_file:
         raise ValueError("invalid definition file")
-    path = registry_folder(root) / config_file
+    path = BUNDLED / config_file
     data = _read(path)
     if snapshot:
         cached = Instance(**json.loads(snapshot))
