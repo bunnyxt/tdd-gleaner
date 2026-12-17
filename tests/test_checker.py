@@ -820,6 +820,37 @@ class DatabaseTest(unittest.TestCase):
             order = [store.claim(conn, 60).aid for _ in range(4)]
         self.assertEqual(order, [84, 83, 81, 82])
 
+    def test_shutdown_releases_a_job_stuck_in_a_call(self):
+        import time
+        self.video(91, 0.9, 0.9)
+        self.submit("k", [91])
+        entered, unblock = threading.Event(), threading.Event()
+
+        def stuck(*args):
+            entered.set()
+            unblock.wait(10)
+            raise OSError("cut off")
+
+        self.runtime.transport = stuck
+
+        def work():
+            try:
+                self.runtime.work_once(self.service, self.log)
+            except Exception:
+                pass  # the pool is closed under it, as when the process exits
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self.runtime.threads_started.append(thread)
+        self.assertTrue(entered.wait(10))
+        started = time.monotonic()
+        self.runtime.shutdown(grace=0.5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.q("SELECT status, tries, claim_token, not_before <= now() FROM job"),
+                         [("pending", 0, None, True)])
+        unblock.set()
+        thread.join(10)
+
     def test_lost_lease_keeps_archive_only(self):
         from gleaner.checker import store
         self.video(71, 0.9, 0.9)

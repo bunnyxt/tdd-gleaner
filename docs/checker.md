@@ -153,6 +153,11 @@ Processing is asynchronous. Callers do not need to wait or poll.
   not serve the host's region (HTTP 451), or when the recent failure rate
   exceeds the limit. `GET /v1/stats` shows why. Restart the process to clear
   a stop; unfinished jobs resume.
+- On SIGTERM or SIGINT the checker stops within 30 seconds. Workers finish
+  the job in hand if they can; jobs still waiting on Bilibili or the model at
+  the deadline go back to the queue without using a try, and the next process
+  takes them at once. A result that arrives after that is archived but not
+  used. Restarting in the middle of a batch is safe.
 - The emitter holds a PostgreSQL advisory lock on its connection, so only one
   process writes messages. If that connection breaks, it reconnects and takes
   the lock again.

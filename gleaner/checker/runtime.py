@@ -38,6 +38,9 @@ def make_pool(config: Config, size: int) -> ConnectionPool:
 # than RATE_PAUSE_RATIO were rate limited. A single limited video only waits.
 RATE_WINDOW = 100
 RATE_PAUSE_RATIO = 0.8
+# Total time to stop: within systemd's default TimeoutStopSec (90 s) and the
+# unit's 60 s, leaving room to release jobs and close connections.
+SHUTDOWN_GRACE_SECONDS = 30.0
 RATE_ENDPOINTS = ("video_view", "video_tags")
 
 
@@ -149,6 +152,8 @@ class Runtime:
         self.guards = Guards(config, emit)
         self.stop = threading.Event()
         self.threads_started = []
+        self.active_lock = threading.Lock()
+        self.active: Dict[int, "store.Claim"] = {}  # job id -> claim held by a worker right now
 
     # -- workers --------------------------------------------------------
 
@@ -158,6 +163,15 @@ class Runtime:
             claim = store.claim(conn, self.config.lease_seconds)
         if claim is None:
             return False
+        with self.active_lock:
+            self.active[claim.job_id] = claim
+        try:
+            return self._process(claim, service, log)
+        finally:
+            with self.active_lock:
+                self.active.pop(claim.job_id, None)
+
+    def _process(self, claim, service, log) -> bool:
         snapshot = fetch_snapshot(service, log, claim.aid, on_call=self.guards.fetch_call)
         judgment = None
         if snapshot.status == "ok":
@@ -244,10 +258,28 @@ class Runtime:
             thread.start()
             self.threads_started.append(thread)
 
-    def shutdown(self) -> None:
+    def shutdown(self, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
+        """Stop within ``grace`` seconds in all.
+
+        Workers finish the job in hand if they can. A call to Bilibili or the
+        model cannot be interrupted, so jobs still in hand at the deadline are
+        put back without using a try; the next process takes them at once. If a
+        worker finishes one later anyway, its result is archived but not used.
+        """
         self.stop.set()
+        deadline = time.monotonic() + grace
         for thread in self.threads_started:
-            thread.join(timeout=30)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self.active_lock:
+            unfinished = list(self.active.values())
+        if unfinished:
+            try:
+                with self.pool.connection(timeout=5) as conn:
+                    for claim in unfinished:
+                        store.release(conn, claim, 0)
+                LOG.info("released %d unfinished jobs", len(unfinished))
+            except Exception:
+                LOG.exception("could not release %d unfinished jobs; their leases will expire", len(unfinished))
         close = getattr(self.transport, "close", None)
         if close:
             close()  # kept model connections
