@@ -19,6 +19,11 @@ class Claim:
     tries: int
 
 
+# Claim order: a manual override must not wait behind a bulk stock review, and
+# new candidates should not either. Matches the job_ready index in schema.sql.
+JOB_PRIORITY = "CASE kind WHEN 'override' THEN 0 WHEN 'new' THEN 1 ELSE 2 END"
+
+
 def claim(conn, lease_seconds: int) -> Optional[Claim]:
     token = str(uuid.uuid4())
     with conn.transaction():
@@ -27,7 +32,7 @@ def claim(conn, lease_seconds: int) -> Optional[Claim]:
             " tries = tries + 1, updated_at = now()"
             " WHERE id = (SELECT id FROM job WHERE (status = 'pending' AND not_before <= now())"
             "             OR (status = 'running' AND lease_until < now())"
-            "             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+            "             ORDER BY " + JOB_PRIORITY + ", id LIMIT 1 FOR UPDATE SKIP LOCKED)"
             " RETURNING id, aid, tries", (token, lease_seconds)).fetchone()
     return Claim(row[0], row[1], token, row[2]) if row else None
 

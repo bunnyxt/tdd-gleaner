@@ -119,7 +119,10 @@ CREATE TABLE job (
 -- One open job per aid and kind: sources suggesting the same aid share a job,
 -- while new and stock purposes each get their own policy applied.
 CREATE UNIQUE INDEX job_one_open ON job (aid, kind) WHERE status <> 'done';
-CREATE INDEX job_ready ON job (id) WHERE status <> 'done';
+-- Workers claim override jobs first, then new candidates, then stock review,
+-- each oldest first; see JOB_PRIORITY in store/queue.py.
+CREATE INDEX job_ready ON job ((CASE kind WHEN 'override' THEN 0 WHEN 'new' THEN 1 ELSE 2 END), id)
+    WHERE status <> 'done';
 
 CREATE TABLE request_item (
     request_id bigint NOT NULL REFERENCES request (id),
