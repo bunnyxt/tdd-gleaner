@@ -1,6 +1,5 @@
 """Check instance identity across scheduling, export and history."""
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,11 +8,13 @@ from unittest.mock import Mock
 from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
+from tests.fetcher.database import candidate_rows, setup_database
 from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class InstanceIdentityTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -38,8 +39,7 @@ class InstanceIdentityTest(unittest.TestCase):
         return manifest
 
     def rows(self, run, name="outbox"):
-        path = self.root / run["directory"] / f"{name}.jsonl"
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows = candidate_rows(run["run_id"], queued=name == "outbox")
         for row in rows:
             meta = row["metadata"]
             self.assertNotIn("fetcher_id", meta)

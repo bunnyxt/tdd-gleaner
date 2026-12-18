@@ -1,4 +1,4 @@
-"""Page fixtures with publication times relative to a fixed window end."""
+"""Synthetic listings and run reservations for template tests."""
 
 import json
 
@@ -21,3 +21,16 @@ def archive(*items, page=1, total=None):
 
 def post(aid, age=10):
     return dict(aid=aid, pubdate=END - age)
+
+
+def reserve_run(db, instance_id, source_key):
+    """Create a fresh manual run for an isolated template export."""
+    db.execute("""
+        INSERT INTO instance (instance_id, template, source_key) VALUES (%s, %s, %s)
+        ON CONFLICT (instance_id) DO NOTHING
+    """, (instance_id, instance_id.split("_")[0], source_key))
+    row = db.execute("""
+        INSERT INTO schedule_history (instance_id, run_id, started_at, status)
+        VALUES (%s, gen_random_uuid(), now(), 'running') RETURNING run_id
+    """, (instance_id,)).fetchone()
+    return row["run_id"].hex

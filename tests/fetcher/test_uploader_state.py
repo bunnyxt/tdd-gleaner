@@ -1,23 +1,24 @@
-"""Exercise ownership changes across process, version and publication boundaries."""
+"""Exercise per-uploader claims and concurrency in independent runs."""
 
-import json
-import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from pathlib import Path
 from threading import Barrier, Event
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from gleaner.fetcher.config import Instance
+from gleaner.fetcher.database import connect
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
-from tests.fetcher.listings import END, archive, post
+from gleaner.fetcher.templates.recent_uploader import RecentUploader
+from tests.fetcher.database import setup_database
+from tests.fetcher.listings import END, archive, post, reserve_run
 
 
 class UploaderStateTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -25,7 +26,7 @@ class UploaderStateTest(unittest.TestCase):
 
     def sample(self, mid=5, transport=None):
         instance = Instance(f"recent-uploader_{mid}", "recent-uploader", True, "* * * * *", dict(mid=mid), "hash")
-        return run_instance(self.root, instance, scheduled=END,
+        return run_instance(self.root, instance, window=(END - 86400, END),
                             config={"workers": [{"id": "sample", "url": "https://example.invalid"}]},
                             transport=transport or Mock(return_value=archive(post(7))), sleep=lambda _: None)
 
@@ -62,113 +63,40 @@ class UploaderStateTest(unittest.TestCase):
         self.assertCountEqual([r["instance_id"] for r in self.history.trace(7)],
                               ["recent-uploader_5", "recent-uploader_6"])
 
-    def test_existing_shared_database_retains_exports_without_updating_legacy_baselines(self):
-        shared = self.root / "uploader-state.sqlite"
-        with closing(sqlite3.connect(shared)) as db:
-            db.executescript("""
-                PRAGMA user_version=1;
-                CREATE TABLE uploader_exports(mid TEXT, aid TEXT, run_id TEXT, PRIMARY KEY(mid, aid));
-                CREATE TABLE uploader_baselines(mid TEXT PRIMARY KEY, run_id TEXT);
-                INSERT INTO uploader_exports VALUES ('5', '7', 'first');
-                INSERT INTO uploader_baselines VALUES ('5', 'first');
-            """)
-            self.assertEqual(self.sample()["locally_queued"], 0)
-            self.assertEqual(self.sample(6)["locally_queued"], 1)
-            self.assertEqual(db.execute("SELECT * FROM uploader_baselines").fetchall(), [("5", "first")])
-            self.assertCountEqual(db.execute("SELECT mid, aid FROM uploader_exports"), [("5", "7"), ("6", "7")])
+    def test_concurrent_claims_only_export_once_even_without_the_instance_lock(self):
+        instance = "recent-uploader_5"
+        runs = [reserve_run(self.db, instance, "5") for _ in range(2)]
+        waiting = Barrier(2, timeout=5)
 
-    def test_restarted_instance_recovers_committed_files_before_export(self):
-        with patch.object(Path, "rename", side_effect=OSError("interrupted")):
-            with self.assertRaisesRegex(OSError, "interrupted"):
-                self.sample()
-        result = self.sample()
-        self.assertEqual(result["locally_queued"], 0)
-        self.assertCountEqual([(r["instance_id"], r["locally_queued"]) for r in self.history.trace(7)],
-                              [("recent-uploader_5", True), ("recent-uploader_5", False)])
+        def export(run_id, aids):
+            template = RecentUploader({"mid": 5})
+            with connect() as db:
+                waiting.wait()
+                return template.export(db, instance, run_id, {aid: [] for aid in aids})
 
-    def test_independent_instance_publishes_staged_export_from_retired_group(self):
-        relative = "data/retired/runs/2025-01-01/old"
-        directory = self.root / relative
-        staging = directory.with_name(".old")
-        staging.mkdir(parents=True)
-        totals = dict(status="complete", requests=1, failed_attempts=0, candidates=1, locally_queued=1)
-        owner = "recent-uploader_5"
-        manifest = dict(totals, runner_id="retired", run_id="old", template="recent-uploader",
-                        scheduled_at=END - 60, started_at=END - 59, finished_at=END - 58,
-                        fetchers=[dict(totals, fetcher_id=owner)])
-        (staging / "manifest.json").write_text(json.dumps(manifest))
-        meta = dict(runner_id="retired", run_id="old", fetcher_id=owner, origins=[dict(mid="5")])
-        for name in ("candidates", "outbox"):
-            (staging / f"{name}.jsonl").write_text(json.dumps(dict(aid=7, metadata=meta)) + "\n")
-        with closing(sqlite3.connect(self.root / "uploader-state.sqlite")) as db, db:
-            db.executescript("""
-                PRAGMA user_version=1;
-                CREATE TABLE pending_exports(directory TEXT PRIMARY KEY);
-                CREATE TABLE uploader_exports(mid TEXT, aid TEXT, run_id TEXT, PRIMARY KEY(mid, aid));
-                INSERT INTO uploader_exports VALUES ('5', '7', 'old');
-            """)
-            db.execute("INSERT INTO pending_exports VALUES (?)", (relative,))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left, right = pool.map(export, runs, [("9", "2"), ("2", "9")])
+        self.assertCountEqual([len(left), len(right)], [0, 2])
+        rows = self.db.execute("SELECT first_run_id FROM exported_aid")
+        self.assertEqual({row["first_run_id"].hex for row in rows}, {runs[0] if left else runs[1]})
 
-        self.assertEqual(self.sample()["locally_queued"], 0)
-        self.assertEqual(json.loads((directory / "manifest.json").read_text()), manifest)
-        self.assertCountEqual([(r["instance_id"], r.get("runner_id"), r["locally_queued"])
-                               for r in self.history.trace(7)], [(owner, "retired", True), (owner, None, False)])
+    def test_query_mid_owns_export_even_when_publisher_changes(self):
+        def sample(mid, publisher):
+            return self.sample(mid, Mock(return_value=archive(dict(post(7), upMid=publisher))))
 
-    def test_broken_pending_batch_survives_without_blocking_another_instance(self):
-        with patch.object(Path, "rename", side_effect=OSError("interrupted")):
-            with self.assertRaisesRegex(OSError, "interrupted"):
-                self.sample()
-        staging, = (self.root / "data" / "recent-uploader_5" / "runs").glob("*/.*")
-        path = staging / "manifest.json"
-        saved = path.read_text()
-        path.write_text("{")
-        with self.assertLogs("gleaner.fetcher.execution.state", level="WARNING") as logs:
-            result = self.sample(6)
-        self.assertIn("data/recent-uploader_5/", logs.output[0])
-        self.assertEqual(result["locally_queued"], 1)
-        self.assertEqual([r["instance_id"] for r in self.history.trace(7)], ["recent-uploader_6"])
-        (staging.with_name(staging.name[1:]) / "manifest.json").write_text(saved)
-        self.assertEqual(self.sample()["locally_queued"], 0)
-        self.assertCountEqual([r["instance_id"] for r in self.history.trace(7)],
-                              ["recent-uploader_5", "recent-uploader_6", "recent-uploader_5"])
+        first = sample(5, 6)
+        self.assertEqual(first["locally_queued"], 1)
+        self.assertEqual(sample(5, 5)["locally_queued"], 0)
+        other = sample(6, 6)
+        self.assertEqual(other["locally_queued"], 1)
+        rows = self.db.execute("SELECT instance_id, first_run_id FROM exported_aid WHERE aid = 7")
+        self.assertEqual({r["instance_id"]: r["first_run_id"].hex for r in rows},
+                         {"recent-uploader_5": first["run_id"], "recent-uploader_6": other["run_id"]})
 
-    def test_interruption_keeps_raw_evidence_but_no_committed_claims(self):
+    def test_interruption_does_not_claim_partial_exports(self):
         replies = [archive(post(7), post(8), total=3), KeyboardInterrupt()]
         with self.assertRaises(KeyboardInterrupt):
             self.sample(transport=Mock(side_effect=replies))
-        staging, = (self.root / "data" / "recent-uploader_5" / "runs").glob("*/.*")
-        self.assertTrue((staging / "CHECKSUMS.sha256").is_file())
+        self.assertEqual(self.history.trace(7), [])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM exported_aid").fetchone())
         self.assertEqual(self.sample()["locally_queued"], 1)
-
-    def test_upgrade_imports_archived_owners_even_after_a_group_is_removed(self):
-        old = self.root / "data" / "retired"
-        old.mkdir(parents=True)
-        with closing(sqlite3.connect(old / "state.sqlite")) as db:
-            db.executescript("""
-                CREATE TABLE pending_exports(directory TEXT PRIMARY KEY);
-                CREATE TABLE recent_exports(aid TEXT PRIMARY KEY, run_id TEXT);
-                CREATE TABLE uploader_baselines(mid TEXT PRIMARY KEY, run_id TEXT);
-                INSERT INTO recent_exports VALUES ('7', 'first');
-                INSERT INTO uploader_baselines VALUES ('5', 'first');
-            """)
-        # Missing ownership evidence must not silently reset the cache or complete the import.
-        unbound = self.sample()
-        self.assertEqual(unbound["requests"], 0)
-        self.assertIn("identity", unbound["error"])
-        (old / "identity.json").write_text(json.dumps(dict(fetcher_id="retired", template="recent-uploader")))
-        blocked = self.sample()
-        self.assertEqual(blocked["status"], "failed")
-        self.assertEqual(blocked["requests"], 0)
-        path = old / "runs" / "2025-01-01" / "first" / "outbox.jsonl"
-        path.parent.mkdir(parents=True)
-        interrupted = path.parent.with_name(".abandoned")
-        interrupted.mkdir()
-        (interrupted / "outbox.jsonl").write_text("{")
-        path.write_text(json.dumps(dict(aid=7, metadata=dict(origins=[dict(mid="5")]))))
-        result = self.sample()
-        self.assertEqual(result["locally_queued"], 0)
-        self.assertEqual(self.sample(6)["locally_queued"], 1)
-        with closing(sqlite3.connect(old / "state.sqlite")) as db:
-            self.assertEqual(db.execute("SELECT * FROM uploader_baselines").fetchall(), [("5", "first")])
-        with closing(sqlite3.connect(self.root / "uploader-state.sqlite")) as db:
-            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='uploader_baselines'").fetchone())

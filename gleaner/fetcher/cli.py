@@ -5,7 +5,6 @@ import json
 import os
 import re
 import signal
-import sqlite3
 import sys
 import time
 from dataclasses import asdict, replace
@@ -29,7 +28,7 @@ def interval(value):
 def parser(prog):
     cli = argparse.ArgumentParser(prog=f"{prog} fetcher")
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
-                     help="state directory (or GLEANER_FETCHER_ROOT), optional for list and validate")
+                     help="runtime for locks and logs (or GLEANER_FETCHER_ROOT), optional for list and validate")
     commands = cli.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="list registered instances and upcoming slots")
     validate = commands.add_parser("validate", help="check the registry and template parameters")
@@ -93,6 +92,8 @@ def execute(root, args):
             if folder.exists() or folder.is_symlink():
                 raise ValueError(f"runtime registry {folder.name}/ is unsupported. "
                                  "Move it outside the runtime and verify the bundled instances.")
+        if any((root / name).exists() for name in ("schedule-history.sqlite", "uploader-state.sqlite")):
+            raise ValueError("legacy SQLite runtime: preserve it and use a separate root for PostgreSQL")
     if command == "run":
         if args.config_file:
             if not args.run_id or args.scheduled_at is None or not args.schedule_sha256:
@@ -112,7 +113,7 @@ def execute(root, args):
             cutoff = args.scheduled_at or int(time.time())
             cadence = planned_interval(instance.schedule, args.timezone, cutoff)
         result = run_instance(root, instance, args.scheduled_at, deadline=args.deadline,
-                              run_id=args.run_id, window=window, interval_seconds=cadence)
+                              run_id=args.run_id, window=window, interval_seconds=cadence, zone=args.timezone)
         return {k: v for k, v in result.items() if k not in ("attempts", "params")}
     if command == "start":
         return start(root, args.hours, args.timezone)
@@ -146,17 +147,25 @@ def main(argv=None, *, prog="tdd-gl"):
             # Bound a child even if its scheduler dies while it holds the lock.
             # The parent normally terminates the process group well before this.
             signal.alarm(max(1, args.deadline - int(time.time()) + KILL_GRACE + 15))
-        result = execute(root, args)
+        if root is None:
+            result = execute(root, args)
+        else:
+            from psycopg import Error
+            try:
+                result = execute(root, args)
+            except Error as exc:
+                # Database messages can contain connection details and complete rows.
+                raise ValueError(f"Fetcher database error ({type(exc).__name__})") from None
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if args.command == "run" and result["status"] != "complete":
             return 1
         return 0
     except ModuleNotFoundError as exc:
-        if exc.name not in ("yaml", "croniter"):
+        if exc.name not in ("yaml", "croniter", "psycopg"):
             raise
-        print("Install tdd-gleaner[fetcher] to load instance schedules.", file=sys.stderr)
+        print("Install tdd-gleaner[fetcher] to use discovery.", file=sys.stderr)
         return 2
-    except (ValueError, OSError, sqlite3.Error, ZoneInfoNotFoundError) as exc:
+    except (ValueError, OSError, ZoneInfoNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:

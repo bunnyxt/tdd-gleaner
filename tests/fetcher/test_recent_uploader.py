@@ -1,5 +1,4 @@
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,18 +7,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.execution.pages import Pages
 from gleaner.fetcher.templates.recent_uploader import RecentUploader
-from tests.fetcher.listings import END, archive, post
+from tests.fetcher.database import setup_database
+from tests.fetcher.listings import END, archive, post, reserve_run
 
 
 class RecentUploaderTest(unittest.TestCase):
-    def setUp(self):
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-
     def sample(self, mid, replies, max_attempts=4, deadline=None, *, start=None, interval_seconds=None, **options):
         self.template = RecentUploader(dict(mid=mid, **options))
-        with self.db:
-            self.template.initialize(self.db)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         directory = Path(temp.name)
@@ -31,13 +25,13 @@ class RecentUploaderTest(unittest.TestCase):
         hits, windows = self.template.fetch(END, pages, start=start, interval_seconds=interval_seconds)
         return hits, pages.attempts, windows
 
-    def export(self, hits, run_id):
-        with self.db:
-            new = self.template.select_new(self.db, hits)
-            self.template.on_exported(self.db, run_id, new)
-        return set(new)
+    def export(self, db, hits):
+        name = f"recent-uploader_{self.template.mid}"
+        run_id = reserve_run(db, name, self.template.mid)
+        return set(self.template.export(db, name, run_id, hits))
 
     def test_per_author_outcomes_and_export_state(self):
+        db = setup_database(self)
         for mid, replies, status, count in [
             (10, [archive(post(1))], "complete", 1),
             ("20", [(412, b"unavailable")] * 4, "failed", None),
@@ -49,16 +43,17 @@ class RecentUploaderTest(unittest.TestCase):
                 self.assertEqual([a["target"]["mid"] for a in attempts], [str(mid)] * len(replies))
                 self.assertEqual(window["attempts"], len(replies))
                 self.assertNotIn("baseline", window)
-                self.assertEqual(self.export(hits, f"run-{mid}"), {"1"} if count else set())
+                self.assertEqual(self.export(db, hits), {"1"} if count else set())
 
         for mid, aid in [(10, 1), (20, 2), (30, 3)]:
             hits, _, (window,) = self.sample(mid, [archive(post(aid))])
             self.assertEqual(window["unique_count"], 1)
             self.assertEqual(hits[str(aid)][0]["mid"], str(mid))
             self.assertNotIn("baseline", hits[str(aid)][0])
-            self.assertEqual(self.export(hits, f"repeat-{mid}"), set() if mid == 10 else {str(aid)})
-        self.assertEqual(self.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
-                         [("uploader_exports",)])
+            self.assertEqual(self.export(db, hits), set() if mid == 10 else {str(aid)})
+        rows = db.execute("SELECT instance_id, aid FROM exported_aid")
+        self.assertCountEqual([(row["instance_id"], row["aid"]) for row in rows],
+                              [("recent-uploader_10", 1), ("recent-uploader_20", 2), ("recent-uploader_30", 3)])
 
     def test_rolling_lookback_covers_two_planned_intervals_or_the_configured_minimum(self):
         for interval, duration in ((None, 3600), (600, 3600), (2700, 5400), (86400, 172800)):
@@ -213,31 +208,33 @@ class RecentUploaderTest(unittest.TestCase):
                 self.assertEqual((window["status"], window["pages"], len(attempts)), (expected, 2, 2))
 
     def test_partial_results_keep_origins_and_deduplicate_next_run(self):
+        db = setup_database(self)
         hits, _, (window,) = self.sample(1, [
             archive(post(1), post(2), total=4), (504, b"timeout"),
         ], max_attempts=1)
         self.assertEqual(window["status"], "partial")
         self.assertEqual(hits["2"][0]["mid"], "1")
-        self.assertEqual(self.export(hits, "run-a"), {"1", "2"})
+        self.assertEqual(self.export(db, hits), {"1", "2"})
 
         hits, _, (window,) = self.sample(2, [archive(post(2), {"aid": 3})], max_attempts=1)
         self.assertEqual(window["status"], "partial")
         self.assertEqual(hits["2"][0]["mid"], "2")
-        self.assertEqual(self.export(hits, "run-b"), {"2"})
+        self.assertEqual(self.export(db, hits), {"2"})
 
         hits, _, (window,) = self.sample(3, [archive(post(4, 95000), post(5, 100000), total=8)])
         self.assertEqual(window["status"], "complete")
         self.assertEqual(hits, {})
         hits, _, (window,) = self.sample(1, [archive(post(1), post(3))])
         self.assertEqual(window["status"], "complete")
-        self.assertEqual(self.export(hits, "run-c"), {"3"})
+        self.assertEqual(self.export(db, hits), {"3"})
 
     def test_rollback_reverts_export(self):
+        db = setup_database(self)
         hits, _, _ = self.sample(1, [archive(post(10))])
-        self.template.on_exported(self.db, "run-a", hits)
-        self.db.rollback()
+        with db.transaction(force_rollback=True):
+            self.assertEqual(self.export(db, hits), {"10"})
         hits, _, _ = self.sample(1, [archive(post(10))])
-        self.assertEqual(self.export(hits, "run-b"), {"10"})
+        self.assertEqual(self.export(db, hits), {"10"})
 
     def test_other_publishers_do_not_interrupt_pagination_or_window_checks(self):
         hits, attempts, windows = self.sample(50, [

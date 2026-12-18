@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import instances
@@ -13,7 +14,7 @@ from gleaner.fetcher.execution.runtime import instance_lock
 from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.schedule import planned_interval, scheduler_lock
 from gleaner.fetcher.scheduling.scheduler import Scheduler, start
-from gleaner.util import sha256_file
+from tests.fetcher.database import setup_database
 from tests.fetcher.fixtures import archive, search
 
 
@@ -24,6 +25,7 @@ BASE = 1700000400
 @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name) / "runtime"
@@ -154,10 +156,11 @@ class SchedulerTest(unittest.TestCase):
         child = scheduler.children[waiting]
         self.assertEqual(child.due, BASE)
         self.tick(scheduler, 630)
-        self.history.finish(dict(instance_id=waiting, run_id=child.run_id, scheduled_at=BASE,
-                                 started_at=BASE + 420, finished_at=BASE + 660, status="complete",
-                                 requests=1, failed_attempts=0, candidates=0, locally_queued=0),
-                            self.root / waiting / child.run_id)
+        self.db.execute("""
+            UPDATE schedule_history SET finished_at=to_timestamp(%s), status='complete',
+                requests=1, failed_attempts=0, candidates=0, locally_queued=0, delivery_enabled=false
+            WHERE run_id=%s
+        """, (BASE + 660, child.run_id))
         child.process.poll.return_value = 0
         self.tick(scheduler, 660)
         rows = self.history.history(waiting, BASE, BASE + 661)
@@ -172,7 +175,7 @@ class SchedulerTest(unittest.TestCase):
 
     def test_restart_preserves_missed_slots_despite_manual_run_and_schedule_change(self):
         Scheduler(self.root, BASE - 1, zone="UTC")
-        self.history.start("alpha", "manual", BASE + 300, None)
+        self.history.start("alpha", uuid4().hex, BASE + 300, None)
         self.configure("alpha", schedule="0 * * * *")
         Scheduler(self.root, BASE + 601, zone="UTC")
         rows = self.history.history("alpha", BASE, BASE + 602)
@@ -239,22 +242,44 @@ class SchedulerTest(unittest.TestCase):
         self.tick(scheduler, 600)
         self.assertEqual(self.spawn.call_count, 2)
 
-    def test_timeout_preserves_partial_raw_evidence_without_publishing(self):
+    def test_timed_out_run_has_no_published_candidates_or_queue(self):
         scheduler = Scheduler(self.root, BASE)
         self.tick(scheduler, 0)
         child = scheduler.children["alpha"]
-        date = datetime.fromtimestamp(BASE, timezone.utc).date().isoformat()
-        path = self.root / "data" / "alpha" / "runs" / date / ("." + child.run_id)
-        (path / "raw").mkdir(parents=True)
-        (path / "raw" / "1.bin").write_bytes(b"example")
         self.tick(scheduler, 480)
         child.process.poll.return_value = -15
         self.tick(scheduler, 481)
-        self.assertFalse(path.with_name(child.run_id).exists())
-        self.assertFalse((path / "outbox.jsonl").exists())
-        self.assertIn("Interrupted", (path / "README.md").read_text())
-        checks = (path / "CHECKSUMS.sha256").read_text()
-        self.assertIn(sha256_file(path / "raw" / "1.bin") + "  raw/1.bin", checks)
+        row = self.history.show(child.run_id)
+        self.assertEqual(row["status"], "timed_out")
+        self.assertIsNone(row["candidates"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM delivery").fetchall())
+
+    def test_graceful_stop_does_not_forget_the_next_slot_during_downtime(self):
+        Scheduler(self.root, BASE + 1)
+        self.history.end_session(BASE + 2)
+        self.assertEqual(self.history.history("alpha", BASE, BASE + 601), [])
+        Scheduler(self.root, BASE + 601)
+        rows = self.history.history("alpha", BASE, BASE + 601)
+        self.assertEqual([r["scheduled_at"] - BASE for r in rows], [600, 300])
+        self.assertTrue(all(r["status"] == "missing" for r in rows))
+
+    def test_empty_start_does_not_bind_the_root_or_checker(self):
+        self.configure(enabled=False)
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"), \
+                self.assertRaisesRegex(ValueError, "no enabled"):
+            Scheduler(self.root, BASE)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM delivery_target").fetchone())
+        self.configure()
+        Scheduler(self.root / "new", BASE + 1)
+
+    def test_disabled_roster_can_drain_pending_checker_requests(self):
+        self.configure(enabled=False)
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"), \
+                patch("gleaner.fetcher.scheduling.scheduler.delivery_worker") as worker, \
+                patch("gleaner.fetcher.scheduling.scheduler.has_pending", side_effect=[True, False]):
+            self.assertEqual(start(self.root)["instances"], 0)
+        worker.assert_called_once_with("https://checker.invalid")
+        self.spawn.assert_not_called()
 
     def test_restart_records_old_cadence_and_replaces_future_slots(self):
         self.configure("removed", schedule="1 * * * *")
@@ -286,21 +311,25 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.history.status(None, BASE, BASE + 1)["totals"]["failed"], 1)
 
     def test_restart_leaves_a_live_orphan_alone_until_it_releases_the_lock(self):
-        self.history.start("alpha", "active", BASE, BASE)
-        self.history.start("alpha", "manual", BASE, None)
-        with instance_lock(self.root / "data" / "alpha"):
+        self.configure("beta")
+        Scheduler(self.root, BASE)
+        active, manual = uuid4().hex, uuid4().hex
+        self.history.start("alpha", active, BASE, BASE)
+        self.history.start("beta", manual, BASE, None)
+        with instance_lock(self.root / "locks" / "alpha"), instance_lock(self.root / "locks" / "beta"):
             scheduler = Scheduler(self.root, BASE + 1)
             self.tick(scheduler, 2)
-            self.assertEqual(self.history.show("active")["status"], "running")
+            self.assertEqual(self.history.show(active)["status"], "running")
+            self.assertEqual(self.history.show(manual)["status"], "running")
         self.tick(scheduler, 3)
-        self.assertEqual(self.history.show("active")["status"], "failed")
-        self.assertEqual(self.history.show("manual")["status"], "running")
+        self.assertEqual(self.history.show(active)["status"], "failed")
+        self.assertEqual(self.history.show(manual)["status"], "failed")
 
     def test_child_uses_reserved_run_even_if_configuration_is_unavailable(self):
         scheduler = Scheduler(self.root, BASE)
         self.tick(scheduler, 0)
         args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
-        with patch.dict("os.environ", clear=True):
+        with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=""):
             result = execute(self.root, args)
         self.assertEqual(result["status"], "failed")
         self.assertIn("GLEANER_BILIBILI_CONFIG", result["error"])

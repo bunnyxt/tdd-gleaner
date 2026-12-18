@@ -12,11 +12,13 @@ from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import Instance, load_registry
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
+from tests.fetcher.database import candidate_rows, setup_database
 from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class DeliveryTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -32,8 +34,7 @@ class DeliveryTest(unittest.TestCase):
                             config=self.config, **options)
 
     def rows(self, result, name="outbox"):
-        directory = History(self.root).show(result["run_id"])["directory"]
-        return [json.loads(line) for line in (self.root / directory / f"{name}.jsonl").read_text().splitlines()]
+        return candidate_rows(result["run_id"], queued=name == "outbox")
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
@@ -74,7 +75,7 @@ class DeliveryTest(unittest.TestCase):
         history = History(self.root)
         for sibling in ("recent-keyword_other", "recent-uploader_6"):
             self.assertEqual(history.history(sibling, 0, end + 1), [])
-        self.assertEqual({home.name for home in (self.root / "data").iterdir()},
+        self.assertEqual({r["instance_id"] for r in self.db.execute("SELECT instance_id FROM instance")},
                          {self.keyword.instance_id, self.uploader.instance_id})
 
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
@@ -107,10 +108,9 @@ class DeliveryTest(unittest.TestCase):
         history = History(self.root)
         row, = history.history(None, 0, 4000000000)
         self.assertEqual((row["status"], row["requests"]), ("failed", 1))
-        staging, = (self.root / "data" / self.keyword.instance_id / "runs").glob("*/.*")
-        self.assertTrue((staging / "README.md").exists())
-        self.assertIn("raw/1.bin", (staging / "CHECKSUMS.sha256").read_text())
-        self.assertEqual(json.loads((staging / "manifest.json").read_text())["error"], "interrupted")
+        log, = (self.root / "logs" / "fetcher").glob(f"*/{self.keyword.instance_id}/{row['run_id']}/raw/1.bin")
+        self.assertEqual(log.read_bytes(), first[1])
+        self.assertEqual(history.show(row["run_id"])["error"], "interrupted")
         self.assertEqual(history.trace(1), [])
         result = self.collect(self.keyword, [first, search(2, 3, (3, 101))], window=(100, 109))
         self.assertEqual(result["locally_queued"], 3)
