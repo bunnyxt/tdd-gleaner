@@ -1,9 +1,8 @@
 """Rolling WBI samples and paginated backfills with one per-keyword export state."""
 
-import sqlite3
-
 from .exports import ExportedAids
 from .listings import can_continue_backfill
+from .submission import with_origins
 
 
 class RecentKeyword(ExportedAids):
@@ -16,8 +15,8 @@ class RecentKeyword(ExportedAids):
         self.keyword = params.get("keyword")
         if (not isinstance(self.keyword, str) or not self.keyword.strip()
                 or self.keyword != self.keyword.strip() or self.keyword.strip("\ufeff") != self.keyword
-                or len(self.keyword.encode("utf-16-le")) > 200):
-            raise ValueError("expected one keyword of at most 100 UTF-16 units")
+                or "\x00" in self.keyword or len(self.keyword.encode("utf-16-le")) > 200):
+            raise ValueError("expected one keyword of at most 100 UTF-16 units without null characters")
         hours = params.get("lookback_hours")
         if not isinstance(hours, list) or not hours or any(type(h) is not int or h <= 0 for h in hours):
             raise ValueError("lookback_hours must be a nonempty list of positive integers")
@@ -27,15 +26,8 @@ class RecentKeyword(ExportedAids):
         if type(self.pages) is not int or self.pages < 1:
             raise ValueError("pages must be a positive integer")
 
-    def initialize(self, db: sqlite3.Connection):
-        db.execute("""CREATE TABLE IF NOT EXISTS recent_keyword (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            keyword TEXT NOT NULL
-        )""")
-        db.execute("INSERT OR IGNORE INTO recent_keyword VALUES (1, ?)", (self.keyword,))
-        if db.execute("SELECT keyword FROM recent_keyword WHERE id = 1").fetchone()[0] != self.keyword:
-            raise ValueError("instance already bound to another keyword")
-        super().initialize(db)
+    def submission(self, run, candidates):
+        return with_origins(run, candidates)
 
     def _sample(self, start, end, pages, hours, interval_seconds):
         target = {"keyword": self.keyword, "search_api": "wbi"}

@@ -1,18 +1,18 @@
-"""Submit sealed Fetcher runs to a loopback Checker with a disposable database."""
+"""Submit PostgreSQL-backed Fetcher runs to a loopback Checker with a disposable database."""
 
 import json
 import os
-import shutil
 import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.request import urlopen
 
+from gleaner.fetcher import delivery
 from gleaner.fetcher.config import Instance
-from gleaner.fetcher.delivery import deliver_one
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from tests.checker.database import DatabaseCase
+from tests.fetcher.database import setup_database
 from tests.fetcher.fixtures import ranking, reply, search
 
 
@@ -21,6 +21,7 @@ class CheckerHttpTest(DatabaseCase):
         from gleaner.checker.api import make_server
 
         super().setUp()
+        setup_database(self)
         self.root = Path(self.tmp.name) / "fetcher"
         server = make_server(self.runtime, "127.0.0.1", 0)
         self.addCleanup(server.server_close)
@@ -31,9 +32,9 @@ class CheckerHttpTest(DatabaseCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def deliver(self, root, run):
-        history = History(root)
-        self.assertTrue(deliver_one(history, self.url))
+    def deliver(self, run):
+        history = History(self.root)
+        self.assertTrue(delivery.deliver_one(self.url))
         receipt, = history.show(run["run_id"])["deliveries"]
         self.assertEqual(receipt["status"], "delivered")
         with urlopen(f"{self.url}/v1/requests/{receipt['request_id']}", timeout=5) as response:
@@ -53,7 +54,7 @@ class CheckerHttpTest(DatabaseCase):
         run = run_instance(self.root, instance, scheduled=end, interval_seconds=60,
                            config=dict(workers=[dict(id="sample", url="https://worker.invalid")]),
                            transport=Mock(return_value=search(1, 1, (41, end - 30))), sleep=lambda _: None)
-        view = self.deliver(self.root, run)
+        view = self.deliver(run)
         self.assertEqual((view["mode"], view["override"], view["result"]["reused"]), ("new", None, 1))
         item, = view["items"]
         self.assertEqual((item["aid"], item["reason"]), (41, "policy_keep"))
@@ -65,12 +66,16 @@ class CheckerHttpTest(DatabaseCase):
         instance = Instance("evocalrank_example", "evocalrank", True, "0 * * * *", dict(issues=[1]), "digest")
         issue = ranking(1, main_rank=[dict(avid="av42")], oth_pickup=[])
         run = run_instance(self.root, instance, config={}, transport=Mock(return_value=reply(issue)))
-        # Restart with the state from right before the HTTP request.
-        restart = shutil.copytree(self.root, self.root.with_name("restart"))
-        first = self.deliver(self.root, run)
-        again = self.deliver(restart, run)
-        self.assertEqual(first["result"], again["result"])
-        self.assertEqual(first["override"], "force_include")
+        # Crash after Checker commits the override, before Fetcher commits its receipt.
+        with patch.object(delivery, "_record", side_effect=RuntimeError("lost receipt")):
+            with self.assertRaisesRegex(RuntimeError, "lost receipt"):
+                delivery.deliver_one(self.url)
+        self.assertTrue(delivery.has_pending())
+        first, = self.q("SELECT result FROM request WHERE source=%s", instance.instance_id)
+        again = self.deliver(run)
+        self.assertEqual(first[0], again["result"])
+        self.assertEqual(again["override"], "force_include")
+        self.assertFalse(delivery.has_pending())
         self.assertEqual(self.q("SELECT aid FROM override_event"), [(42,)])
         self.drain()
         self.emit()

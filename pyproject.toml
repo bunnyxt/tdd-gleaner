@@ -11,7 +11,7 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
-fetcher = ["croniter>=6,<7", "PyYAML>=6,<7"]
+fetcher = ["croniter>=6,<7", "PyYAML>=6,<7", "psycopg[binary]>=3.2,<4"]
 checker = ["psycopg[binary]>=3.2,<4", "psycopg-pool>=3.2,<4"]
 
 [project.scripts]
@@ -38,6 +38,7 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
+"gleaner.fetcher" = ["schema.sql"]
 "gleaner.fetcher.instances" = ["*.yaml", "*.yml"]
 "gleaner.service.bilibili.workers" = ["package.json", "*.js"]
 "gleaner.service.bilibili.workers.shared" = ["routes.json", "*.js"]

@@ -7,15 +7,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gleaner.fetcher.config import Instance, load_registry
-from gleaner.fetcher.execution.runner import run_instance, write_checksums
-from gleaner.fetcher.execution.runtime import runtime
+from gleaner.fetcher.database import bind_instance
+from gleaner.fetcher.execution.runner import run_instance
+from gleaner.fetcher.execution.runtime import instance_lock
 from gleaner.fetcher.scheduling.history import History
-from gleaner.util import sha256_file
+from tests.fetcher.database import candidate_rows, setup_database
 from tests.fetcher.listings import END, PARAMS, archive, page, post
 
 
 class RunnerTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -30,18 +32,16 @@ class RunnerTest(unittest.TestCase):
                          [page((1, 12), (2, 18))])
         return run_instance(self.root, self.instance, config=self.config, transport=transport, sleep=lambda _: None)
 
-    def test_partial_batch_is_sealed_and_replay_does_not_duplicate(self):
+    def test_partial_batch_is_committed_and_replay_does_not_duplicate(self):
         first = self.run_sample()
         self.assertEqual(first["status"], "partial")
         self.assertEqual((first["requests"], first["failed_attempts"]), (6, 4))
         self.assertNotIn("example.invalid", json.dumps(first))
         self.assertEqual((first["locally_queued"], first["submitted"]), (2, 0))
         history = History(self.root)
-        directory = self.root / history.show(first["run_id"])["directory"]
-        for row in (directory / "CHECKSUMS.sha256").read_text().splitlines():
-            digest, path = row.split("  ")
-            self.assertEqual(sha256_file(directory / path), digest)
-        item = json.loads((directory / "outbox.jsonl").read_text().splitlines()[0])
+        self.assertFalse(list(self.root.rglob("*.sqlite")))
+        self.assertFalse(list(self.root.rglob("*.jsonl")))
+        item = candidate_rows(first["run_id"], queued=True)[0]
         self.assertEqual(item["metadata"]["instance_id"], self.instance.instance_id)
         self.assertEqual(len(item["metadata"]["origins"]), 2)
         self.assertEqual(self.run_sample()["locally_queued"], 0)
@@ -53,8 +53,7 @@ class RunnerTest(unittest.TestCase):
         ])
         result = run_instance(self.root, self.instance, config=self.config, transport=transport, sleep=lambda _: None)
         self.assertEqual((result["status"], result["requests"], result["locally_queued"]), ("partial", 4, 2))
-        directory = self.root / History(self.root).show(result["run_id"])["directory"]
-        attempts = json.loads((directory / "manifest.json").read_text())["attempts"]
+        attempts = History(self.root).show(result["run_id"])["attempts"]
         self.assertEqual(attempts[1]["detail"], "worker_response_too_large")
         self.assertEqual(attempts[1]["errors"], ["too_large"])
         self.assertFalse(attempts[1]["retry"])
@@ -63,59 +62,65 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(attempts[2]["retry"])
         self.assertEqual(attempts[2]["call_id"], attempts[3]["call_id"])
 
-    def test_recover_after_state_commit_before_publication(self):
-        with patch.object(Path, "rename", side_effect=OSError("interrupted")):
-            with self.assertRaisesRegex(OSError, "interrupted"):
-                self.run_sample()
-        self.assertEqual(self.run_sample()["locally_queued"], 0)
-        self.assertEqual(sorted(hit["locally_queued"] for hit in History(self.root).trace(1)),
-                         [False, True])
+    def test_commit_failure_rolls_back_all_claims_deliveries_and_issues(self):
+        from psycopg.errors import CheckViolation
+        from tests.fetcher.fixtures import ranking, reply
 
-    def test_recovery_preserves_legacy_single_instance_archive_bytes_and_claims(self):
-        with patch.object(Path, "rename", side_effect=OSError("interrupted")):
-            with self.assertRaisesRegex(OSError, "interrupted"):
-                self.run_sample()
+        instance = Instance("evocalrank_example", "evocalrank", True, "* * * * *", dict(issues=[1]), "digest")
 
-        # Recreate the previous single-instance format before restart.
-        home = self.root / "data" / self.instance.instance_id
-        staging, = (home / "runs").glob("*/.*")
-        for path in (home / "identity.json", staging / "manifest.json",
-                     staging / "candidates.jsonl", staging / "outbox.jsonl"):
-            path.write_text(path.read_text().replace('"instance_id":', '"fetcher_id":'))
-        write_checksums(staging)
-        expected = {p.relative_to(staging): sha256_file(p) for p in staging.rglob("*") if p.is_file()}
+        def collect():
+            return run_instance(self.root, instance, config={}, transport=Mock(return_value=reply(ranking(1))))
 
-        result = self.run_sample()
-        self.assertEqual((result["status"], result["locally_queued"]), ("partial", 0))
-        history = History(self.root)
-        old = history.show(staging.name[1:])
-        self.assertEqual(old["instance_id"], self.instance.instance_id)
-        directory = self.root / old["directory"]
-        self.assertEqual({p.relative_to(directory): sha256_file(p) for p in directory.rglob("*") if p.is_file()},
-                         expected)
-        self.assertCountEqual([(hit["instance_id"], hit["locally_queued"]) for hit in history.trace(1)],
-                              [(self.instance.instance_id, True), (self.instance.instance_id, False)])
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"):
+            # Force a late failure after all rows were written, before commit.
+            self.db.execute("ALTER TABLE schedule_history ADD CONSTRAINT fault CHECK (status <> 'complete')")
+            with self.assertRaises(CheckViolation):
+                collect()
+            for table in ("candidate", "exported_aid", "delivery", "evocalrank_issue"):
+                self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+            self.assertEqual(self.db.execute("SELECT status FROM schedule_history").fetchone()["status"], "failed")
+            self.db.execute("ALTER TABLE schedule_history DROP CONSTRAINT fault")
+            self.assertEqual(collect()["locally_queued"], 2)
 
-    def test_previous_identity_binding_keeps_keyword_exports(self):
-        first = self.run_sample()
-        self.assertEqual(first["locally_queued"], 2)
-        identity = self.root / "data" / self.instance.instance_id / "identity.json"
-        self.assertEqual(json.loads(identity.read_text()), dict(
-            instance_id=self.instance.instance_id, template=self.instance.template))
-        for key in ("fetcher_id", "runner_id"):
-            with self.subTest(key=key):
-                legacy = json.dumps({key: self.instance.instance_id, "template": self.instance.template})
-                identity.write_text(legacy)
-                replay = self.run_sample()
-                self.assertEqual((replay["status"], replay["candidates"], replay["locally_queued"]), ("partial", 2, 0))
-                self.assertEqual(identity.read_text(), legacy)
-                with self.assertRaisesRegex(ValueError, "different template"):
-                    other = dict(instance_id=self.instance.instance_id, template="evocalrank")
-                    with runtime(self.root / "data", other):
-                        self.fail("rebound a keyword instance to a ranking")
+    def test_identity_is_bound_even_on_an_empty_response(self):
+        run_instance(self.root, self.instance, config=self.config,
+                     transport=Mock(return_value=page()), sleep=lambda _: None)
+        for template, params in (("recent-keyword", dict(PARAMS, keyword="Replacement")),
+                                 ("evocalrank", dict(issues=[1]))):
+            changed = Instance("example", template, True, "*/5 * * * *", params, "digest")
+            transport = Mock()
+            with self.assertRaisesRegex(ValueError, "already bound"):
+                run_instance(self.root, changed, config=self.config, transport=transport)
+            transport.assert_not_called()
+
+    def test_two_runtime_roots_cannot_manage_the_same_locks(self):
+        self.run_sample()
+        with self.assertRaisesRegex(ValueError, "original Fetcher root"):
+            run_instance(self.root / "other", self.instance, config=self.config, transport=Mock())
+
+    def test_enabling_delivery_during_discovery_cannot_silently_consume_aids(self):
+        from gleaner.fetcher.database import bind_runtime
+
+        def send(*args):
+            bind_runtime(self.db, self.root, "https://checker.invalid")
+            return page((1, 12))
+
+        with self.assertRaisesRegex(ValueError, "enabled during discovery"):
+            run_instance(self.root, self.instance, transport=send, config=self.config, sleep=lambda _: None)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM exported_aid").fetchone())
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"):
+            self.assertEqual(self.run_sample()["locally_queued"], 2)
+
+    def test_raw_log_failure_has_no_effect_on_delivery_or_queries(self):
+        (self.root / "logs").touch()
+        with self.assertLogs("gleaner.fetcher.execution.pages", "WARNING"):
+            result = self.run_sample()
+        self.assertEqual(result["locally_queued"], 2)
+        self.assertEqual(History(self.root).show(result["run_id"])["candidates"], 2)
+        self.assertEqual(len(History(self.root).trace(1)), 1)
 
     def test_overlapping_process_has_an_independent_skipped_record(self):
-        with runtime(self.root / "data", dict(instance_id="example", template="recent-keyword")):
+        with instance_lock(self.root / "locks" / "example"):
             skipped = self.run_sample()
             self.assertEqual(skipped["status"], "skipped")
             self.assertIsNone(skipped["candidates"])
@@ -134,6 +139,8 @@ class RunnerTest(unittest.TestCase):
                                   dict(mid=mid), "digest") for mid in ("1", "2")]
         run_id = uuid.uuid4().hex
         history = History(self.root)
+        bind_instance(self.db, first)
+        history.plan([(first.instance_id, END - 1)])
         history.start(first.instance_id, run_id, END, END - 1)
         transport = Mock(return_value=archive(post(7)))
         with self.assertRaisesRegex(ValueError, "reservation"):
@@ -188,7 +195,7 @@ class RunnerTest(unittest.TestCase):
         self.instance = registered[name]
         first = self.run_sample()
         self.assertEqual(first["instance_id"], name)
-        self.assertTrue((self.root / "data" / name / "state.sqlite").is_file())
+        self.assertEqual(len(candidate_rows(first["run_id"], queued=True)), 2)
         path.write_text(json.dumps(dict(config, schedule="*/15 * * * *")))
         self.instance = load_registry(folder)[name]
         self.assertEqual(self.run_sample()["locally_queued"], 0)

@@ -12,9 +12,9 @@ from subprocess import Popen
 from typing import Optional
 
 from ..config import instances
-from ..delivery import checker_url, delivery_worker
-from ..execution.runner import preserve_interrupted, recover_interrupted
-from ..execution.state import recover_publications
+from ..database import bind_runtime, connect
+from ..delivery import checker_url, delivery_worker, has_pending
+from ..execution.runtime import AlreadyRunning, instance_lock
 from .history import History
 from .schedule import DEFAULT_ZONE, interval_seconds, missed_slots, scheduler_lock, ticks
 
@@ -75,22 +75,26 @@ class Scheduler:
 
         self.history = History(root)
         self.checker_url = checker_url()
-        if self.instances:
-            self.history.bind_checker(self.checker_url)
-            if self.checker_url:
-                recover_publications(self.history)
+        with connect() as db:
+            bind_runtime(db, root, self.checker_url, initialize=bool(self.instances))
         self.interrupted = self.history.unfinished()
         self.reconcile()
-        slots = list(missed_slots(self.history, now)) + [(name, due) for due, name in self.upcoming]
-        schedules = [(name, self.instances[name].schedule, zone, self.end) for _, name in self.upcoming]
-        self.history.replace_upcoming(now - 1, slots, schedules)
-        if not self.instances:
+        slots = [(name, due) for due, name in self.upcoming]
+        self.history.replace_upcoming(now, self.instances, zone, self.end, slots, list(missed_slots(self.history, now)))
+        if not self.instances and not (self.checker_url and (self.interrupted or has_pending())):
             raise ValueError("no enabled instances")
 
     def reconcile(self):
         # An orphan may still be holding its instance lock after a parent crash.
-        self.interrupted = [row for row in self.interrupted
-                            if not recover_interrupted(self.history, row)]
+        active = []
+        for row in self.interrupted:
+            try:
+                with instance_lock(self.root / "locks" / row["instance_id"]):
+                    self.history.record_outcome(row["run_id"], int(time.time()), "failed",
+                                                "interrupted before scheduler restart")
+            except AlreadyRunning:
+                active.append(row)
+        self.interrupted = active
 
     def advance(self, name, after, *, started=None, through=None):
         """Keep one heap entry per idle instance. Crossed slots never start a child."""
@@ -110,11 +114,6 @@ class Scheduler:
         self.history.plan(slots, skipped=skipped)
 
     def dispatch(self, name, due):
-        if self.history.decided(name, due):
-            # Same-second restart. A skip is final even though it has no run ID.
-            slots, _ = self.advance(name, due)
-            self.history.plan(slots)
-            return
         now = int(time.time())
         if self.stopping or (self.end is not None and now >= self.end):
             self.history.plan([], missed=[(name, due)])
@@ -127,7 +126,11 @@ class Scheduler:
         deadline = now + budget - min(5, budget // 10)
         # Reserve the slot under the scheduler lock, before a child can outlive us.
         run_id = uuid.uuid4().hex
-        self.history.start(name, run_id, now, due)
+        if not self.history.start(name, run_id, now, due):
+            # A same-second restart must respect an earlier decision, even a skip.
+            slots, _ = self.advance(name, due)
+            self.history.plan(slots)
+            return
         command = [sys.executable, "-I", "-m", "gleaner", "fetcher", "--root", str(self.root),
                    "run", name, "--timezone", self.zone, "--scheduled-at", str(due), "--deadline", str(deadline),
                    "--run-id", run_id, "--schedule-sha256", instance.schedule_digest,
@@ -137,7 +140,7 @@ class Scheduler:
         try:
             process = Popen(command, cwd=self.root, start_new_session=True, env=env)
         except OSError as exc:
-            self.history.record_outcome(name, due, now, "failed", f"unable to start child: {exc}")
+            self.history.record_outcome(run_id, now, "failed", f"unable to start child: {exc}")
             self.reschedule(name, due, now, int(time.time()))
             return
         self.children[name] = Child(process, run_id, due, now, time.monotonic() + budget)
@@ -151,9 +154,7 @@ class Scheduler:
             if child.reason or code:
                 error = {"timed_out": "instance timeout", "failed": "scheduler shutdown"}.get(
                     child.reason, f"child exited with status {code}")
-                self.history.record_outcome(name, child.due, int(time.time()), child.reason or "failed", error)
-                if child.reason or code < 0:
-                    preserve_interrupted(self.root, self.history.show(child.run_id))
+                self.history.record_outcome(child.run_id, int(time.time()), child.reason or "failed", error)
             self.reschedule(name, child.due, child.started_at, int(time.time()))
 
     def tick(self):
@@ -212,16 +213,18 @@ def start(root, hours=None, zone=DEFAULT_ZONE):
         scheduler = Scheduler(root, int(time.time()), hours, zone)
         handlers = {sig: signal.signal(sig, scheduler.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            with delivery_worker(scheduler.history, scheduler.checker_url):
+            with delivery_worker(scheduler.checker_url):
                 try:
                     while not scheduler.stopping:
                         scheduler.tick()
+                        if not scheduler.instances and not scheduler.interrupted and not has_pending():
+                            break
                         if scheduler.end is not None and time.time() >= scheduler.end:
                             break
                         time.sleep(1)
                 finally:
                     scheduler.drain()
-                    scheduler.history.end_session()
+                    scheduler.history.end_session(int(time.time()))
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)

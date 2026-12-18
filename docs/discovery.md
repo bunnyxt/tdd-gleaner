@@ -1,8 +1,8 @@
 # Candidate discovery
 
 **Fetcher** is the candidate discovery subsystem. Use `tdd-gl fetcher` to
-list instances, schedule runs and inspect their output. Fetcher writes
-private files and can submit new candidates to [Checker](checker.md) over HTTP.
+list instances, schedule runs and inspect their output. Fetcher stores observations in
+PostgreSQL and can submit new candidates to [Checker](checker.md) over HTTP.
 
 - A **template** implements a discovery method such as `recent-keyword`.
 - An **instance** binds a template to one keyword, one uploader MID or the
@@ -10,10 +10,10 @@ private files and can submit new candidates to [Checker](checker.md) over HTTP.
   export history and observations.
 - The **scheduler** computes each instance's planned times, limits
   concurrency and supervises child processes.
-- A **slot** is one planned time for one instance. A skipped slot has no run.
+- A **slot** is one planned time for one instance. A skip before dispatch has no run.
 - A **run** executes one instance once. Its `run_id` covers all windows,
   pages, retries and issues in that invocation. A manual run has no slot.
-- The **runner** executes a run and publishes files. It has no ID,
+- The **runner** executes a run and commits its results. It has no ID,
   configuration or schedule of its own.
 - **Delivery** runs in one scheduler thread. It sends published batches to
   Checker independently of the ten discovery slots.
@@ -26,10 +26,11 @@ In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 | Path | Responsibility |
 | --- | --- |
 | `instances/` | YAML files declaring one or more instances each. |
-| `templates/` | Source-specific discovery, listing checks and local deduplication. |
-| `execution/` | Execute an instance, attach provenance, lock state and publish files. |
+| `templates/` | Source-specific discovery, listing checks, local deduplication and Checker submissions. |
+| `execution/` | Execute an instance, attach provenance and commit results. |
 | `scheduling/` | Plan and preview slots, supervise children and index runs. |
-| `delivery.py` | Build Checker requests, send them and retry transient failures. |
+| `database.py`, [`schema.sql`](../gleaner/fetcher/schema.sql) | Scope connections and persist discovery state. |
+| `delivery.py` | Split submissions into HTTP requests, send them and retry transient failures. |
 
 ## Register instances
 
@@ -129,8 +130,10 @@ counts and instance IDs for both revisions.
 
 ## Runtime layout
 
-Keep the runtime outside version control. Put operator-maintained files in
-`runtime/config/` and give Fetcher write access only to `runtime/fetcher/`.
+Keep the runtime outside version control on a single POSIX host. Set
+`GLEANER_FETCHER_ROOT` to the absolute path of `runtime/`. The service
+needs read access to its private configuration and write access for locks
+and logs. Restrict access to these directories.
 
 ```text
 runtime/
@@ -138,11 +141,19 @@ runtime/
     bilibili.json     # Shared service settings for keyword and uploader queries
     fetcher.env       # Environment supplied by the launcher
     checker.json      # When running Checker on the same host
-  fetcher/            # History, delivery queue, deduplication state and run files
+  scheduler.lock
+  locks/<instance-id>/run.lock
+  logs/fetcher/<UTC-date>/<instance-id>/<run-id>/raw/
 ```
 
-Set `GLEANER_FETCHER_ROOT` to the absolute path of `runtime/fetcher/`.
-Fetcher creates state files on demand. For keyword and uploader instances,
+The first writer binds the schema to a hash of the resolved root path.
+Always run manual and scheduled commands for that schema on the same
+host and root so they share the same file locks. Keep active locks in
+place. Logs can be archived independently. Raw responses are private
+diagnostics and may be absent after a log write failure. There is no
+automatic pruning. Recovery uses PostgreSQL alone.
+
+For keyword and uploader instances,
 point `GLEANER_BILIBILI_CONFIG` to [`runtime/config/bilibili.json`](services.md).
 Keep worker addresses, user agents and retry settings out of the YAML.
 The ranking instance reads issues directly.
@@ -153,6 +164,44 @@ to both manual runs and the scheduler. A service manager can read
 does not load an env file itself. [Checker](checker.md#configuration) can
 reference the same service file as `"bilibili": "bilibili.json"` from
 `config/checker.json`.
+
+### PostgreSQL setup
+
+Use an empty, dedicated schema. Fetcher may share a database with Checker
+and works with a separate connection role. Communication with Checker
+uses HTTP. No permissions on Checker or collection tables are needed.
+
+As a schema owner with database CREATE privilege, create the schema and
+apply [the DDL](../gleaner/fetcher/schema.sql) once from a checkout. The
+example assumes an existing application role named `fetcher_app`.
+
+```sql
+CREATE SCHEMA tdd_gleaner_fetcher;
+```
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f gleaner/fetcher/schema.sql
+```
+
+Grant the application role access to this schema.
+
+```sql
+GRANT USAGE ON SCHEMA tdd_gleaner_fetcher TO fetcher_app;
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA tdd_gleaner_fetcher TO fetcher_app;
+GRANT UPDATE ON tdd_gleaner_fetcher.instance, tdd_gleaner_fetcher.schedule_history,
+    tdd_gleaner_fetcher.delivery, tdd_gleaner_fetcher.delivery_target TO fetcher_app;
+GRANT DELETE ON tdd_gleaner_fetcher.schedule_history TO fetcher_app;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA tdd_gleaner_fetcher TO fetcher_app;
+```
+
+Set `GLEANER_FETCHER_DSN` to the libpq connection string for that role,
+for example `dbname=example user=fetcher_app`. Supply credentials privately.
+To use a different schema, change the schema name in the setup commands
+and DDL, then set `GLEANER_FETCHER_SCHEMA` to that name. The default is
+`tdd_gleaner_fetcher`. Run `tdd-gl fetcher status` to check connectivity
+before starting. Fetcher connections allow 10 seconds to connect, 3 seconds
+to acquire a database lock and 60 seconds per statement. `validate`, `list`
+and schedule previews work without a DSN.
 
 ## Foreground scheduler
 
@@ -187,20 +236,16 @@ or skipped slots.
 
 ### Upgrading an existing runtime
 
-Stop the old scheduler and back up the entire runtime before upgrading.
-If the Fetcher state directory contains `fetchers/` or `instances/`, both
-`run` and `start` stop before discovery. Compare those declarations with
-the installed registry. Preserve instance IDs and review any declarations
-before including them in the package. Move the old registry outside the
-state directory and keep the databases and run files in place. Verify the
-enabled instances with `tdd-gl fetcher list` before restarting.
+This version replaces SQLite and file-based run packages. Stop old writers,
+drain or reconcile all pending requests, and back up the entire old runtime.
+Keep the old version available for reading that history. Use a fresh root
+and a separate schema for new experiments. The CLI rejects old SQLite
+history or uploader databases and private registries in the selected root.
 
-The first command that opens the history index renames `fetcher_id` columns
-to `instance_id` and adds the slot decision column if needed. This requires
-SQLite 3.25 or later. Restore the backup before rolling back to an older
-writer. The ID values, schedule offsets and export keys stay the same.
-Sealed files keep their original fields. When reading old candidate files
-directly, look for `metadata.fetcher_id` if `metadata.instance_id` is absent.
+There is no automatic import. An empty schema has no deduplication keys,
+completed ranking issues or receipts. For a live installation, migrate and
+verify these records before resuming delivery. Starting over can replay
+ranking overrides. Avoid switching writers while any requests are in flight.
 
 ### Cadence and configuration changes
 
@@ -235,10 +280,11 @@ limit and SIGKILL after five more seconds. A forced timeout is recorded as
 `timed_out`. SIGINT or SIGTERM to the scheduler stops dispatch immediately
 and allows up to 30 seconds for existing children to finish before termination.
 An in-progress run also remains subject to its own limit and any session end.
-After an interruption, committed exports are recovered on the next run.
-With delivery enabled, scheduler startup also recovers committed exports
-whose publication was interrupted, even for infrequently scheduled instances.
-Uncommitted responses remain in a hidden run directory for inspection.
+At startup the scheduler checks the instance lock before closing an
+interrupted run. Committed deliveries survive process restarts. Results
+still in memory at a hard stop need a new query. A late failure or timeout
+cannot overwrite a committed outcome.
+
 Use `tdd-gl fetcher history --issues` to check for interruptions and skipped slots.
 
 ## Recent keyword searches
@@ -258,41 +304,37 @@ All in-window hits count, including those older than ten minutes.
 The default rolling limit is two pages per lookback. An explicit
 `params.pages` sets the limit for both rolling searches and backfills.
 If a busy keyword regularly reaches the limit, run it more frequently.
-The manifest records page and attempt counts, unique aids, the contribution
+The run records page and attempt counts, unique aids, the contribution
 beyond previous windows and `more_pages`. A complete rolling sample may
 still have older pages. An exhausted budget, inconsistent ordering or a
 nonempty page entirely outside its window leaves a gap. Valid empty
 results count as complete. Other lookbacks still run after a failure.
 
-## Candidate files and monitoring
+## Candidate history and monitoring
 
 The shared client handles retries. Each send records its call ID, attempt,
 worker and agent IDs, response hash when available, and outcome. Scheduled
 runs use the planned time as the cutoff. An unsent page has
 `sent: false` and does not count as an HTTP attempt.
 
-Published packages live under `data/<instance-id>/runs/<UTC-date>/<run-id>/`.
-Read all observations from `candidates.jsonl` and new items from `outbox.jsonl`.
-Each line has an integer `aid` and `metadata` with `instance_id`, `run_id`,
-`template`, `origins` and, for uploaders, `mid`. Two instances can each
-export the same aid. The manifest records request and failure counts,
-candidate and local export counts, windows and attempts for this run.
-Hidden staging directories are unpublished.
+The database keeps the following records.
 
-Keyword and ranking state lives in `data/<instance-id>/state.sqlite`.
-Uploader instances share `uploader-state.sqlite` under the runtime root.
-Export keys include the queried MID and aid. Changing frequency or moving
-a MID to a different file preserves its export history. The next uploader
-run can publish a committed batch even if its original group was retired.
-If recovery of a shared batch fails, the process logs its path to stderr,
-keeps it pending and continues with the current instance. Restore the
-affected files from backup. Recovery retries on the next uploader run.
+| Table | Contents |
+| --- | --- |
+| `instance` | Stable template and source identity, plus the previous schedule for restart recovery. YAML controls registration. |
+| `schedule_history` | One scheduled slot or manual invocation per row, with parameters, windows, request summaries, counts and errors. |
+| `candidate` | One aid per run, with publication time when known, first observation time, all origins and optional delivery chunk. |
+| `exported_aid` | First local export of each aid for each instance. Templates may use this helper or own other state. |
+| `evocalrank_issue` | Completed issues, including those with no new aids. |
+| `delivery` | Frozen pending or failed requests and accepted receipts. |
+| `delivery_target` | Runtime path and optional Checker origin fingerprints. |
 
-The first uploader run upgrading from per-group state matches exported
-aids to MIDs using the original outbox files. Keep these files
-available. Missing evidence blocks import to prevent an unintended replay.
-Old archives and any existing `uploader_baselines` table remain intact.
-New runs no longer track or emit a `baseline` flag.
+A run commits observations, template state, request chunks and its outcome
+in one transaction. Network calls happen outside that transaction.
+Repeated observations stay queryable. Export keys use the stable instance
+ID, so changing frequency or moving a MID between files preserves its
+history. Two instances can each export the same aid. Back up the schema
+as a unit. Keep export keys and completed issues when archiving old logs.
 
 ```sh
 tdd-gl fetcher status --since 24h
@@ -303,24 +345,21 @@ tdd-gl fetcher show RUN_ID
 tdd-gl fetcher trace 10001
 ```
 
-The shared `schedule-history.sqlite` indexes planned and actual runs. JSON
-timestamps for schedule and run times are Unix seconds. A slot waiting for
-capacity stays `pending` even after its cron minute. A slot missed during
-downtime has status `missing` after reconciliation. Neither state implies
-an empty API response. A manual run leaves the slot unfilled. Skipped slots
-have no run ID or execution timestamps. Older skip records keep their IDs.
-`trace` shows which instance saw a video, the run ID and whether it was
-locally queued. Status counts distinct aids separately from export rows.
-The monitoring index never controls deduplication.
+The CLI returns Unix seconds for scheduled and actual run times. A slot
+waiting for capacity stays `pending`. A slot missed during downtime becomes
+`missing` after reconciliation. Manual runs leave those slots unfilled.
+A skip before dispatch has no run ID. A child that finds its instance
+locked has an ID and records `instance_busy`. A failed observation has
+a null candidate count. A successful empty observation has zero.
 
-Older batch archives remain readable. Global history counts an old batch
-once. Filtering by MID includes its recorded observations from those batches.
-Legacy batch details may include `runner_id` and a `fetchers` list.
-New runs identify one instance and report its counts directly.
+`trace` reports every matching run, its origins, local export flag and
+delivery reference. `status` counts distinct aids separately from export
+rows. `show` reads the effective parameters, windows, attempts and delivery
+details from the database, even after logs have been moved.
 
 ## Delivery to Checker
 
-By default, runs only publish local files. For delivery, set the private
+By default, runs store results in PostgreSQL with delivery disabled. For delivery, set the private
 Checker or gateway origin in the environment of both the scheduler and any
 manual runs. Use an HTTP(S) origin without credentials, path, query or
 fragment. Keep the endpoint private and restrict access to overrides as
@@ -331,25 +370,29 @@ export GLEANER_CHECKER_URL=https://checker.example.invalid
 tdd-gl fetcher start
 ```
 
-Use one runtime per destination. The first opt-in binds the runtime to a
-fingerprint of the origin. A later `start` or `run` with a missing or
-different origin fails before discovery. Use a separate runtime for local
-experiments. Enabling delivery leaves old files and local deduplication
-intact. It does not replay earlier exports, so start with a fresh runtime
-if those candidates must be discovered again.
+The first opt-in binds the schema to a fingerprint of the Checker origin.
+After that, `start` and `run` reject a missing or different origin before
+discovery. Configure delivery before the first run if every export should
+reach Checker. A run with delivery disabled still records its local exports.
+Enabling delivery later leaves those exports deduplicated and unsent.
 
-Each published run, including a partial run, registers its nonempty
-`outbox.jsonl` in the same SQLite transaction that indexes the run. A
-manual `run` also queues its output. Only `start` sends requests. If the
-scheduler is stopped, outstanding chunks wait for its next start. Back up
-`schedule-history.sqlite` together with the runtime. It holds pending
-request bodies and the receipts for accepted chunks.
+Each run, including a partial or manual run, can enqueue new candidates.
+Only `start` sends them. Pending chunks wait across scheduler restarts.
+With all instances disabled, `start` can drain an existing queue and exit.
+Each accepted chunk retains the receipt and releases its frozen body.
+
+After deduplication, the template's `submission(run, candidates)` chooses
+the request metadata, each item's metadata and one override for the
+whole submission. The bundled templates use [`with_origins`](../gleaner/fetcher/templates/submission.py)
+to preserve every origin. The uploader template adds the queried MID.
+The ranking template sets `force_include`. Both listing templates use
+`null`. The runner checks that the exported aids stay in discovery order.
+Delivery uses the instance ID as the source and repeats the supplied
+metadata and override on every chunk without interpreting the metadata.
 
 - Each `POST /v1/requests` contains at most 1,000 items and 4 MiB of JSON.
-  Chunks follow file order. The key is `<instance_id>:<run_id>:<chunk>`,
-  starting at chunk zero. Items keep their aid and full metadata, including
-  all origins. The evocalrank flag becomes a request-level
-  `override: "force_include"`. Other templates send no override. Check
+  Chunks follow discovery order. The key is `<instance_id>:<run_id>:<chunk>`,
+  starting at chunk zero. Check
   [override precedence](checker.md#receiving-candidates-from-fetcher)
   before enabling ranking delivery.
 - Discovery uses only the instance's export history. Checker handles
@@ -365,8 +408,7 @@ Use `history --issues` to find pending or failed deliveries alongside
 discovery problems. `history` and `status` report item counts for
 `delivery_pending`, `delivery_failed` and `submitted` by run time.
 `submitted` counts accepted items, including reused decisions. It does
-not measure inclusions. The sealed manifest always reflects publication
-time. `show RUN_ID` adds live counts and per-chunk attempts, errors,
+not measure inclusions. `show RUN_ID` adds live counts and per-chunk attempts, errors,
 retry times and receipts. Follow `request_id` to
 [`GET /v1/requests/{id}`](checker.md#reading) for individual decisions.
 
@@ -426,7 +468,7 @@ Use both bounds to backfill a keyword or uploader instance. Times are positive
 Unix seconds with an inclusive start and exclusive end. A manual window
 replaces the configured lookback for this run. It bypasses cadence-based
 pagination and leaves the schedule unchanged. Optional `--pages` overrides the
-per-instance page budget only for this manual window. The manifest records
+per-instance page budget only for this manual window. The run records
 the effective `params` alongside the original YAML digest.
 
 ```sh
@@ -437,18 +479,17 @@ tdd-gl fetcher run recent-uploader_10001 --start 1700000000 --end 1700003600 --p
 - **Keyword** runs traverse WBI pages up to `params.pages` (default 10).
   A bounded search keeps
   in-range hits and reports out-of-range rows, inconsistent pagination and
-  possible result caps. Inspect the manifest and split busy windows.
+  possible result caps. Inspect `show RUN_ID` and split busy windows.
 - **Uploader** runs read the latest posts first and filter publication times
   locally. Set `params.pages` (default 4 per author) high enough to reach the
   start. For a page limit, retry with a larger budget. Each run starts
   from page one because uploads can shift the positions between runs.
 - A malformed row leaves a gap. If pagination is valid, the instance keeps
-  reading later pages. Interrupting a manual fetch preserves the responses
-  already received in a hidden directory. Retry the window to publish them.
+  reading later pages. Retry an interrupted window to collect uncommitted
+  observations again.
 - The same instance can retry a window. Earlier exports stay deduplicated.
-  A partial run can still produce an outbox. Inspect `history --issues` and
-  `show RUN_ID` before assuming coverage. Verify a published run from its
-  directory with `shasum -a 256 -c CHECKSUMS.sha256`.
+  A partial run can still queue deliveries. Inspect `history --issues` and
+  `show RUN_ID` before assuming coverage.
 
 ## Ranking issues
 
@@ -480,8 +521,8 @@ For older gaps, add `issues: [1, 2]` under `params` in the same file. Explicit
 issues and automatic targets are combined without duplicate requests.
 Configurations with only `issues` retain explicit-only behavior.
 
-Only ranking rows carry a top-level `force_include: true` in both candidate
-and outbox files. Each observed appearance retains its issue, section and
+Only ranking deliveries use the request-level `override=force_include`.
+Each observed appearance retains its issue, section and
 position. Existing exports from other instances do not suppress a ranking
 candidate. The flag records the source's intent. Authorization and acceptance
 belong to the downstream service.

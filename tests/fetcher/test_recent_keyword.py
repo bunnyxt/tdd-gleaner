@@ -1,5 +1,4 @@
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from gleaner.fetcher.execution.pages import Pages
 from gleaner.fetcher.templates.recent_keyword import RecentKeyword
-from tests.fetcher.listings import END, PARAMS, page
+from tests.fetcher.database import setup_database
+from tests.fetcher.listings import END, PARAMS, page, reserve_run
 
 
 class RecentKeywordTest(unittest.TestCase):
@@ -195,32 +195,31 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual([w["unique_count"] for w in windows], [None] * 3)
         self.transport.assert_not_called()
 
-    def test_exports_are_local_transactional_and_bound_to_the_keyword(self):
+    def test_exports_are_instance_local_transactional_and_in_discovery_order(self):
+        db = setup_database(self)
+        instance = "recent-keyword_example"
         template = RecentKeyword(PARAMS)
-        first = sqlite3.connect(":memory:")
-        second = sqlite3.connect(":memory:")
-        for db in (first, second):
-            self.addCleanup(db.close)
-            with db:
-                template.initialize(db)
-        hits = {"9007199254740993": [{"source": "keyword"}]}
-        template.on_exported(first, "interrupted", hits)
-        first.rollback()
-        self.assertEqual(template.select_new(first, hits), hits)
-        with first:
-            template.on_exported(first, "first", hits)
-            template.on_exported(first, "replay", hits)
-            RecentKeyword(dict(PARAMS, lookback_hours=[1])).initialize(first)
-        self.assertEqual(template.select_new(first, hits), {})
-        self.assertEqual(template.select_new(second, hits), hits)
-        self.assertEqual(first.execute("SELECT run_id FROM recent_exports").fetchone(), ("first",))
-        with self.assertRaisesRegex(ValueError, "another keyword"):
-            RecentKeyword(dict(PARAMS, keyword="Different")).initialize(first)
+        hits = {aid: [{"source": "keyword"}] for aid in ("9007199254740993", "2", "7")}
+
+        def export(name, template):
+            run_id = reserve_run(db, name, template.keyword)
+            return run_id, template.export(db, name, run_id, hits)
+
+        with db.transaction(force_rollback=True):
+            self.assertEqual(export(instance, template)[1], hits)
+        with db.transaction():
+            first_run, new = export(instance, template)
+            self.assertEqual(list(new), list(hits))
+        self.assertEqual(export(instance, template)[1], {})
+        self.assertEqual({row["first_run_id"].hex for row in db.execute("SELECT first_run_id FROM exported_aid")},
+                         {first_run})
+        other = RecentKeyword(dict(PARAMS, keyword="Another song"))
+        self.assertEqual(export("recent-keyword_another", other)[1], hits)
 
     def test_rejects_invalid_parameters_before_sending_requests(self):
         for invalid in [
             None, {}, {"keyword": "Example"}, dict(PARAMS, keyword=" "),
-            dict(PARAMS, keyword="\ufeffExample"),
+            dict(PARAMS, keyword="\ufeffExample"), dict(PARAMS, keyword="Example\x00song"),
             dict(PARAMS, lookback_hours=1), dict(PARAMS, lookback_hours=[]),
             dict(PARAMS, lookback_hours=[1, 0]), dict(PARAMS, lookback_hours=[True]),
             dict(PARAMS, pages=True), dict(PARAMS, pages=0),

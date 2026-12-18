@@ -1,11 +1,11 @@
 """Discover weekly ranking issues and collect explicitly requested backfills."""
 
 import re
-import sqlite3
 from datetime import date, datetime, timezone
 
 from ...util import parse_aid
 from .exports import ExportedAids
+from .submission import with_origins
 
 
 SECTIONS = {
@@ -82,28 +82,30 @@ class Evocalrank(ExportedAids):
             raise ValueError("discover_latest must be a boolean")
         issues = params.get("issues", [])
         if (not isinstance(issues, list) or (not issues and not self.discover_latest)
-                or any(type(i) is not int or i <= 0 for i in issues)
+                or any(type(i) is not int or not 0 < i < 2**31 for i in issues)
                 or len(set(issues)) != len(issues)):
             raise ValueError("enable discover_latest or supply distinct positive issue numbers")
         self.issues = tuple(issues)
         self.known_issues = set()
         self.completed = set()
 
-    def initialize(self, db: sqlite3.Connection):
-        super().initialize(db)
-        db.execute("""CREATE TABLE IF NOT EXISTS evocalrank_issues (
-            issue TEXT PRIMARY KEY NOT NULL,
-            run_id TEXT NOT NULL
-        )""")
-        self.known_issues = {int(row[0]) for row in db.execute("SELECT issue FROM evocalrank_issues")}
+    def submission(self, run, candidates):
+        return with_origins(run, candidates, override="force_include")
 
-    def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
-        super().on_exported(db, run_id, new)
+    def initialize(self, db, instance_id: str):
+        rows = db.execute("SELECT issue FROM evocalrank_issue WHERE instance_id = %s", (instance_id,))
+        self.known_issues = {row["issue"] for row in rows}
+
+    def export(self, db, instance_id: str, run_id: str, candidates: dict) -> dict:
+        new = super().export(db, instance_id, run_id, candidates)
         # A complete issue may contain only aids exported by earlier runs.
-        db.executemany(
-            "INSERT INTO evocalrank_issues (issue, run_id) VALUES (?, ?) ON CONFLICT(issue) DO NOTHING",
-            ((str(issue), run_id) for issue in self.completed),
-        )
+        if self.completed:
+            db.execute("""
+                INSERT INTO evocalrank_issue (instance_id, issue, completed_run_id)
+                SELECT %s, issue, %s FROM unnest(%s::integer[]) AS issues(issue)
+                ON CONFLICT (instance_id, issue) DO NOTHING
+            """, (instance_id, run_id, sorted(self.completed)))
+        return new
 
     def fetch(self, end: int, pages):
         """Keep all appearances, irrespective of the publication dates of ranked videos."""

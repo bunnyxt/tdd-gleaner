@@ -1,5 +1,6 @@
 """Attach one instance's window and provenance to each service attempt."""
 
+import logging
 import time
 
 from ...service import ApiError, BilibiliService
@@ -39,9 +40,13 @@ class Pages:
         record.update(self.context, sent=True, discovered_at=record["finished_at"], filtered=0, errors=[])
         self.attempts.append(record)
         if body is not None:
-            record["raw"] = f"raw/{len(self.attempts)}.bin"
-            (self.directory / "raw").mkdir(mode=0o700, parents=True, exist_ok=True)
-            (self.directory / record["raw"]).write_bytes(body)
+            raw = f"raw/{len(self.attempts)}.bin"
+            try:
+                (self.directory / "raw").mkdir(mode=0o700, parents=True, exist_ok=True)
+                (self.directory / raw).write_bytes(body)
+                record["raw"] = raw
+            except OSError:
+                logging.getLogger(__name__).warning("Cannot record response for call %s", record["call_id"])
         if record["outcome"] != "ok":
             reason = {"http_error": f"http_{record['http_status']}", "api_error": f"api_{record['api_code']}"}
             record["errors"].append(reason.get(record["outcome"], record["outcome"]))

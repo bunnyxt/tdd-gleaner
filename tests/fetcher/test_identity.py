@@ -1,19 +1,20 @@
 """Check instance identity across scheduling, export and history."""
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
+from tests.fetcher.database import candidate_rows, frozen_requests, setup_database
 from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class InstanceIdentityTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -24,8 +25,9 @@ class InstanceIdentityTest(unittest.TestCase):
         instance = Instance(instance_id, template, True, schedule, params, "digest")
         config = {} if template == "evocalrank" else dict(
             workers=[dict(id="sample", url="https://worker.invalid")], max_attempts=1)
-        result = run_instance(self.root, instance, scheduled=due, config=config,
-                              transport=Mock(side_effect=replies), sleep=lambda _: None)
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"):
+            result = run_instance(self.root, instance, scheduled=due, config=config,
+                                  transport=Mock(side_effect=replies), sleep=lambda _: None)
         manifest = self.history.show(result["run_id"])
         self.assertEqual(manifest["instance_id"], instance_id)
         for record in (result, manifest):
@@ -37,9 +39,11 @@ class InstanceIdentityTest(unittest.TestCase):
             self.assertNotIn("fetcher_id", observation)
         return manifest
 
-    def rows(self, run, name="outbox"):
-        path = self.root / run["directory"] / f"{name}.jsonl"
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+    def rows(self, run):
+        rows = [item for body in frozen_requests(self.db, run["run_id"]) for item in body["items"]]
+        observed = candidate_rows(run["run_id"], queued=True)
+        self.assertCountEqual([(r["aid"], r["metadata"]["origins"]) for r in rows],
+                              [(r["aid"], r["metadata"]["origins"]) for r in observed])
         for row in rows:
             meta = row["metadata"]
             self.assertNotIn("fetcher_id", meta)
@@ -58,7 +62,7 @@ class InstanceIdentityTest(unittest.TestCase):
         self.assertEqual([r["windows"][0]["lookback_hours"] for r in (first, second)], [24, 48])
         self.assertEqual([row["aid"] for row in self.rows(first)], [7])
         self.assertEqual([row["aid"] for row in self.rows(second)], [8])
-        self.assertCountEqual([row["aid"] for row in self.rows(second, "candidates")], [7, 8])
+        self.assertCountEqual([row["aid"] for row in candidate_rows(second["run_id"])], [7, 8])
         history = self.history.history("recent-uploader_5", 99999, 200001)
         self.assertCountEqual([(r["instance_id"], r["run_id"]) for r in history],
                               [(r["instance_id"], r["run_id"]) for r in (first, second)])
@@ -73,15 +77,14 @@ class InstanceIdentityTest(unittest.TestCase):
         runs = [self.collect(f"recent-uploader_{mid}", dict(mid=mid), [page]) for mid in (5, 6)]
         self.assertNotEqual(runs[0]["run_id"], runs[1]["run_id"])
         self.assertTrue(all(run["status"] == "complete" for run in runs))
-        for name in ("candidates", "outbox"):
-            rows = [row for run in runs for row in self.rows(run, name)]
-            self.assertCountEqual([(r["aid"], r["metadata"]["instance_id"], r["metadata"]["mid"])
-                                   for r in rows], [(7, "recent-uploader_5", "5"), (7, "recent-uploader_6", "6")])
-            for row in rows:
-                meta = row["metadata"]
-                origin, = meta["origins"]
-                self.assertEqual((origin["mid"], origin["publisher_mid"]), (meta["mid"], "5"))
-                self.assertNotIn("baseline", origin)
+        rows = [row for run in runs for row in self.rows(run)]
+        self.assertCountEqual([(r["aid"], r["metadata"]["instance_id"], r["metadata"]["mid"])
+                               for r in rows], [(7, "recent-uploader_5", "5"), (7, "recent-uploader_6", "6")])
+        for row in rows:
+            meta = row["metadata"]
+            origin, = meta["origins"]
+            self.assertEqual((origin["mid"], origin["publisher_mid"]), (meta["mid"], "5"))
+            self.assertNotIn("baseline", origin)
         self.assertCountEqual([hit["instance_id"] for hit in self.history.trace(7)],
                               ["recent-uploader_5", "recent-uploader_6"])
         again = [self.collect(f"recent-uploader_{mid}", dict(mid=mid), [page], due=100060)

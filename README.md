@@ -8,7 +8,7 @@ tdd-gleaner is the video discovery, inclusion, and recheck project for [TianDian
 
 ## Current stage
 
-The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) writes private candidate files. Each keyword and uploader has its own Fetcher instance. A single instance handles all evocalrank issues. A YAML file can register multiple instances, each with an independent schedule, history and export state.
+The project is in its evaluation phase. It currently contains criteria, an evaluation plan, synthetic examples, and an offline experiment store for building the evaluation dataset, and an evaluation harness for comparing models. The harness has been tested with synthetic responses only; no real model evaluation has been run. The [discovery command](docs/discovery.md) stores candidate observations in PostgreSQL. Each keyword and uploader has its own Fetcher instance. A single instance handles all evocalrank issues. A YAML file can register multiple instances, each with an independent schedule, history and export state.
 
 The [checker service](docs/checker.md) judges submitted videos, keeps a permanent decision archive in PostgreSQL and writes include or untrack messages for the collector.
 
@@ -30,10 +30,14 @@ or commands. Existing data directories and environment variables still work.
 For discovery, install the optional dependencies
 with `python -m pip install '.[fetcher]'`. The package includes the
 [instance YAML](gleaner/fetcher/instances). Keep operator settings in
-[`runtime/config/`](docs/discovery.md#runtime-layout). After verifying the enabled instances, run
+[`runtime/config/`](docs/discovery.md#runtime-layout). Initialize a dedicated
+[PostgreSQL schema](docs/discovery.md#postgresql-setup) and set
+`GLEANER_FETCHER_DSN` and `GLEANER_FETCHER_ROOT`. Existing SQLite runtimes
+require a [separate transition](docs/discovery.md#upgrading-an-existing-runtime).
+After verifying the enabled instances, run
 `tdd-gl fetcher start` in the foreground. The [scheduler guide](docs/discovery.md#foreground-scheduler)
 covers cron and staggered intervals, bounded sessions and per-instance history.
-Fetcher writes local files by default. Set `GLEANER_CHECKER_URL` to enable
+Set `GLEANER_CHECKER_URL` before the first run to enable
 [background delivery to Checker](docs/discovery.md#delivery-to-checker).
 
 The [shared API clients](docs/services.md) provide single-page Bilibili requests

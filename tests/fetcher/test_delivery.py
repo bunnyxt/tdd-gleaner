@@ -12,11 +12,13 @@ from gleaner.fetcher.cli import execute, parser
 from gleaner.fetcher.config import Instance, load_registry
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
+from tests.fetcher.database import candidate_rows, frozen_requests, setup_database
 from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
 class DeliveryTest(unittest.TestCase):
     def setUp(self):
+        self.db = setup_database(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -28,12 +30,18 @@ class DeliveryTest(unittest.TestCase):
 
     def collect(self, instance, replies, **options):
         self.send = Mock(side_effect=replies)
-        return run_instance(self.root, instance, transport=self.send, sleep=lambda _: None,
-                            config=self.config, **options)
+        with patch.dict("os.environ", GLEANER_CHECKER_URL="https://checker.invalid"):
+            return run_instance(self.root, instance, transport=self.send, sleep=lambda _: None,
+                                config=self.config, **options)
 
-    def rows(self, result, name="outbox"):
-        directory = History(self.root).show(result["run_id"])["directory"]
-        return [json.loads(line) for line in (self.root / directory / f"{name}.jsonl").read_text().splitlines()]
+    def rows(self, result, *, override=None):
+        body, = frozen_requests(self.db, result["run_id"])
+        self.assertEqual(body["override"], override)
+        self.assertEqual(body["source"], result["instance_id"])
+        self.assertEqual(body["metadata"], {"run_id": result["run_id"], "template": result["template"]})
+        for row in body["items"]:
+            self.assertEqual(set(row), {"aid", "metadata"})
+        return body["items"]
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
@@ -68,13 +76,13 @@ class DeliveryTest(unittest.TestCase):
                 self.assertEqual([w["mid"] for w in author["windows"]], ["5"])
                 self.assertEqual(author["windows"][0]["start"], end - 48 * 3600)
                 self.assertEqual(author["locally_queued"], 1 if first else 0)
-                self.assertEqual([r["aid"] for r in self.rows(author, "candidates")], [1])
+                self.assertEqual([r["aid"] for r in candidate_rows(author["run_id"])], [1])
         self.assertEqual(list(service.parent.iterdir()), [service])
         self.assertFalse((self.root / "instances").exists())
         history = History(self.root)
         for sibling in ("recent-keyword_other", "recent-uploader_6"):
             self.assertEqual(history.history(sibling, 0, end + 1), [])
-        self.assertEqual({home.name for home in (self.root / "data").iterdir()},
+        self.assertEqual({r["instance_id"] for r in self.db.execute("SELECT instance_id FROM instance")},
                          {self.keyword.instance_id, self.uploader.instance_id})
 
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
@@ -94,7 +102,6 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(query["pubtime_end_s"], ["108"])
         rows = self.rows(result)
         self.assertEqual([row["aid"] for row in rows], [1, 2])
-        self.assertTrue(all("force_include" not in row for row in rows))
         self.assertEqual([o["request"] for o in rows[0]["metadata"]["origins"]], [1, 2])
         recent = self.collect(self.keyword, [search(1, 1, (1, 99999))] * 2, scheduled=100000)
         self.assertEqual(recent["locally_queued"], 0)
@@ -107,10 +114,9 @@ class DeliveryTest(unittest.TestCase):
         history = History(self.root)
         row, = history.history(None, 0, 4000000000)
         self.assertEqual((row["status"], row["requests"]), ("failed", 1))
-        staging, = (self.root / "data" / self.keyword.instance_id / "runs").glob("*/.*")
-        self.assertTrue((staging / "README.md").exists())
-        self.assertIn("raw/1.bin", (staging / "CHECKSUMS.sha256").read_text())
-        self.assertEqual(json.loads((staging / "manifest.json").read_text())["error"], "interrupted")
+        log, = (self.root / "logs" / "fetcher").glob(f"*/{self.keyword.instance_id}/{row['run_id']}/raw/1.bin")
+        self.assertEqual(log.read_bytes(), first[1])
+        self.assertEqual(history.show(row["run_id"])["error"], "interrupted")
         self.assertEqual(history.trace(1), [])
         result = self.collect(self.keyword, [first, search(2, 3, (3, 101))], window=(100, 109))
         self.assertEqual(result["locally_queued"], 3)
@@ -186,13 +192,12 @@ class DeliveryTest(unittest.TestCase):
                          ["/data/rank_data/909.json", "/data/rank_data/908.json"])
         self.assertEqual((result["status"], result["failed_attempts"]), ("partial", 1))
         self.assertEqual(result["windows"][0]["expected_issue"], 909)
-        self.assertTrue(all(row["force_include"] for row in self.rows(result)))
+        self.assertTrue(self.rows(result, override="force_include"))
         late = ranking(909, main_rank=[{"avid": "av42"}])
         retry = self.collect(instance, [reply(late)], scheduled=slot + 3600)
         self.assertEqual((retry["status"], retry["requests"]), ("complete", 1))
-        row, = self.rows(retry)
+        row, = self.rows(retry, override="force_include")
         self.assertEqual((row["aid"], row["metadata"]["origins"][0]["issue"]), (42, 909))
-        self.assertIs(row["force_include"], True)
         self.assertEqual(self.collect(instance, [], scheduled=slot + 7200)["requests"], 0)
 
     @unittest.skipUnless(find_spec("yaml") and find_spec("croniter"), "requires the fetcher extra")
@@ -210,12 +215,11 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(result["requests"], 2)
             self.assertTrue(all(urlsplit(call.args[0]).hostname == "www.evocalrank.com"
                                 for call in self.send.call_args_list))
-            for name in ("candidates", "outbox"):
-                rows = self.rows(result, name)
-                self.assertEqual({row["aid"] for row in rows}, {10, 9007199254740993})
-                for row in rows:
-                    self.assertIs(row["force_include"], True)
-                    self.assertEqual([o["issue"] for o in row["metadata"]["origins"]], [1, 2])
+            rows = self.rows(result, override="force_include")
+            self.assertEqual({row["aid"] for row in rows}, {10, 9007199254740993})
+            self.assertCountEqual(rows, candidate_rows(result["run_id"]))
+            for row in rows:
+                self.assertEqual([o["issue"] for o in row["metadata"]["origins"]], [1, 2])
             replay = self.collect(instance, [])
             self.assertEqual((replay["status"], replay["requests"], replay["locally_queued"]),
                              ("complete", 0, 0))

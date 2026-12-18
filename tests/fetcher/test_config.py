@@ -10,6 +10,7 @@ from gleaner.fetcher.cli import execute, main, parser
 from gleaner.fetcher.config import Instance, instances, load_registry
 from gleaner.fetcher.scheduling.scheduler import Scheduler
 from gleaner.util import canonical_json, sha256_bytes
+from tests.fetcher.database import setup_database
 
 
 KEYWORD = dict(keyword="Example song", lookback_hours=[1])
@@ -221,7 +222,15 @@ class RegistryTest(unittest.TestCase):
         path.write_text(path.read_text().replace(SCHEDULE, "0 0 * MAR FRI"))
         self.assertEqual(instances()["recent-uploader_12"].schedule, "0 0 * MAR FRI")
 
+    def test_old_runtime_cannot_silently_lose_existing_claims(self):
+        self.root.mkdir()
+        (self.root / "schedule-history.sqlite").touch()
+        for args in (["start"], ["run", "example"]):
+            with self.assertRaisesRegex(ValueError, "legacy SQLite"):
+                execute(self.root, self.cli.parse_args(args))
+
     def test_scheduled_child_does_not_expand_a_batch_again(self):
+        setup_database(self)
         self.group("alpha", [12, 34])
         with patch("gleaner.fetcher.scheduling.scheduler.Popen") as spawn, patch("time.time", return_value=120):
             Scheduler(self.root, 120).tick()

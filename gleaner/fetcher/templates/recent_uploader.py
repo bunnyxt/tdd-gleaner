@@ -1,11 +1,11 @@
 """Sample recent uploads for one author, including collaborations."""
 
-import sqlite3
-
+from .exports import ExportedAids
 from .listings import can_continue_backfill, parse_mid
+from .submission import with_origins
 
 
-class RecentUploader:
+class RecentUploader(ExportedAids):
     default_timeout_seconds = 540
 
     def __init__(self, params):
@@ -20,29 +20,8 @@ class RecentUploader:
         if type(self.pages) is not int or self.pages < 1:
             raise ValueError("pages must be a positive integer")
 
-    @staticmethod
-    def create_tables(db):
-        # Keep claims per queried MID, including uploads published by a collaborator.
-        db.execute("""CREATE TABLE IF NOT EXISTS uploader_exports (
-            mid TEXT NOT NULL,
-            aid TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            PRIMARY KEY (mid, aid)
-        )""")
-
-    def initialize(self, db: sqlite3.Connection):
-        self.create_tables(db)
-
-    def select_new(self, db: sqlite3.Connection, candidates: dict) -> dict:
-        return {aid: origins for aid, origins in candidates.items() if db.execute(
-            "SELECT 1 FROM uploader_exports WHERE mid=? AND aid=?", (self.mid, aid)
-        ).fetchone() is None}
-
-    def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
-        db.executemany(
-            "INSERT INTO uploader_exports VALUES (?, ?, ?) ON CONFLICT(mid, aid) DO NOTHING",
-            ((self.mid, aid, run_id) for aid in new),
-        )
+    def submission(self, run, candidates):
+        return with_origins(run, candidates, mid=self.mid)
 
     def _sample(self, start, end, pages, hours):
         hits = {}

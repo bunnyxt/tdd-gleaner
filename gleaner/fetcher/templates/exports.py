@@ -1,23 +1,20 @@
 """Optional per-instance export history for templates that deduplicate by aid."""
 
-import sqlite3
-
 
 class ExportedAids:
-    def initialize(self, db: sqlite3.Connection):
-        db.execute("""CREATE TABLE IF NOT EXISTS recent_exports (
-            aid TEXT PRIMARY KEY NOT NULL,
-            run_id TEXT NOT NULL
-        )""")
+    def initialize(self, db, instance_id: str):
+        """Templates can override this hook to read state before fetching."""
 
-    def select_new(self, db: sqlite3.Connection, candidates: dict) -> dict:
-        lookup = "SELECT 1 FROM recent_exports WHERE aid = ?"
-        return {aid: origins for aid, origins in candidates.items()
-                if db.execute(lookup, (aid,)).fetchone() is None}
-
-    def on_exported(self, db: sqlite3.Connection, run_id: str, new: dict):
-        """The runner controls the transaction and may replay a sealed file."""
-        db.executemany(
-            "INSERT INTO recent_exports (aid, run_id) VALUES (?, ?) ON CONFLICT(aid) DO NOTHING",
-            ((aid, run_id) for aid in new),
-        )
+    def export(self, db, instance_id: str, run_id: str, candidates: dict) -> dict:
+        """Claim new aids in the same transaction as the run and its deliveries."""
+        if not candidates:
+            return {}
+        # Acquire keys in a stable order, but build requests in discovery order.
+        rows = db.execute("""
+            INSERT INTO exported_aid (instance_id, aid, first_run_id)
+            SELECT %s, aid, %s FROM unnest(%s::bigint[]) AS ids(aid) ORDER BY aid
+            ON CONFLICT (instance_id, aid) DO NOTHING
+            RETURNING aid
+        """, (instance_id, run_id, [int(aid) for aid in candidates]))
+        claimed = {str(row["aid"]) for row in rows}
+        return {aid: origins for aid, origins in candidates.items() if aid in claimed}
