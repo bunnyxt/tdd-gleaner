@@ -1,0 +1,8 @@
+template: recent-keyword
+enabled: true
+schedule:
+  interval: 10m
+params:
+  keywords:
+    vocaloid-chinese: "VOCALOID中文曲"
+  lookback_hours: [24, 1]
