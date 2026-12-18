@@ -5,4 +5,13 @@ schedule:
 params:
   keywords:
     vocaloid-chinese: "VOCALOID中文曲"
+    luotianyi-original: "洛天依 原创"
+    stardust-infinity: "星尘Infinity"
+    utau-cover: "UTAU cover"
+    luotianyi: "洛天依"
+    yuezhengling: "乐正绫"
+    hatsune-miku: "初音ミク"
+    kasane-teto: "重音テト"
+    feat-hatsune-miku: "feat. 初音ミク"
+    feat-luotianyi: "feat. 洛天依"
   lookback_hours: [24, 1]
