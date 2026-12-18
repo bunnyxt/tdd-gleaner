@@ -14,7 +14,9 @@ from gleaner.fetcher.config import Instance
 from gleaner.fetcher.execution.runner import run_instance
 from gleaner.fetcher.scheduling.history import History
 from gleaner.fetcher.scheduling.scheduler import start
-from tests.fetcher.database import candidate_rows, setup_database
+from gleaner.fetcher.templates.recent_keyword import RecentKeyword
+from gleaner.fetcher.templates.submission import Submission
+from tests.fetcher.database import candidate_rows, frozen_requests, setup_database
 from tests.fetcher.fixtures import archive, ranking, reply, search
 
 
@@ -83,8 +85,8 @@ class DeliveryQueueTest(unittest.TestCase):
     def test_sender_only_sees_committed_exports(self):
         enqueue = delivery.enqueue
 
-        def inspect(db, run, rows):
-            assignments = enqueue(db, run, rows)
+        def inspect(db, source, run_id, submission):
+            assignments = enqueue(db, source, run_id, submission)
             self.assertEqual(assignments, {41: 0})
             self.assertFalse(delivery.has_pending())
             self.assertIsNone(self.db.execute("SELECT 1 FROM exported_aid").fetchone())
@@ -169,18 +171,48 @@ class DeliveryQueueTest(unittest.TestCase):
             self.assertEqual(item["metadata"]["origins"][0]["issue"], 1)
 
     def test_chunk_boundaries_include_envelope_and_utf8_bytes(self):
-        manifest = dict(instance_id="example", run_id="run", template="recent-keyword")
-        rows = [dict(aid=i, metadata=dict(template="recent-keyword", keyword="é")) for i in range(1, 1002)]
-        parts = list(delivery.chunks(manifest, rows))
+        rows = [dict(aid=i, metadata=dict(keyword="é")) for i in range(1, 1002)]
+        submission = Submission(metadata={"batch": "example"}, items=rows)
+        parts = list(delivery.chunks("example", "run", submission))
         self.assertEqual([p[2] for p in parts], [1000, 1])
         limit = len(parts[0][3])
         with patch.object(delivery, "MAX_BODY", limit - 1):
-            smaller = list(delivery.chunks(manifest, rows))
+            smaller = list(delivery.chunks("example", "run", submission))
         self.assertEqual([p[2] for p in smaller], [999, 2])
         self.assertTrue(all(len(p[3]) < limit for p in smaller))
         self.assertEqual([item for p in smaller for item in json.loads(p[3])["items"]], rows)
+
+    def test_template_controls_both_metadata_levels_and_override_across_chunks(self):
+        def custom(template, run, candidates):
+            return Submission(metadata={"batch": "sample"}, override="force_include",
+                              items=[dict(aid=int(aid), metadata={"key": aid}) for aid in candidates])
+
+        with patch.object(RecentKeyword, "submission", custom), patch.object(delivery, "MAX_ITEMS", 1):
+            run = self.publish(41, 42)
+        bodies = frozen_requests(self.db, run)
+        self.assertEqual(len(bodies), 2)
+        for number, body in enumerate(bodies):
+            aid = 41 + number
+            self.assertEqual(body, dict(request_key=f"{self.instance.instance_id}:{run}:{number}",
+                                        source=self.instance.instance_id, mode="new", override="force_include",
+                                        metadata={"batch": "sample"},
+                                        items=[dict(aid=aid, metadata={"key": str(aid)})]))
+            self.assertTrue(self.history.trace(aid)[0]["origins"])
+
+    def test_changed_export_ids_roll_back_with_the_submission(self):
+        wrong = Submission(metadata={}, items=[dict(aid=42, metadata={})])
+        with patch.object(RecentKeyword, "submission", return_value=wrong), \
+                self.assertRaisesRegex(ValueError, "preserve exported aids"):
+            self.publish(41)
+        self.assertFalse(delivery.has_pending())
+        self.assertFalse(self.history.trace(41))
+        self.assertEqual(self.history.show(self.publish(41))["locally_queued"], 1)
+
+    def test_invalid_submission_cannot_smuggle_an_item_override(self):
         with self.assertRaises(ValueError):
-            list(delivery.chunks(manifest, [dict(rows[0], force_include=True)]))
+            Submission(metadata={}, items=[dict(aid=1, metadata={}, force_include=True)])
+        with self.assertRaises(ValueError):
+            Submission(metadata={}, items=[], override="invalid")
 
     def test_oversized_item_is_visible_without_posting(self):
         with patch.object(delivery, "MAX_BODY", 1):

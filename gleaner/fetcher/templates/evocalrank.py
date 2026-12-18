@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 
 from ...util import parse_aid
 from .exports import ExportedAids
+from .submission import with_origins
 
 
 SECTIONS = {
@@ -87,6 +88,9 @@ class Evocalrank(ExportedAids):
         self.issues = tuple(issues)
         self.known_issues = set()
         self.completed = set()
+
+    def submission(self, run, candidates):
+        return with_origins(run, candidates, override="force_include")
 
     def initialize(self, db, instance_id: str):
         rows = db.execute("SELECT issue FROM evocalrank_issue WHERE instance_id = %s", (instance_id,))

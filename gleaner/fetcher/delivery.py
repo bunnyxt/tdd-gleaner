@@ -32,28 +32,21 @@ def checker_url():
     return value.rstrip("/")
 
 
-def chunks(manifest, rows):
-    """Split exports in discovery order, measuring the actual UTF-8 body."""
-    source, run_id = manifest["instance_id"], manifest["run_id"]
-    template = manifest["template"]
-    ranking = template == "evocalrank"
+def chunks(source, run_id, submission):
+    """Split one submission in discovery order, measuring the actual UTF-8 body."""
 
     def header(number):
         key = f"{source}:{run_id}:{number}"
         fields = dict(request_key=key, source=source, mode="new",
-                      override="force_include" if ranking else None,
-                      metadata=dict(run_id=run_id, template=template))
+                      override=submission.override, metadata=submission.metadata)
         return key, canonical_json(fields)[:-1].encode() + b',"items":['
 
     number = 0
     key, prefix = header(number)
     items = []
     size = len(prefix) + 2  # closing ]}
-    for row in rows:
-        meta = row["metadata"]
-        if meta["template"] != template or row.get("force_include", False) is not ranking:
-            raise ValueError("outbox template or override mismatch")
-        item = canonical_json(dict(aid=row["aid"], metadata=meta)).encode()
+    for row in submission.items:
+        item = canonical_json(row).encode()
         if items and (len(items) >= MAX_ITEMS or size + 1 + len(item) > MAX_BODY):
             yield number, key, len(items), prefix + b",".join(items) + b"]}"
             number += 1
@@ -66,18 +59,18 @@ def chunks(manifest, rows):
         yield number, key, len(items), prefix + b",".join(items) + b"]}"
 
 
-def enqueue(db, manifest, rows):
+def enqueue(db, source, run_id, submission):
     """Freeze requests in the caller's transaction and link each aid to its chunk."""
     assignments = {}
     offset = 0
-    for number, key, count, body in chunks(manifest, rows):
+    for number, key, count, body in chunks(source, run_id, submission):
         oversized = len(body) > MAX_BODY
         db.execute("""
             INSERT INTO delivery (run_id, chunk, request_key, items, body, status, next_attempt_at, last_error)
             VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NULL ELSE now() END, %s)
-        """, (manifest["run_id"], number, key, count, body, "failed" if oversized else "pending",
+        """, (run_id, number, key, count, body, "failed" if oversized else "pending",
               oversized, "item exceeds Checker limit" if oversized else None))
-        for row in rows[offset:offset + count]:
+        for row in submission.items[offset:offset + count]:
             assignments[row["aid"]] = number
         offset += count
     return assignments

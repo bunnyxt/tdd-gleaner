@@ -1,5 +1,6 @@
 """Isolated Fetcher schemas in the same disposable cluster used for Checker tests."""
 
+import json
 import os
 import unittest
 import uuid
@@ -35,7 +36,7 @@ def setup_database(case):
 
 
 def candidate_rows(run_id, *, queued=False):
-    """Read stored observations in discovery order using the request metadata format."""
+    """Read stored observations and their run context, ordered by request, position and aid."""
     with connect() as db:
         rows = db.execute(
             """SELECT c.aid, c.origins, h.instance_id, i.template
@@ -44,14 +45,11 @@ def candidate_rows(run_id, *, queued=False):
                WHERE c.run_id = %s AND (NOT %s OR c.locally_queued)
                ORDER BY (origins->0->>'request')::integer, (origins->0->>'position')::integer, aid""",
             (run_id, queued)).fetchall()
-    items = []
-    for row in rows:
-        meta = dict(instance_id=row["instance_id"], template=row["template"], run_id=run_id,
-                    origins=row["origins"])
-        if row["template"] == "recent-uploader":
-            meta["mid"] = row["origins"][0]["mid"]
-        item = dict(aid=row["aid"], metadata=meta)
-        if row["template"] == "evocalrank":
-            item["force_include"] = True
-        items.append(item)
-    return items
+    return [dict(aid=row["aid"], metadata=dict(instance_id=row["instance_id"], template=row["template"],
+                                               run_id=run_id, origins=row["origins"])) for row in rows]
+
+
+def frozen_requests(db, run_id):
+    """Read the actual Checker payloads before delivery releases the request bodies."""
+    rows = db.execute("SELECT body FROM delivery WHERE run_id=%s ORDER BY chunk", (run_id,))
+    return [json.loads(row["body"]) for row in rows]

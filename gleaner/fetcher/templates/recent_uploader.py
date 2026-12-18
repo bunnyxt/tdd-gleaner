@@ -2,6 +2,7 @@
 
 from .exports import ExportedAids
 from .listings import can_continue_backfill, parse_mid
+from .submission import with_origins
 
 
 class RecentUploader(ExportedAids):
@@ -18,6 +19,9 @@ class RecentUploader(ExportedAids):
             raise ValueError("lookback_hours must be a positive integer")
         if type(self.pages) is not int or self.pages < 1:
             raise ValueError("pages must be a positive integer")
+
+    def submission(self, run, candidates):
+        return with_origins(run, candidates, mid=self.mid)
 
     def _sample(self, start, end, pages, hours):
         hits = {}

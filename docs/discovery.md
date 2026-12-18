@@ -26,11 +26,11 @@ In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 | Path | Responsibility |
 | --- | --- |
 | `instances/` | YAML files declaring one or more instances each. |
-| `templates/` | Source-specific discovery, listing checks and local deduplication. |
+| `templates/` | Source-specific discovery, listing checks, local deduplication and Checker submissions. |
 | `execution/` | Execute an instance, attach provenance and commit results. |
 | `scheduling/` | Plan and preview slots, supervise children and index runs. |
 | `database.py`, [`schema.sql`](../gleaner/fetcher/schema.sql) | Scope connections and persist discovery state. |
-| `delivery.py` | Build Checker requests, send them and retry transient failures. |
+| `delivery.py` | Split submissions into HTTP requests, send them and retry transient failures. |
 
 ## Register instances
 
@@ -381,11 +381,18 @@ Only `start` sends them. Pending chunks wait across scheduler restarts.
 With all instances disabled, `start` can drain an existing queue and exit.
 Each accepted chunk retains the receipt and releases its frozen body.
 
+After deduplication, the template's `submission(run, candidates)` chooses
+the request metadata, each item's metadata and one override for the
+whole submission. The bundled templates use [`with_origins`](../gleaner/fetcher/templates/submission.py)
+to preserve every origin. The uploader template adds the queried MID.
+The ranking template sets `force_include`. Both listing templates use
+`null`. The runner checks that the exported aids stay in discovery order.
+Delivery uses the instance ID as the source and repeats the supplied
+metadata and override on every chunk without interpreting the metadata.
+
 - Each `POST /v1/requests` contains at most 1,000 items and 4 MiB of JSON.
   Chunks follow discovery order. The key is `<instance_id>:<run_id>:<chunk>`,
-  starting at chunk zero. Items keep their aid and full metadata, including
-  all origins. The evocalrank flag becomes a request-level
-  `override: "force_include"`. Other templates send no override. Check
+  starting at chunk zero. Check
   [override precedence](checker.md#receiving-candidates-from-fetcher)
   before enabling ranking delivery.
 - Discovery uses only the instance's export history. Checker handles

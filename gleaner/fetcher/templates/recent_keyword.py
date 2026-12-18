@@ -2,6 +2,7 @@
 
 from .exports import ExportedAids
 from .listings import can_continue_backfill
+from .submission import with_origins
 
 
 class RecentKeyword(ExportedAids):
@@ -24,6 +25,9 @@ class RecentKeyword(ExportedAids):
         self.rolling_pages = params.get("pages", 2)
         if type(self.pages) is not int or self.pages < 1:
             raise ValueError("pages must be a positive integer")
+
+    def submission(self, run, candidates):
+        return with_origins(run, candidates)
 
     def _sample(self, start, end, pages, hours, interval_seconds):
         target = {"keyword": self.keyword, "search_api": "wbi"}

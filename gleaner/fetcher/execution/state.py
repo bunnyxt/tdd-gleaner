@@ -6,17 +6,6 @@ from .. import delivery
 from ..database import connect
 
 
-def _item(run, aid, origins):
-    meta = dict(instance_id=run["instance_id"], template=run["template"],
-                run_id=run["run_id"], origins=origins)
-    if run["template"] == "recent-uploader":
-        meta["mid"] = origins[0]["mid"]
-    item = dict(aid=int(aid), metadata=meta)
-    if run["template"] == "evocalrank":
-        item["force_include"] = True
-    return item
-
-
 def publish(run, template, candidates):
     from psycopg.types.json import Jsonb
 
@@ -35,8 +24,10 @@ def publish(run, template, candidates):
         new = template.export(db, name, key, candidates) if observed else {}
         chunks = {}
         if run["delivery_enabled"] and new:
-            rows = [_item(run, aid, origins) for aid, origins in new.items()]
-            chunks = delivery.enqueue(db, run, rows)
+            submission = template.submission(run, new)
+            if [item["aid"] for item in submission.items] != [int(aid) for aid in new]:
+                raise ValueError("submission must preserve exported aids in discovery order")
+            chunks = delivery.enqueue(db, name, key, submission)
         with db.cursor() as cursor:
             cursor.executemany("""
                 INSERT INTO candidate(run_id, aid, discovered_at, published_at, origins, locally_queued, chunk)
