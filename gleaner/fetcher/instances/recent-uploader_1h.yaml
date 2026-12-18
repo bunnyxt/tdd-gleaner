@@ -1,0 +1,8 @@
+template: recent-uploader
+enabled: true
+schedule:
+  interval: 1h
+params:
+  mids: ["3945178"]
+  lookback_hours: 24
+  pages: 4
