@@ -63,6 +63,7 @@ class Guards:
         self.window = deque(maxlen=config.failure_window)
         self.rate_windows = {e: deque(maxlen=RATE_WINDOW) for e in RATE_ENDPOINTS}
         self.rate_limited_calls = {e: 0 for e in RATE_ENDPOINTS}
+        self.refused_fetches = 0
 
     def pause(self, key: str, detail: str) -> None:
         with self.lock:
@@ -113,6 +114,12 @@ class Guards:
         with self.lock:
             self.model_calls += 1
 
+    def refused(self) -> None:
+        """Count one video the platform refused. It says nothing about the
+        checker's health, so it stays out of the failure-rate window."""
+        with self.lock:
+            self.refused_fetches += 1
+
     def after(self, cost: Optional[float], failed: bool) -> None:
         with self.lock:
             self.cost_usd += cost or 0.0
@@ -131,6 +138,7 @@ class Guards:
                                         "recent_ratio": round(sum(w) / len(w), 4) if w else None,
                                         "recent_calls": len(w), "backoff_s": self.rate_backoff[e]}
                                     for e, w in self.rate_windows.items()},
+                    "refused_fetches": self.refused_fetches,
                     "model_calls": self.model_calls, "cost_usd": round(self.cost_usd, 6),
                     "recent_failure_rate": round(sum(self.window) / len(self.window), 4) if self.window else None}
 
@@ -195,9 +203,12 @@ class Runtime:
                     store.release(conn, claim, 0)
                 return True
             self.guards.proxy_ok()
-        # A rate-limited fetch only delays its video and is counted on its own,
-        # so a busy platform does not trip the failure-rate stop.
-        if not snapshot.rate_limited:
+        # A rate-limited fetch only delays its video, and a refused one fails
+        # only that video: each is counted on its own, so neither trips the
+        # failure-rate stop.
+        if snapshot.refused:
+            self.guards.refused()
+        elif not snapshot.rate_limited:
             failed = snapshot.status == "failed" or (judgment is not None and judgment.status != "ok")
             self.guards.after(judgment.cost_usd if judgment else None, failed)
         with self.pool.connection() as conn:

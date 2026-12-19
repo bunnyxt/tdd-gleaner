@@ -22,7 +22,11 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((limited.status, limited.view_outcome, limited.rate_limited, limited.transient),
                          ("failed", "rate_limited", "video_view", False))
         failed = fetch_snapshot(service, log, 4)
-        self.assertEqual((failed.status, failed.transient), ("failed", True))
+        self.assertEqual((failed.status, failed.transient, failed.refused), ("failed", True, False))
+        service.videos[8] = api_error("video_view", "api_error", api_code=-403)
+        refused = fetch_snapshot(service, log, 8)
+        self.assertEqual((refused.status, refused.view_code, refused.transient, refused.refused),
+                         ("failed", -403, False, True))
 
     def test_rate_limited_tags_and_reported_calls(self):
         log, calls = AttemptLog(), []
