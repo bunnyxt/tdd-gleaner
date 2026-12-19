@@ -105,6 +105,16 @@ class DatabaseTest(DatabaseCase):
         self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
         self.assertEqual(self.emit(), 0)
 
+    def test_refused_video_fails_once_outside_the_failure_window(self):
+        self.videos[64] = api_error("video_view", "api_error", api_code=-403)
+        self.submit("stock:1", [64], mode="stock")
+        self.drain()
+        self.assertEqual(self.job_row(64)[:2], ("done", 1))  # not retried
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 64"), [("fetch_failed",)])
+        self.assertEqual(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 64"), [(None,)])
+        guards = self.runtime.guards.snapshot()
+        self.assertEqual((guards["recent_failure_rate"], guards["refused_fetches"]), (None, 1))
+
     @staticmethod
     def store_stats(conn):
         from gleaner.checker.store.views import stats
