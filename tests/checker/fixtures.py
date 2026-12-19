@@ -74,7 +74,7 @@ def write_config(directory, **overrides):
             "checker": {"name": "jev-1.14.0/test", "model": "jev-1.14.0", "questions": "questions.json"},
             "policies": {"new": {"name": "include-new-0.25", "type": "include", "uses_voicebank": 0.25, "is_vocal_work": 0.25},
                          "stock": {"name": "stock-stop-s1", "type": "stop", "uses_voicebank": 0.10, "is_vocal_work": 0.05}},
-            "workers": {"threads": 1, "max_tries": 2, "retry_delay_seconds": 0}}
+            "workers": {"threads": 1}}
     data.update(overrides)
     (directory / "checker.json").write_text(json.dumps(data))
     return directory / "checker.json"

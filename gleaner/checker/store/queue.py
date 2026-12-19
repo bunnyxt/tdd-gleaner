@@ -119,12 +119,16 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
                              " not_before = now() + make_interval(secs => %s), updated_at = now() WHERE id = %s",
                              (snapshot_id, judgment_id, rate_limit_delay(count, snapshot.retry_after), c.job_id))
                 return "rate_limited"
-        transient = (snapshot.status == "failed" and snapshot.transient) or (
-            judgment is not None and judgment.status in ("rate_limited", "timeout", "transport_error", "server_error"))
-        if transient and tries < ctx.config.max_tries and kind != "override":
+        delay = None
+        if kind != "override":
+            if snapshot.status == "failed" and snapshot.transient:
+                delay = ctx.config.retry_delay(tries, fetch=True)
+            elif judgment is not None and judgment.status in ("rate_limited", "timeout", "transport_error", "server_error"):
+                delay = ctx.config.retry_delay(tries, fetch=False)
+        if delay is not None:
             conn.execute("UPDATE job SET status = 'pending', claim_token = NULL, lease_until = NULL, snapshot_id = %s,"
                          " judgment_id = %s, not_before = now() + make_interval(secs => %s), updated_at = now()"
-                         " WHERE id = %s", (snapshot_id, judgment_id, ctx.config.retry_delay_seconds * tries, c.job_id))
+                         " WHERE id = %s", (snapshot_id, judgment_id, delay, c.job_id))
             return "retry"
         policy = ctx.policy_by_id(conn, policy_id)
         outcome = decide(kind, override, State(st[0], st[1]), snapshot.status,

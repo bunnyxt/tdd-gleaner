@@ -2,8 +2,10 @@ import json
 import threading
 import urllib.request
 import uuid
+from dataclasses import replace
 
 from gleaner.checker.pipeline import fetch_snapshot
+from gleaner.lab.providers import HttpResult
 from tests.checker.database import TEST_DSN, DatabaseCase
 from tests.checker.fixtures import api_error, model_transport
 
@@ -95,15 +97,23 @@ class DatabaseTest(DatabaseCase):
             self.admin.execute(f"DROP OWNED BY {role}")
             self.admin.execute(f"DROP ROLE {role}")
 
-    def test_unavailable_and_retries(self):
+    def test_unavailable_and_transient_fetch_recovery(self):
         self.videos[61] = api_error("video_view", "unavailable", api_code=-404)
-        self.videos[62] = api_error("video_view", "timeout")
+        self.videos[62] = api_error("video_view", "http_error", 502)
         self.submit("k", [61, 62])
+        for attempt, delay in enumerate((60, 120, 300, 1800, 7200, 43200, 86400), 1):
+            self.drain()
+            self.assertEqual(self.q("SELECT status, tries, extract(epoch FROM not_before - updated_at)"
+                                    " FROM job WHERE aid = 62"), [("pending", attempt, delay)])
+            self.assertEqual(self.q("SELECT aid, reason FROM decision"), [(61, "unavailable")])
+            self.assertEqual(self.emit(), 0)
+            self.make_ready(62)
+        self.video(62, 0.9, 0.9)
         self.drain()
-        reasons = dict(self.q("SELECT aid, reason FROM decision ORDER BY aid"))
-        self.assertEqual(reasons, {61: "unavailable", 62: "fetch_failed"})
-        self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62")[0][0], 2)  # max_tries = 2
-        self.assertEqual(self.emit(), 0)
+        self.assertEqual(self.job_row(62)[:2], ("done", 8))
+        self.assertEqual(self.q("SELECT count(*) FROM snapshot WHERE aid = 62"), [(8,)])
+        self.emit()
+        self.assertEqual(self.messages(), [(62, "include")])
 
     def test_refused_video_fails_once_outside_the_failure_window(self):
         self.videos[64] = api_error("video_view", "api_error", api_code=-403)
@@ -127,6 +137,43 @@ class DatabaseTest(DatabaseCase):
     def make_ready(self, aid):
         self.admin.execute(f"UPDATE {self.schema}.job SET not_before = now() WHERE aid = %s AND status = 'pending'",
                            (aid,))
+
+    def test_transient_wait_preserves_stock_and_yields_to_override(self):
+        self.videos[71] = self.videos[72] = api_error("video_view", "timeout")
+        self.submit("stock:1", [71], mode="stock")
+        self.submit("fetcher:1", [72])
+        for _ in range(6):
+            self.drain()
+            self.make_ready(71)
+            self.make_ready(72)
+        self.drain()
+        self.assertEqual(self.q("SELECT kind, status, tries FROM job ORDER BY aid"),
+                         [("stock", "pending", 7), ("new", "pending", 7)])
+        self.assertEqual(self.q("SELECT stock_judged_at FROM video_state WHERE aid = 71"), [(None,)])
+        self.assertEqual(self.submit("second-source", [72])[1]["coalesced"], 1)
+        self.assertFalse(self.runtime.work_once(self.service, self.log))
+        self.submit("admin:1", [72], override="force_include")
+        self.drain()
+        self.emit()
+        self.assertEqual(self.messages(), [(72, "include")])
+        self.assertEqual(self.job_row(71)[:2], ("pending", 7))
+
+    def test_model_failures_use_the_shared_try_count_and_shorter_schedule(self):
+        self.videos[73] = api_error("video_view", "http_error", 502)
+        self.submit("fetcher:1", [73])
+        self.drain()
+        self.video(73, 0.9, 0.9)
+        self.config.checker = replace(self.config.checker, max_attempts=1)
+        self.runtime.transport = lambda *args: HttpResult(502, b"busy", {})
+        for attempt in (2, 3, 4):
+            self.make_ready(73)
+            self.drain()
+            self.assertEqual(self.q("SELECT tries, extract(epoch FROM not_before - updated_at)"
+                                    " FROM job WHERE aid = 73"), [(attempt, 60 * attempt)])
+        self.make_ready(73)
+        self.drain()
+        self.assertEqual(self.job_row(73)[:2], ("done", 5))
+        self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 73"), [("none", "judge_failed")])
 
     def test_rate_limited_job_waits_then_finishes(self):
         self.video(65, 0.01, 0.01)
@@ -201,11 +248,17 @@ class DatabaseTest(DatabaseCase):
         self.assertEqual(self.messages(), [(67, "include")])
 
     def test_failed_decisions_are_not_reused(self):
-        self.videos[63] = api_error("video_view", "timeout")
+        self.video(63, 0.9, 0.9)
+        self.service.tags[63] = api_error("video_tags", "transport_error", 502)
         self.submit("fetcher-a:1", [63])
+        for _ in range(7):
+            self.drain()
+            self.make_ready(63)
         self.drain()
-        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 63"), [("fetch_failed",)])
-        self.video(63, 0.9, 0.9)  # the video can be fetched now
+        self.assertEqual(self.job_row(63)[:2], ("done", 8))
+        self.assertEqual(self.q("SELECT action, reason FROM decision WHERE aid = 63"), [("none", "fetch_failed")])
+        self.assertEqual(self.emit(), 0)
+        del self.service.tags[63]  # the video can be fetched now
         _, again = self.submit("fetcher-b:1", [63])
         self.assertEqual((again["queued"], again["reused"]), (1, 0))
         self.drain()

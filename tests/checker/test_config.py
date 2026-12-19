@@ -6,6 +6,18 @@ from tests.checker.fixtures import HAVE_PSYCOPG, write_config
 
 
 class ConfigTest(unittest.TestCase):
+    def test_retry_delays_keep_model_and_explicit_worker_settings_linear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load(write_config(tmp))
+            self.assertEqual([cfg.retry_delay(i, fetch=False) for i in range(1, 6)], [60, 120, 180, 240, None])
+            self.assertIsNone(cfg.retry_delay(9, fetch=True))  # a lease may have expired
+            for workers, expected in (({"max_tries": 3}, [60, 120, None]),
+                                      ({"retry_delay_seconds": 2}, [2, 4, 6, 8, None]),
+                                      ({"max_tries": 2, "retry_delay_seconds": 0}, [0, None])):
+                cfg = load(write_config(tmp, workers=workers))
+                for fetch in (True, False):
+                    self.assertEqual([cfg.retry_delay(i, fetch=fetch) for i in range(1, len(expected) + 1)], expected)
+
     def test_load_and_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load(write_config(tmp))

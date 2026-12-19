@@ -18,6 +18,7 @@ from ..util import canonical_json, sha256_bytes
 CONFIG_ENV = "GLEANER_CHECKER_CONFIG"
 DSN_ENV = "GLEANER_CHECKER_DSN"
 FLAGS = ("uses_voicebank", "is_vocal_work")
+FETCH_RETRY_DELAYS = (60, 120, 300, 1800, 2 * 3600, 12 * 3600, 24 * 3600)
 _QUALIFIED = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
 
 
@@ -80,9 +81,16 @@ class Config:
     lease_seconds: int = 300
     max_tries: int = 5
     retry_delay_seconds: float = 60.0
+    linear_fetch_retries: bool = False
     failure_window: int = 500
     max_failure_rate: float = 0.02
     extra: Dict[str, Any] = field(default_factory=dict)
+
+    def retry_delay(self, tries: int, *, fetch: bool) -> Optional[float]:
+        """Seconds after a failed job attempt, or None when it was the last try."""
+        if fetch and not self.linear_fetch_retries:
+            return FETCH_RETRY_DELAYS[tries - 1] if 1 <= tries <= len(FETCH_RETRY_DELAYS) else None
+        return self.retry_delay_seconds * tries if tries < self.max_tries else None
 
 
 def _require(data, key, kind, where):
@@ -228,6 +236,8 @@ def load(path=None) -> Config:
         lease_seconds=int(workers.get("lease_seconds", 300)),
         max_tries=int(workers.get("max_tries", 5)),
         retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
+        # Preserve the linear schedule for deployments that set either option.
+        linear_fetch_retries="max_tries" in workers or "retry_delay_seconds" in workers,
         failure_window=int(guards.get("failure_window", 500)),
         max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
     )
