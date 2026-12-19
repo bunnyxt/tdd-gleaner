@@ -58,7 +58,9 @@ Decision rules:
 | Stock | `untrack` when the `stock` stop rule fires, otherwise `none`. An override blocks it. |
 
 A fetch or judgment failure never produces a content verdict. An unavailable
-video gets `none` (`unavailable`). Transient failures are retried up to
+video gets `none` (`unavailable`). A video whose details the platform refuses
+with code -403 (access restricted) is recorded as `fetch_failed` at once,
+without retries. Transient failures are retried up to
 `max_tries`, then recorded as `fetch_failed` or `judge_failed`. Each job is
 decided with the policy it was queued with, read from the archive, so jobs
 queued before a threshold change finish under the old rule.
@@ -86,7 +88,9 @@ seconds, doubling on each further pause of that endpoint up to 10 minutes.
 Each endpoint keeps its own backoff, reset when a later full window of that
 endpoint is at or under 80%, so healthy details calls do not cut short the
 backoff for blocked tags calls. Rate-limited calls do not count
-toward the failure-rate stop.
+toward the failure-rate stop. Neither do refused videos (code -403): they say
+nothing about the checker's health. `GET /v1/stats` counts them since start in
+`process.refused_fetches`.
 
 ## HTTP API
 

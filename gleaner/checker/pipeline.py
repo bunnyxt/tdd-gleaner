@@ -18,6 +18,9 @@ from .config import FLAGS, CheckerSpec
 # Upstream signals that the platform is limiting requests.
 RATE_LIMIT_HTTP = {412, 429}
 RATE_LIMIT_CODES = {-412, -352}
+# Video details codes by which the platform refuses this one video to us
+# (-403: access restricted). Trying again does not help.
+REFUSED_VIEW_CODES = {-403}
 
 
 # Delay before the next try after the platform rate-limits a job's fetch for the
@@ -50,6 +53,7 @@ class Snapshot:
     transient: bool = False  # a later try may succeed
     rate_limited: Optional[str] = None  # the endpoint the platform rate-limited, if any
     retry_after: Optional[float] = None  # seconds the platform asked to wait, if it said
+    refused: bool = False  # the platform refused this video (see REFUSED_VIEW_CODES)
 
     @property
     def input_sha256(self) -> Optional[str]:
@@ -116,6 +120,9 @@ def fetch_snapshot(service, log: AttemptLog, aid: int, on_call: Callable[[str, b
                                    rate_limited="video_view", retry_after=exc.retry_after))
         if exc.reason == "unavailable":
             return finish(Snapshot(aid, "unavailable", "unavailable", view_code=exc.api_code))
+        if exc.api_code in REFUSED_VIEW_CODES:
+            return finish(Snapshot(aid, "failed", exc.reason, view_code=exc.api_code, error=str(exc),
+                                   refused=True))
         transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", exc.reason, view_code=exc.api_code,
                                error=str(exc), transient=transient))
