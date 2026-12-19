@@ -60,10 +60,30 @@ Decision rules:
 A fetch or judgment failure never produces a content verdict. An unavailable
 video gets `none` (`unavailable`). A video whose details the platform refuses
 with code -403 (access restricted) is recorded as `fetch_failed` at once,
-without retries. Transient failures are retried up to
-`max_tries`, then recorded as `fetch_failed` or `judge_failed`. Each job is
-decided with the policy it was queued with, read from the archive, so jobs
-queued before a threshold change finish under the old rule.
+without retries. Each job uses the archived policy it was queued with, so
+jobs queued before a threshold change finish under the old rule.
+
+### Transient failures
+
+If a details or tags call still has a transient failure (for example HTTP
+502 or a timeout) after the client's own retries, the checker saves the
+snapshot and returns the job to PostgreSQL. By default, new and stock jobs
+wait **1 minute, 2 minutes, 5 minutes, 30 minutes, 2 hours, 12 hours and
+24 hours** after successive failures. Each delay starts at the end of the
+failed attempt. That allows eight attempts with 38 hours 38 minutes of
+scheduled waiting in total. The worker can take another job immediately.
+Restarting preserves the next due time. An override bypasses the wait.
+
+Transient model failures keep their shorter schedule (by default, waits of
+1, 2, 3 and 4 minutes). Both schedules use the same job attempt count.
+If the failure changes between attempts, the latest failure determines
+which schedule applies at that count. For example, a transient model
+failure on the fifth job attempt exhausts the default model schedule,
+even if earlier attempts failed during fetching. Failures still count toward
+the [failure-rate stop](#operating).
+
+When no retries remain, the job ends with `fetch_failed` or `judge_failed`.
+A later submission with a new request key can queue the aid again.
 
 ### Rate limits
 
@@ -217,13 +237,18 @@ the file, check its references to the service settings, questions and credential
     "new": {"name": "include-example", "type": "include", "uses_voicebank": 0.25, "is_vocal_work": 0.25},
     "stock": {"name": "stop-example", "type": "stop", "uses_voicebank": 0.10, "is_vocal_work": 0.05}
   },
-  "workers": {"threads": 16, "lease_seconds": 300, "max_tries": 5, "retry_delay_seconds": 60},
+  "workers": {"threads": 16, "lease_seconds": 300},
   "guards": {"failure_window": 500, "max_failure_rate": 0.02}
 }
 ```
 
 - `GLEANER_CHECKER_DSN` overrides `database.dsn`. Keep the password in a libpq
   password file, not in the configuration.
+- For compatibility, setting either `workers.max_tries` (default 5, including
+  the first attempt) or `workers.retry_delay_seconds` (default 60) keeps
+  linear retries for both fetches and judgments. The delay is the configured
+  number of seconds times the attempt count. Omit both keys to use the
+  [longer fetch schedule](#transient-failures). This does not change rate limits.
 - `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080` or a
   list of such addresses, sends model requests, and only those, through a
   SOCKS5 proxy. Each worker thread keeps one connection open and reuses it, and
