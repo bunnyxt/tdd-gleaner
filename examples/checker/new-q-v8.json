@@ -1,0 +1,11 @@
+{
+  "name": "include-new-jev-1.16.0-q-v8",
+  "type": "include",
+  "is_vocal_work": 0.19,
+  "uses_voicebank": 0.11,
+  "checker": {
+    "name": "jev-1.16.0/q-v8",
+    "model": "jev-1.16.0",
+    "questions": "q-v8.json"
+  }
+}

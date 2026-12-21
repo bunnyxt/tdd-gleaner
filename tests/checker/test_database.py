@@ -511,7 +511,7 @@ class DatabaseTest(DatabaseCase):
         self.submit("k", [93, 94])
         with self.runtime.pool.connection() as conn:
             first, second = store.claim(conn, 60), store.claim(conn, 60)
-            lost = store.Claim(second.job_id, second.aid, str(uuid.uuid4()), second.tries)
+            lost = replace(second, token=str(uuid.uuid4()))
             self.assertEqual(store.release_unfinished(conn, [first, lost], 1000), 1)
             import psycopg
             locker = psycopg.connect(TEST_DSN)  # holds the row lock in an open transaction

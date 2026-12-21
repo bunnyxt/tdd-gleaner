@@ -13,7 +13,7 @@ Install the optional dependencies with `python -m pip install '.[checker]'`.
 | Command | Effect |
 |---|---|
 | `tdd-gl checker start` | Runs the HTTP API, the workers and the emitter in one process. This is the only command that changes anything. |
-| `tdd-gl checker shadow <aid>` | Fetches and judges one video in the foreground and prints the model input, the two probabilities and each policy's verdict. Writes nothing. Use it to inspect a video. |
+| `tdd-gl checker shadow <aid> [--mode new\|stock]` | Fetches and judges one video and prints the input, probabilities and applicable verdicts. Writes nothing. Calls the configured provider. |
 
 `start` accepts `--no-emit` to record decisions without writing messages, and
 `--log-level`. Threads and the listen address come from the configuration.
@@ -276,6 +276,45 @@ the file, check its references to the service settings, questions and credential
   A `stop` policy fires when either probability is below its threshold.
 - Changing a policy's thresholds or the question file registers a new policy
   or checker row. Earlier decisions keep pointing at the versions they used.
+
+### Jev 1.16 and q-v8 for new candidates
+
+The [new-candidate profile](../examples/checker/new-q-v8.json) pairs Jev
+`jev-1.16.0` with the [q-v8 questions](../examples/checker/q-v8.json) for
+[criteria 2.2](criteria.md). It requires both a vocal work score of at least
+0.19 and a voicebank score of at least 0.11. The two questions still use
+the v1 input. The profile is opt-in.
+
+1. Back up the current configuration and question files. Leave the top-level
+   `checker` and `policies.stock` unchanged. They continue to govern stock
+   review. For example, a service using Jev 1.14 with q-v4 for stock keeps
+   those questions and its existing stop thresholds.
+2. Copy `q-v8.json` next to the private configuration. Replace only
+   `policies.new` with the contents of `new-q-v8.json`. Its optional `checker`
+   object specifies the name, model and question file. It inherits the
+   service provider, credentials, proxy, timeout and retry settings.
+3. Pause submissions and stop all old workers before switching. Use a distinct
+   policy name for each release. Workers route by the policy ID saved on the
+   job. The current new policy selects its own checker. Stock and jobs queued
+   under older policy IDs use the top-level checker. An override records a
+   judgment under the new policy but the manual action always wins.
+4. Restart and verify both policy names, model IDs and question hashes in
+   the startup log before resuming submissions. The q-v8 runtime hash is
+   `fda53410ce7abd1767b20d510617be1982cdf6c2ccaa5b755918c9f4605591f1`.
+   Existing decisions keep their history and reuse behavior. There is no
+   automatic recheck.
+
+With two checkers, `shadow` defaults to the new policy. Use `--mode stock`
+to inspect the stock verdict separately. With one checker and no mode,
+`shadow` still shows both verdicts from the same judgment.
+
+For rollback or a subsequent profile change, pause submissions and drain
+the outgoing profile's pending and running jobs, including delayed retries.
+Only the policy is pinned at enqueue time. Removing the profile while those
+jobs remain would pair the default model with their saved thresholds.
+Stop all workers, restore the saved configuration and question files, and
+verify the startup log again. Configuration rollback leaves archived decisions
+and messages intact.
 
 ## Database
 
