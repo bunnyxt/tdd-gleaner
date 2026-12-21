@@ -25,6 +25,15 @@ class HttpError(Exception):
         self.status = status
 
 
+def _content_length(value):
+    """Return a declared body length. A missing header means an empty body."""
+    if value is None or value == "":
+        return 0
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
+        raise HttpError(400, "Content-Length: expected a non-negative integer")
+    return int(value)
+
+
 def _int(query, name, default, low, high):
     try:
         value = int(query.get(name, [default])[0])
@@ -87,7 +96,7 @@ def make_handler(runtime):
                     if match and m == method:
                         body = None
                         if method == "POST":
-                            length = int(self.headers.get("Content-Length") or 0)
+                            length = _content_length(self.headers.get("Content-Length"))
                             if length > MAX_BODY:
                                 raise HttpError(413, "body too large")
                             raw = self.rfile.read(length) if length else b""

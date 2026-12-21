@@ -301,6 +301,97 @@ class DatabaseTest(DatabaseCase):
         _, third = self.submit("fetcher-c:1", [63])
         self.assertEqual(third["reused"], 1)  # a content verdict is reused
 
+    def test_override_blocks_reuses_the_override_decision(self):
+        from gleaner.checker import store
+        from gleaner.checker.pipeline import Judgment, Snapshot
+
+        self.video(101, 0.01, 0.01)
+        self.submit("stock:1", [101], mode="stock")
+        with self.runtime.pool.connection() as conn:
+            held = store.claim(conn, 300)
+        self.submit("admin:1", [101], override="force_include")
+        self.drain()
+        snapshot = Snapshot(101, "ok", "ok", "ok", 0, 0, input_text='{"title":"v101"}')
+        judgment = Judgment("ok", {"uses_voicebank": 0.01, "is_vocal_work": 0.01})
+        with self.runtime.pool.connection() as conn:
+            self.assertEqual(store.complete(conn, self.runtime.ctx, held, snapshot, judgment), "done")
+        self.assertEqual(self.q("SELECT action, reason FROM decision ORDER BY id"),
+                         [("include", "force_include"), ("none", "override_blocks")])
+        _, again = self.submit("fetcher:2", [101])
+        self.assertEqual((again["queued"], again["reused"]), (0, 1))
+        self.assertEqual(self.q(
+            "SELECT d.action, d.reason FROM request_item i JOIN decision d ON d.id = i.decision_id"
+            " JOIN request r ON r.id = i.request_id WHERE r.request_key = 'fetcher:2'"),
+            [("include", "force_include")])
+
+    def test_concurrent_decision_change_is_read_after_the_lock(self):
+        import time
+        import psycopg
+
+        cases = (
+            ("force_include", "include", "override_blocks", "none", "reused", ("include", "force_include")),
+            ("force_exclude", "untrack", "override_blocks", "none", "reused", ("untrack", "force_exclude")),
+            ("policy_include", "include", "fetch_failed", "none", "queued", None),
+            ("policy_include", "include", "unavailable", "none", "queued", None),
+        )
+        for index, (before_reason, before_action, after_reason, after_action, disposition, reused) in enumerate(cases):
+            aid = 300 + index
+            self.admin.execute(f"SET search_path TO {self.schema}")
+            self.admin.execute("INSERT INTO video_state (aid) VALUES (%s)", (aid,))
+            before = self.admin.execute(
+                "INSERT INTO decision (aid, action, reason) VALUES (%s, %s, %s) RETURNING id",
+                (aid, before_action, before_reason)).fetchone()[0]
+            self.admin.execute(
+                "UPDATE video_state SET last_action = %s, last_decision_id = %s, last_change_decision_id = %s"
+                " WHERE aid = %s",
+                (before_action if before_action in ("include", "untrack") else None, before, before, aid))
+            holder = psycopg.connect(TEST_DSN, autocommit=False)
+            self.addCleanup(holder.close)
+            holder.execute(f"SET search_path TO {self.schema}")
+            holder.execute("SELECT aid FROM video_state WHERE aid = %s FOR UPDATE", (aid,))
+            outcome = {}
+
+            def submit_later(aid=aid, key=f"concurrent:{index}"):
+                try:
+                    outcome["result"] = self.submit(key, [aid])
+                except Exception as exc:
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=submit_later)
+            worker.start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                waiting = self.admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE application_name = %s AND wait_event_type = 'Lock'",
+                    (self.schema,)).fetchone()[0]
+                if waiting:
+                    break
+                time.sleep(0.05)
+            else:
+                holder.rollback()
+                worker.join(5)
+                self.fail("submission did not wait for the video lock")
+            after = holder.execute(
+                "INSERT INTO decision (aid, action, reason) VALUES (%s, %s, %s) RETURNING id",
+                (aid, after_action, after_reason)).fetchone()[0]
+            holder.execute("UPDATE video_state SET last_decision_id = %s WHERE aid = %s", (after, aid))
+            holder.commit()
+            worker.join(5)
+            self.assertNotIn("error", outcome)
+            status, result = outcome["result"]
+            self.assertEqual(status, 202)
+            self.assertEqual(result[disposition], 1, after_reason)
+            item = self.q(
+                "SELECT i.disposition, d.action, d.reason FROM request_item i"
+                " JOIN request r ON r.id = i.request_id"
+                " LEFT JOIN decision d ON d.id = i.decision_id WHERE r.request_key = %s",
+                f"concurrent:{index}")
+            if reused is None:
+                self.assertEqual(item, [("queued", None, None)])
+            else:
+                self.assertEqual(item, [("reused", *reused)])
+
     def test_new_and_stock_each_apply_their_policy(self):
         self.video(64, 0.01, 0.02)  # rejected as new, stopped as stock
         _, new = self.submit("fetcher:1", [64])
@@ -541,6 +632,37 @@ class DatabaseTest(DatabaseCase):
             caught.exception.close()
             with urllib.request.urlopen(f"{base}/v1/stats") as resp:
                 self.assertEqual(json.load(resp)["jobs"], {"done": 1})
+            self.assertEqual(self.post_raw(base, body, "-1"), 400)
+            self.assertEqual(self.post_raw(base, body, "nope"), 400)
+            self.assertEqual(self.q("SELECT count(*) FROM request"), [(1,)])
         finally:
             server.shutdown()
             server.server_close()
+
+    def post_raw(self, base, body, length):
+        import socket
+        from urllib.parse import urlsplit
+        host, port = urlsplit(base).hostname, urlsplit(base).port
+        request = (f"POST /v1/requests HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {length}\r\nConnection: close\r\n\r\n").encode() + body
+        with socket.create_connection((host, port), 5) as sock:
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            response = sock.recv(4096)
+        return int(response.split(b" ", 2)[1])
+
+    def test_no_emit_leaves_the_emitter_lock_free(self):
+        from gleaner.checker import store
+
+        self.runtime.guards.emit = False
+        thread = threading.Thread(target=self.runtime.emitter_loop, daemon=True)
+        thread.start()
+        try:
+            import time
+            time.sleep(0.5)
+            other = self.admin.execute("SELECT pg_try_advisory_lock(%s)", (store.EMITTER_LOCK,)).fetchone()[0]
+            self.assertTrue(other)
+            self.admin.execute("SELECT pg_advisory_unlock(%s)", (store.EMITTER_LOCK,))
+        finally:
+            self.runtime.stop.set()
+            thread.join(5)

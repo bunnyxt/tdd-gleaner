@@ -80,10 +80,17 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         items = sorted(req["items"], key=lambda i: i["aid"])
         aids = [i["aid"] for i in items]
         conn.execute("INSERT INTO video_state (aid) SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING", (aids,))
-        states = {r[0]: r[1:] for r in conn.execute(
-            "SELECT v.aid, v.override, v.last_action, v.last_decision_id, v.stock_judged_at, d.reason"
-            " FROM video_state v LEFT JOIN decision d ON d.id = v.last_decision_id"
-            " WHERE v.aid = ANY(%s) ORDER BY v.aid FOR UPDATE OF v", (aids,))}
+        # Lock first, then read the decision reason. A join in the locking query can
+        # keep the reason from the row version seen before the wait, while
+        # last_decision_id comes from the version committed during that wait.
+        locked = conn.execute(
+            "SELECT aid, override, last_action, last_decision_id, stock_judged_at, last_change_decision_id"
+            " FROM video_state WHERE aid = ANY(%s) ORDER BY aid FOR UPDATE", (aids,)).fetchall()
+        decision_ids = [row[3] for row in locked if row[3] is not None]
+        reasons = dict(conn.execute("SELECT id, reason FROM decision WHERE id = ANY(%s)",
+                                    (decision_ids,)).fetchall()) if decision_ids else {}
+        states = {aid: (override, last_action, last_decision, stock_judged, reasons.get(last_decision), last_change)
+                  for aid, override, last_action, last_decision, stock_judged, last_change in locked}
         open_jobs: Dict[int, Dict[str, int]] = {}
         for aid, kind, job_id in conn.execute(
                 "SELECT aid, kind, id FROM job WHERE aid = ANY(%s) AND status <> 'done' ORDER BY aid, id FOR UPDATE",
@@ -94,7 +101,7 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         new_jobs: List[int] = []
         for item in items:
             aid, meta = item["aid"], item["metadata"]
-            st_override, last_action, last_decision, stock_judged, last_reason = states[aid]
+            st_override, last_action, last_decision, stock_judged, last_reason, last_change = states[aid]
             jobs = open_jobs.get(aid, {})
             if override is not None:
                 conn.execute("INSERT INTO override_event (aid, value, request_id) VALUES (%s, %s, %s)",
@@ -117,6 +124,10 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                 plan.append((aid, meta, "coalesced", jobs.get("new") or jobs.get("override"), None))
             elif mode == "stock" and jobs.get("stock"):
                 plan.append((aid, meta, "coalesced", jobs["stock"], None))
+            elif mode == "new" and last_reason == "override_blocks" and last_change is not None:
+                # override_blocks is not a content verdict. Reuse the include or untrack
+                # that the override already recorded, which may be older than this decision.
+                plan.append((aid, meta, "reused", None, last_change))
             elif mode == "new" and last_decision is not None and last_reason not in FAILURE_REASONS:
                 # Reuse content verdicts only; a failed fetch or judgment is tried again.
                 plan.append((aid, meta, "reused", None, last_decision))

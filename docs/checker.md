@@ -46,7 +46,7 @@ How each submitted aid is handled:
 | Situation | Result |
 |---|---|
 | An unfinished job for the same purpose exists | Attached to it (`coalesced`). A new candidate also attaches to an unfinished override job. |
-| `mode=new`, the checker already reached a content verdict for this aid | Reuses the last decision (`reused`). No new judgment. A last decision of `unavailable`, `fetch_failed` or `judge_failed` is not reused: the aid is queued again. |
+| `mode=new`, the checker already reached a content verdict for this aid | Reuses the last decision (`reused`). No new judgment. A last decision of `unavailable`, `fetch_failed` or `judge_failed` is not reused: the aid is queued again. A last decision of `override_blocks` is not a content verdict either: the request reuses the earlier `force_include` or `force_exclude` decision that blocked it. |
 | `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state; an unfinished new-candidate job becomes the override job. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
 | `mode=stock` | Queues a job unless the aid was already judged by a stock review. Stock review runs once per aid. |
 
@@ -148,7 +148,7 @@ in front of it that only lets administrators pass `force_include` or
   `stock-2026-12`, so they can be found together later. It is 1 to 100
   characters of `a-z`, `0-9`, `.`, `_`, `:` and `-`, starting with a letter
   or digit. It is part of the hashed content.
-- The entire JSON request body must fit in 4 MiB (HTTP `413` otherwise).
+- `Content-Length` must be a non-negative integer. A missing header is an empty body. A negative or non-numeric value is HTTP `400`. The entire JSON request body must fit in 4 MiB (HTTP `413` otherwise).
   `items` holds 1 to 1,000 entries. Repeated aids are merged. The first
   entry's metadata is kept, and the full original body is hashed. Metadata is
   stored as is and never reaches the model.
@@ -191,7 +191,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
   in the middle of a batch is safe: no job is lost or decided twice.
 - The emitter holds a PostgreSQL advisory lock on its connection, so only one
   process writes messages. If that connection breaks, it reconnects and takes
-  the lock again.
+  the lock again. A process started with `--no-emit` does not take that lock,
+  so another process can send the queued messages.
 - There is no spending cap in the checker: decisions are reused, so cost
   grows with the number of new videos. `GET /v1/stats` reports model calls
   (every HTTP attempt, retries included) and estimated cost since start
@@ -199,7 +200,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
   counts input tokens at the provider's list price. Set a spending limit or
   alert with the provider.
 - To hold messages back, start with `--no-emit`. Decisions are still recorded
-  and queued, and a later start without the flag sends them in order.
+  and queued. Stop that process, or leave it running and start another process
+  without the flag, to send them in order.
 
 ## Receiving candidates from Fetcher
 
