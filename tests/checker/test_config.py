@@ -40,6 +40,15 @@ class ConfigTest(unittest.TestCase):
                                                          "is_vocal_work": 0.1},
                                                  "stock": {"name": "y", "type": "stop", "uses_voicebank": 0.1,
                                                            "is_vocal_work": 0.1}}))
+            checker = {"name": "jev-1.14.0/test", "model": "jev-1.14.0", "questions": "questions.json"}
+            for bad in ({"max_attempts": 0}, {"max_attempts": True}, {"timeout_seconds": 0},
+                        {"timeout_seconds": -1}, {"timeout_seconds": float("nan")}):
+                with self.assertRaises(ConfigError):
+                    load(write_config(tmp, checker=dict(checker, **bad)))
+            for guards in ({"failure_window": 0}, {"failure_window": -1},
+                           {"max_failure_rate": -0.1}, {"max_failure_rate": 1.5}):
+                with self.assertRaises(ConfigError):
+                    load(write_config(tmp, guards=guards))
 
 
 @unittest.skipUnless(HAVE_PSYCOPG, "install the checker extra")

@@ -13,6 +13,7 @@ from typing import Callable, Dict, List, Optional
 from ..lab.acquire import build_input, input_sha256
 from ..lab.providers import OK, PROVIDERS, RETRYABLE, STOP_PROVIDER, Transport, http_transport
 from ..service import ApiError
+from ..service.base import TRANSIENT_CODES, TRANSIENT_HTTP
 from .config import FLAGS, CheckerSpec
 
 # Upstream signals that the platform is limiting requests.
@@ -78,6 +79,21 @@ def _rate_limited(error: ApiError) -> bool:
     return error.http_status in RATE_LIMIT_HTTP or error.api_code in RATE_LIMIT_CODES
 
 
+def _transient_fetch(error: ApiError) -> bool:
+    """True when the shared client would retry this failure.
+
+    The client already exhausted those retries. Other errors, such as HTTP 404
+    or Bilibili code -400, end the job instead of waiting out the fetch schedule.
+    """
+    if error.reason in ("timeout", "transport_error"):
+        return True
+    if error.reason == "http_error":
+        return error.http_status in TRANSIENT_HTTP
+    if error.reason == "api_error":
+        return error.api_code in TRANSIENT_CODES
+    return False
+
+
 class AttemptLog:
     """Receives the attempt records the shared client reports.
 
@@ -123,9 +139,8 @@ def fetch_snapshot(service, log: AttemptLog, aid: int, on_call: Callable[[str, b
         if exc.api_code in REFUSED_VIEW_CODES:
             return finish(Snapshot(aid, "failed", exc.reason, view_code=exc.api_code, error=str(exc),
                                    refused=True))
-        transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", exc.reason, view_code=exc.api_code,
-                               error=str(exc), transient=transient))
+                               error=str(exc), transient=_transient_fetch(exc)))
     on_call("video_view", False)
     try:
         tags = service.video_tags(aid)
@@ -134,9 +149,8 @@ def fetch_snapshot(service, log: AttemptLog, aid: int, on_call: Callable[[str, b
         if _rate_limited(exc):
             return finish(Snapshot(aid, "failed", "ok", "rate_limited", view_code=0, tags_code=exc.api_code,
                                    error=str(exc), rate_limited="video_tags", retry_after=exc.retry_after))
-        transient = exc.reason in ("timeout", "transport_error", "http_error", "api_error")
         return finish(Snapshot(aid, "failed", "ok", exc.reason, view_code=0, tags_code=exc.api_code,
-                               error=str(exc), transient=transient))
+                               error=str(exc), transient=_transient_fetch(exc)))
     on_call("video_tags", False)
     title, desc = view.get("title"), view.get("desc")
     names = [t.get("tag_name") if isinstance(t, dict) else None for t in tags]

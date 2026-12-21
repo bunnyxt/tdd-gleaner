@@ -19,9 +19,10 @@ Install the optional dependencies with `python -m pip install '.[checker]'`.
 `--log-level`. Threads and the listen address come from the configuration.
 
 The process keeps no business state. Jobs, decisions and the outbox live in
-PostgreSQL, so you can stop and restart it at any time. A job claimed by a
-process that died is picked up again after its lease expires. Model or
-platform calls that were in flight at the crash may be repeated.
+PostgreSQL, so you can stop and restart it at any time. While a worker still
+holds a job, it renews that job's lease. A job claimed by a process that died
+is picked up again after the lease expires. Model or platform calls that were
+in flight at the crash may be repeated.
 
 ## Processing model
 
@@ -67,7 +68,9 @@ jobs queued before a threshold change finish under the old rule.
 
 If a details or tags call still has a transient failure (for example HTTP
 502 or a timeout) after the client's own retries, the checker saves the
-snapshot and returns the job to PostgreSQL. By default, new and stock jobs
+snapshot and returns the job to PostgreSQL. A failure the client does not
+retry, such as HTTP 404 or Bilibili code -400, is recorded as `fetch_failed`
+at once. By default, new and stock jobs
 wait **1 minute, 2 minutes, 5 minutes, 30 minutes, 2 hours, 12 hours and
 24 hours** after successive failures. Each delay starts at the end of the
 failed attempt. That allows eight attempts with 38 hours 38 minutes of
@@ -249,6 +252,9 @@ the file, check its references to the service settings, questions and credential
   linear retries for both fetches and judgments. The delay is the configured
   number of seconds times the attempt count. Omit both keys to use the
   [longer fetch schedule](#transient-failures). This does not change rate limits.
+- `checker.timeout_seconds` must be positive and `checker.max_attempts` at
+  least 1. `guards.failure_window` must be positive, and
+  `guards.max_failure_rate` must be between 0 and 1.
 - `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080` or a
   list of such addresses, sends model requests, and only those, through a
   SOCKS5 proxy. Each worker thread keeps one connection open and reuses it, and

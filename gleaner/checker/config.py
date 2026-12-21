@@ -7,6 +7,7 @@ separate credentials file.
 """
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -200,8 +201,8 @@ def load(path=None) -> Config:
         model=_require(c, "model", str, "checker."),
         questions=questions,
         questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")),
-        timeout=float(c.get("timeout_seconds", 30)),
-        max_attempts=int(c.get("max_attempts", 4)),
+        timeout=_positive_number(c.get("timeout_seconds", 30), "checker.timeout_seconds"),
+        max_attempts=_positive_int(c.get("max_attempts", 4), "checker.max_attempts"),
         model_proxy=_model_proxy(c.get("model_proxy")),
     )
 
@@ -243,4 +244,20 @@ def load(path=None) -> Config:
     )
     if cfg.threads < 1 or cfg.max_tries < 1 or cfg.lease_seconds < 10:
         raise ConfigError("workers: threads and max_tries must be positive, lease_seconds at least 10")
+    if cfg.failure_window < 1:
+        raise ConfigError("guards.failure_window: expected a positive integer")
+    if not math.isfinite(cfg.max_failure_rate) or not 0 <= cfg.max_failure_rate <= 1:
+        raise ConfigError("guards.max_failure_rate: expected a rate in [0, 1]")
     return cfg
+
+
+def _positive_int(value, where) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"{where}: expected a positive integer")
+    return value
+
+
+def _positive_number(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{where}: expected a positive number of seconds")
+    return float(value)

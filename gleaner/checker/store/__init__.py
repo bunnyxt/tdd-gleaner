@@ -15,11 +15,11 @@ Lock order, to avoid deadlocks: ``video_state`` rows (ascending aid), then
 from .context import MAX_ITEMS, Conflict, Context, RequestError, ensure_reference
 from .emit import EMITTER_LOCK, emit_some
 from .intake import normalize_request, submit
-from .queue import Claim, claim, complete, release, release_unfinished
+from .queue import Claim, claim, complete, release, release_unfinished, renew
 from .views import request_view, stats, video_view
 
 __all__ = [
     "EMITTER_LOCK", "MAX_ITEMS", "Claim", "Conflict", "Context", "RequestError",
     "claim", "complete", "emit_some", "ensure_reference", "normalize_request",
-    "release", "release_unfinished", "request_view", "stats", "submit", "video_view",
+    "release", "release_unfinished", "renew", "request_view", "stats", "submit", "video_view",
 ]
