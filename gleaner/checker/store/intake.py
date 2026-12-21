@@ -81,7 +81,8 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         aids = [i["aid"] for i in items]
         conn.execute("INSERT INTO video_state (aid) SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING", (aids,))
         states = {r[0]: r[1:] for r in conn.execute(
-            "SELECT v.aid, v.override, v.last_action, v.last_decision_id, v.stock_judged_at, d.reason"
+            "SELECT v.aid, v.override, v.last_action, v.last_decision_id, v.stock_judged_at, d.reason,"
+            " v.last_change_decision_id"
             " FROM video_state v LEFT JOIN decision d ON d.id = v.last_decision_id"
             " WHERE v.aid = ANY(%s) ORDER BY v.aid FOR UPDATE OF v", (aids,))}
         open_jobs: Dict[int, Dict[str, int]] = {}
@@ -94,7 +95,7 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
         new_jobs: List[int] = []
         for item in items:
             aid, meta = item["aid"], item["metadata"]
-            st_override, last_action, last_decision, stock_judged, last_reason = states[aid]
+            st_override, last_action, last_decision, stock_judged, last_reason, last_change = states[aid]
             jobs = open_jobs.get(aid, {})
             if override is not None:
                 conn.execute("INSERT INTO override_event (aid, value, request_id) VALUES (%s, %s, %s)",
@@ -117,6 +118,10 @@ def submit(conn, ctx: Context, req: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
                 plan.append((aid, meta, "coalesced", jobs.get("new") or jobs.get("override"), None))
             elif mode == "stock" and jobs.get("stock"):
                 plan.append((aid, meta, "coalesced", jobs["stock"], None))
+            elif mode == "new" and last_reason == "override_blocks" and last_change is not None:
+                # override_blocks is not a content verdict. Reuse the include or untrack
+                # that the override already recorded, which may be older than this decision.
+                plan.append((aid, meta, "reused", None, last_change))
             elif mode == "new" and last_decision is not None and last_reason not in FAILURE_REASONS:
                 # Reuse content verdicts only; a failed fetch or judgment is tried again.
                 plan.append((aid, meta, "reused", None, last_decision))
