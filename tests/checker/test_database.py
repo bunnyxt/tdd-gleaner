@@ -290,6 +290,74 @@ class DatabaseTest(DatabaseCase):
             " JOIN request r ON r.id = i.request_id WHERE r.request_key = 'fetcher:2'"),
             [("include", "force_include")])
 
+    def test_concurrent_decision_change_is_read_after_the_lock(self):
+        import time
+        import psycopg
+
+        cases = (
+            ("force_include", "include", "override_blocks", "none", "reused", ("include", "force_include")),
+            ("force_exclude", "untrack", "override_blocks", "none", "reused", ("untrack", "force_exclude")),
+            ("policy_include", "include", "fetch_failed", "none", "queued", None),
+            ("policy_include", "include", "unavailable", "none", "queued", None),
+        )
+        for index, (before_reason, before_action, after_reason, after_action, disposition, reused) in enumerate(cases):
+            aid = 300 + index
+            self.admin.execute(f"SET search_path TO {self.schema}")
+            self.admin.execute("INSERT INTO video_state (aid) VALUES (%s)", (aid,))
+            before = self.admin.execute(
+                "INSERT INTO decision (aid, action, reason) VALUES (%s, %s, %s) RETURNING id",
+                (aid, before_action, before_reason)).fetchone()[0]
+            self.admin.execute(
+                "UPDATE video_state SET last_action = %s, last_decision_id = %s, last_change_decision_id = %s"
+                " WHERE aid = %s",
+                (before_action if before_action in ("include", "untrack") else None, before, before, aid))
+            holder = psycopg.connect(TEST_DSN, autocommit=False)
+            self.addCleanup(holder.close)
+            holder.execute(f"SET search_path TO {self.schema}")
+            holder.execute("SELECT aid FROM video_state WHERE aid = %s FOR UPDATE", (aid,))
+            outcome = {}
+
+            def submit_later(aid=aid, key=f"concurrent:{index}"):
+                try:
+                    outcome["result"] = self.submit(key, [aid])
+                except Exception as exc:
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=submit_later)
+            worker.start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                waiting = self.admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE application_name = %s AND wait_event_type = 'Lock'",
+                    (self.schema,)).fetchone()[0]
+                if waiting:
+                    break
+                time.sleep(0.05)
+            else:
+                holder.rollback()
+                worker.join(5)
+                self.fail("submission did not wait for the video lock")
+            after = holder.execute(
+                "INSERT INTO decision (aid, action, reason) VALUES (%s, %s, %s) RETURNING id",
+                (aid, after_action, after_reason)).fetchone()[0]
+            holder.execute("UPDATE video_state SET last_decision_id = %s WHERE aid = %s", (after, aid))
+            holder.commit()
+            worker.join(5)
+            self.assertNotIn("error", outcome)
+            status, result = outcome["result"]
+            self.assertEqual(status, 202)
+            self.assertEqual(result[disposition], 1, after_reason)
+            item = self.q(
+                "SELECT i.disposition, d.action, d.reason FROM request_item i"
+                " JOIN request r ON r.id = i.request_id"
+                " LEFT JOIN decision d ON d.id = i.decision_id WHERE r.request_key = %s",
+                f"concurrent:{index}")
+            if reused is None:
+                self.assertEqual(item, [("queued", None, None)])
+            else:
+                self.assertEqual(item, [("reused", *reused)])
+
     def test_new_and_stock_each_apply_their_policy(self):
         self.video(64, 0.01, 0.02)  # rejected as new, stopped as stock
         _, new = self.submit("fetcher:1", [64])
