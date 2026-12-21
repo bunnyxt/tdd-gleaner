@@ -45,8 +45,9 @@ class ConfigTest(unittest.TestCase):
                         {"timeout_seconds": -1}, {"timeout_seconds": float("nan")}):
                 with self.assertRaises(ConfigError):
                     load(write_config(tmp, checker=dict(checker, **bad)))
-            for guards in ({"failure_window": 0}, {"failure_window": -1},
-                           {"max_failure_rate": -0.1}, {"max_failure_rate": 1.5}):
+            for guards in ({"failure_window": 0}, {"failure_window": -1}, {"failure_window": True},
+                           {"failure_window": 1.9}, {"max_failure_rate": -0.1}, {"max_failure_rate": 1.5},
+                           {"max_failure_rate": True}):
                 with self.assertRaises(ConfigError):
                     load(write_config(tmp, guards=guards))
 

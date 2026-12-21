@@ -239,15 +239,11 @@ def load(path=None) -> Config:
         retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
         # Preserve the linear schedule for deployments that set either option.
         linear_fetch_retries="max_tries" in workers or "retry_delay_seconds" in workers,
-        failure_window=int(guards.get("failure_window", 500)),
-        max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
+        failure_window=_positive_int(guards.get("failure_window", 500), "guards.failure_window"),
+        max_failure_rate=_rate(guards.get("max_failure_rate", 0.02), "guards.max_failure_rate"),
     )
     if cfg.threads < 1 or cfg.max_tries < 1 or cfg.lease_seconds < 10:
         raise ConfigError("workers: threads and max_tries must be positive, lease_seconds at least 10")
-    if cfg.failure_window < 1:
-        raise ConfigError("guards.failure_window: expected a positive integer")
-    if not math.isfinite(cfg.max_failure_rate) or not 0 <= cfg.max_failure_rate <= 1:
-        raise ConfigError("guards.max_failure_rate: expected a rate in [0, 1]")
     return cfg
 
 
@@ -260,4 +256,10 @@ def _positive_int(value, where) -> int:
 def _positive_number(value, where) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{where}: expected a positive number of seconds")
+    return float(value)
+
+
+def _rate(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ConfigError(f"{where}: expected a rate in [0, 1]")
     return float(value)

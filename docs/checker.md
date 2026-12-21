@@ -254,9 +254,10 @@ the file, check its references to the service settings, questions and credential
   linear retries for both fetches and judgments. The delay is the configured
   number of seconds times the attempt count. Omit both keys to use the
   [longer fetch schedule](#transient-failures). This does not change rate limits.
-- `checker.timeout_seconds` must be positive and `checker.max_attempts` at
-  least 1. `guards.failure_window` must be positive, and
-  `guards.max_failure_rate` must be between 0 and 1.
+- `checker.timeout_seconds` must be a positive number and `checker.max_attempts`
+  a positive integer. `guards.failure_window` must be a positive integer, and
+  `guards.max_failure_rate` a number between 0 and 1. Booleans and fractional
+  window sizes are rejected.
 - `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080` or a
   list of such addresses, sends model requests, and only those, through a
   SOCKS5 proxy. Each worker thread keeps one connection open and reuses it, and

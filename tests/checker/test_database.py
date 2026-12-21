@@ -115,7 +115,7 @@ class DatabaseTest(DatabaseCase):
         original = self.service.video_view
 
         def slow(aid):
-            time.sleep(5)
+            time.sleep(14)  # longer than the 10-second lease
             return original(aid)
 
         self.service.video_view = slow
@@ -124,7 +124,8 @@ class DatabaseTest(DatabaseCase):
         worker = threading.Thread(target=self.runtime.work_once, args=(self.service, self.log))
         worker.start()
         self.wait_for(lambda: self.q("SELECT status FROM job WHERE aid = 70") == [("running",)])
-        time.sleep(11)
+        time.sleep(11)  # past the original lease, while the fetch is still running
+        self.assertEqual(self.q("SELECT status, tries FROM job WHERE aid = 70"), [("running", 1)])
         with self.runtime.pool.connection() as conn:
             self.assertIsNone(store.claim(conn, 10))
         worker.join(10)
