@@ -249,13 +249,17 @@ class Runtime:
                 self.stop.wait(5.0)
 
     def _emit_on_one_connection(self) -> None:
+        if not self.guards.emit:
+            # Holding the lock without sending would stop every other process from emitting.
+            self.stop.wait()
+            return
         with self.pool.connection() as conn:
             while not conn.execute("SELECT pg_try_advisory_lock(%s)", (store.EMITTER_LOCK,)).fetchone()[0]:
                 if self.stop.wait(5.0):
                     return
             try:
                 while not self.stop.is_set():
-                    sent = store.emit_some(conn, self.ctx) if self.guards.emit else 0
+                    sent = store.emit_some(conn, self.ctx)
                     if sent:
                         LOG.info("emitted %d messages", sent)
                     else:
