@@ -203,3 +203,15 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(len(self.history.history(None, 0, 500)), 3)
         self.assertEqual(self.history.previous_schedules(), [])
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM instance").fetchone()["n"], 3)
+
+    def test_missed_slots_are_written_in_batches(self):
+        from unittest.mock import patch
+
+        missed = [("alpha", 100 + index) for index in range(5)]
+        with patch("gleaner.fetcher.scheduling.history.SLOT_BATCH", 2):
+            self.history.replace_upcoming(200, self.instances, "UTC", None, [("later", 400)], missed)
+        rows = self.history.history("alpha", 0, 500)
+        self.assertEqual([row["scheduled_at"] for row in rows], [104, 103, 102, 101, 100])
+        self.assertEqual({row["status"] for row in rows}, {"missing"})
+        planned = {row["instance_id"]: row["last_slot"] for row in self.history.previous_schedules()}
+        self.assertEqual(planned["alpha"], 104)

@@ -9,6 +9,10 @@ from ...util import parse_aid
 from ..database import bind_instances, connect
 
 
+# Keep each schedule write well under the 60-second statement timeout.
+# A long outage can miss millions of slots once the roster is large.
+SLOT_BATCH = 5000
+
 # The CLI uses integer Unix seconds and UUID hex strings, including after restart.
 _RUN_FIELDS = """
     h.instance_id, replace(h.run_id::text, '-', '') AS run_id,
@@ -46,11 +50,7 @@ def _instance_summary(rows: list, next_slot: Optional[int]) -> dict:
                 last_valid_at=valid[-1] if valid else None, max_valid_gap_seconds=max(gaps, default=None))
 
 
-def _write_slots(db, slots, skipped=(), missed=()):
-    """Record a batch, including the restart boundary, without overwriting final outcomes."""
-    rows = [(name, due, "pending", None) for name, due in slots]
-    rows.extend((name, due, "skipped", reason) for name, due, reason in skipped)
-    rows.extend((name, due, "missing", None) for name, due in missed)
+def _write_slot_rows(db, rows):
     if not rows:
         return
     db.execute("""
@@ -68,6 +68,21 @@ def _write_slots(db, slots, skipped=(), missed=()):
         FROM (SELECT name, max(at_time) AS latest FROM plan GROUP BY name) p
         WHERE i.instance_id = p.name AND i.schedule IS NOT NULL
     """, tuple(map(list, zip(*rows))))
+
+
+def _write_slots(db, slots, skipped=(), missed=()):
+    """Record a batch, including the restart boundary, without overwriting final outcomes."""
+    rows = [(name, due, "pending", None) for name, due in slots]
+    rows.extend((name, due, "skipped", reason) for name, due, reason in skipped)
+    for start in range(0, len(rows), SLOT_BATCH):
+        _write_slot_rows(db, rows[start:start + SLOT_BATCH])
+    batch = []
+    for name, due in missed:
+        batch.append((name, due, "missing", None))
+        if len(batch) == SLOT_BATCH:
+            _write_slot_rows(db, batch)
+            batch = []
+    _write_slot_rows(db, batch)
 
 
 def _clear_pending(db, now):

@@ -232,7 +232,8 @@ limit and uses the same per-instance lock.
 
 On restart the scheduler accounts for elapsed slots using the previous
 schedule, then applies the new configuration. It never replays started
-or skipped slots.
+or skipped slots. Missed slots are written in batches, so a long outage
+does not have to fit in one database statement.
 
 ### Upgrading an existing runtime
 
