@@ -17,6 +17,7 @@ class Claim:
     aid: int
     token: str
     tries: int
+    policy_id: int
 
 
 # Claim order: a manual override must not wait behind a bulk stock review, and
@@ -33,8 +34,8 @@ def claim(conn, lease_seconds: int) -> Optional[Claim]:
             " WHERE id = (SELECT id FROM job WHERE (status = 'pending' AND not_before <= now())"
             "             OR (status = 'running' AND lease_until < now())"
             "             ORDER BY " + JOB_PRIORITY + ", id LIMIT 1 FOR UPDATE SKIP LOCKED)"
-            " RETURNING id, aid, tries", (token, lease_seconds)).fetchone()
-    return Claim(row[0], row[1], token, row[2]) if row else None
+            " RETURNING id, aid, tries, policy_id", (token, lease_seconds)).fetchone()
+    return Claim(row[0], row[1], token, row[2], row[3]) if row else None
 
 
 def release(conn, c: Claim, delay_seconds: float, count_try: bool = False) -> None:
@@ -105,7 +106,9 @@ def complete(conn, ctx: Context, c: Claim, snapshot: Snapshot, judgment: Optiona
         job = conn.execute("SELECT kind, override, policy_id, status, claim_token, tries FROM job"
                            " WHERE id = %s FOR UPDATE", (c.job_id,)).fetchone()
         snapshot_id = _insert_snapshot(conn, snapshot)
-        judgment_id = _insert_judgment(conn, snapshot_id, ctx.checker_id, judgment) if judgment else None
+        # A concurrent override may have changed the job since this attempt started.
+        _, checker_id = ctx.checker_for(c.policy_id)
+        judgment_id = _insert_judgment(conn, snapshot_id, checker_id, judgment) if judgment else None
         kind, override, policy_id, status, token, tries = job
         if status != "running" or str(token) != c.token:
             return "lost"  # the lease expired and another worker took the job; keep the archive only

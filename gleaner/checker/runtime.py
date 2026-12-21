@@ -189,7 +189,8 @@ class Runtime:
         if snapshot.status == "ok":
             kwargs = {"transport": self.transport} if self.transport else {}
             try:
-                judgment = judge(self.config.checker, self.api_key, snapshot.input_text,
+                checker, _ = self.ctx.checker_for(claim.policy_id)
+                judgment = judge(checker, self.api_key, snapshot.input_text,
                                  on_call=self.guards.model_call, **kwargs)
             except ProxyUnavailable as exc:
                 # Not the video's fault: put the job back without using a try, and wait.
