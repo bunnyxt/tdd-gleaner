@@ -1,0 +1,8 @@
+template: recent-keyword
+enabled: true
+schedule:
+  interval: 3h
+params:
+  keywords:
+    namine-ritsu: "波音リツ"
+  lookback_hours: [24]

@@ -1,0 +1,9 @@
+template: recent-keyword
+enabled: true
+schedule:
+  interval: 6h
+params:
+  keywords:
+    kasukabe-tsumugi: "春日部つむぎ"
+    shikoku-metan: "四国めたん"
+  lookback_hours: [48]
