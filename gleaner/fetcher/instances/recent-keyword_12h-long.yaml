@@ -1,0 +1,8 @@
+template: recent-keyword
+enabled: true
+schedule:
+  interval: 12h
+params:
+  keywords:
+    ouka-alice: "櫻花アリス"
+  lookback_hours: [72]
