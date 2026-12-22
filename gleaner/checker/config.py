@@ -7,9 +7,10 @@ separate credentials file.
 """
 
 import json
+import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -85,6 +86,7 @@ class Config:
     failure_window: int = 500
     max_failure_rate: float = 0.02
     extra: Dict[str, Any] = field(default_factory=dict)
+    new_checker: Optional[CheckerSpec] = None
 
     def retry_delay(self, tries: int, *, fetch: bool) -> Optional[float]:
         """Seconds after a failed job attempt, or None when it was the last try."""
@@ -200,14 +202,27 @@ def load(path=None) -> Config:
         model=_require(c, "model", str, "checker."),
         questions=questions,
         questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")),
-        timeout=float(c.get("timeout_seconds", 30)),
-        max_attempts=int(c.get("max_attempts", 4)),
+        timeout=_positive_number(c.get("timeout_seconds", 30), "checker.timeout_seconds"),
+        max_attempts=_positive_int(c.get("max_attempts", 4), "checker.max_attempts"),
         model_proxy=_model_proxy(c.get("model_proxy")),
     )
 
     policies_raw = data.get("policies")
     if not isinstance(policies_raw, dict) or set(policies_raw) != {"new", "stock"}:
         raise ConfigError("policies: expected exactly 'new' and 'stock'")
+    # Keep the checker identity separate from the archived threshold rule.
+    # Shared transport settings and credentials stay on the service checker.
+    new_checker = None
+    new = policies_raw["new"]
+    if isinstance(new, dict) and "checker" in new:
+        override = new.pop("checker")
+        if not isinstance(override, dict) or set(override) != {"name", "model", "questions"}:
+            raise ConfigError("policies.new.checker: expected name, model and questions")
+        if not all(isinstance(v, str) and v.strip() for v in override.values()):
+            raise ConfigError("policies.new.checker: expected non-empty strings")
+        questions = load_questions(resolve(override["questions"]))
+        new_checker = replace(spec, name=override["name"], model=override["model"], questions=questions,
+                              questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")))
     policies = {key: _policy(key, value) for key, value in policies_raw.items()}
     if policies["new"].type != "include" or policies["stock"].type != "stop":
         raise ConfigError("policies: 'new' must be an include rule and 'stock' a stop rule")
@@ -231,6 +246,7 @@ def load(path=None) -> Config:
         bilibili=resolve(_require(data, "bilibili", str, "")),
         credentials=resolve(credentials) if credentials else None,
         checker=spec,
+        new_checker=new_checker,
         policies=policies,
         threads=int(workers.get("threads", 16)),
         lease_seconds=int(workers.get("lease_seconds", 300)),
@@ -238,9 +254,27 @@ def load(path=None) -> Config:
         retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
         # Preserve the linear schedule for deployments that set either option.
         linear_fetch_retries="max_tries" in workers or "retry_delay_seconds" in workers,
-        failure_window=int(guards.get("failure_window", 500)),
-        max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
+        failure_window=_positive_int(guards.get("failure_window", 500), "guards.failure_window"),
+        max_failure_rate=_rate(guards.get("max_failure_rate", 0.02), "guards.max_failure_rate"),
     )
     if cfg.threads < 1 or cfg.max_tries < 1 or cfg.lease_seconds < 10:
         raise ConfigError("workers: threads and max_tries must be positive, lease_seconds at least 10")
     return cfg
+
+
+def _positive_int(value, where) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"{where}: expected a positive integer")
+    return value
+
+
+def _positive_number(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{where}: expected a positive number of seconds")
+    return float(value)
+
+
+def _rate(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ConfigError(f"{where}: expected a rate in [0, 1]")
+    return float(value)

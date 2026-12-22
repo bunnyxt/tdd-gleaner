@@ -13,15 +13,16 @@ Install the optional dependencies with `python -m pip install '.[checker]'`.
 | Command | Effect |
 |---|---|
 | `tdd-gl checker start` | Runs the HTTP API, the workers and the emitter in one process. This is the only command that changes anything. |
-| `tdd-gl checker shadow <aid>` | Fetches and judges one video in the foreground and prints the model input, the two probabilities and each policy's verdict. Writes nothing. Use it to inspect a video. |
+| `tdd-gl checker shadow <aid> [--mode new\|stock]` | Fetches and judges one video and prints the input, probabilities and applicable verdicts. Writes nothing. Calls the configured provider. |
 
 `start` accepts `--no-emit` to record decisions without writing messages, and
 `--log-level`. Threads and the listen address come from the configuration.
 
 The process keeps no business state. Jobs, decisions and the outbox live in
-PostgreSQL, so you can stop and restart it at any time. A job claimed by a
-process that died is picked up again after its lease expires. Model or
-platform calls that were in flight at the crash may be repeated.
+PostgreSQL, so you can stop and restart it at any time. While a worker still
+holds a job, it renews that job's lease. A job claimed by a process that died
+is picked up again after the lease expires. Model or platform calls that were
+in flight at the crash may be repeated.
 
 ## Processing model
 
@@ -45,7 +46,7 @@ How each submitted aid is handled:
 | Situation | Result |
 |---|---|
 | An unfinished job for the same purpose exists | Attached to it (`coalesced`). A new candidate also attaches to an unfinished override job. |
-| `mode=new`, the checker already reached a content verdict for this aid | Reuses the last decision (`reused`). No new judgment. A last decision of `unavailable`, `fetch_failed` or `judge_failed` is not reused: the aid is queued again. |
+| `mode=new`, the checker already reached a content verdict for this aid | Reuses the last decision (`reused`). No new judgment. A last decision of `unavailable`, `fetch_failed` or `judge_failed` is not reused: the aid is queued again. A last decision of `override_blocks` is not a content verdict either: the request reuses the earlier `force_include` or `force_exclude` decision that blocked it. |
 | `override=force_include` or `force_exclude` | Records the override and queues an override job, whatever the aid's state; an unfinished new-candidate job becomes the override job. The job still fetches and judges for the record. The verdict always follows the override, even if fetching fails. |
 | `mode=stock` | Queues a job unless the aid was already judged by a stock review. Stock review runs once per aid. |
 
@@ -67,7 +68,9 @@ jobs queued before a threshold change finish under the old rule.
 
 If a details or tags call still has a transient failure (for example HTTP
 502 or a timeout) after the client's own retries, the checker saves the
-snapshot and returns the job to PostgreSQL. By default, new and stock jobs
+snapshot and returns the job to PostgreSQL. A failure the client does not
+retry, such as HTTP 404 or Bilibili code -400, is recorded as `fetch_failed`
+at once. By default, new and stock jobs
 wait **1 minute, 2 minutes, 5 minutes, 30 minutes, 2 hours, 12 hours and
 24 hours** after successive failures. Each delay starts at the end of the
 failed attempt. That allows eight attempts with 38 hours 38 minutes of
@@ -145,7 +148,7 @@ in front of it that only lets administrators pass `force_include` or
   `stock-2026-12`, so they can be found together later. It is 1 to 100
   characters of `a-z`, `0-9`, `.`, `_`, `:` and `-`, starting with a letter
   or digit. It is part of the hashed content.
-- The entire JSON request body must fit in 4 MiB (HTTP `413` otherwise).
+- `Content-Length` must be a non-negative integer. A missing header is an empty body. A negative or non-numeric value is HTTP `400`. The entire JSON request body must fit in 4 MiB (HTTP `413` otherwise).
   `items` holds 1 to 1,000 entries. Repeated aids are merged. The first
   entry's metadata is kept, and the full original body is hashed. Metadata is
   stored as is and never reaches the model.
@@ -188,7 +191,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
   in the middle of a batch is safe: no job is lost or decided twice.
 - The emitter holds a PostgreSQL advisory lock on its connection, so only one
   process writes messages. If that connection breaks, it reconnects and takes
-  the lock again.
+  the lock again. A process started with `--no-emit` does not take that lock,
+  so another process can send the queued messages.
 - There is no spending cap in the checker: decisions are reused, so cost
   grows with the number of new videos. `GET /v1/stats` reports model calls
   (every HTTP attempt, retries included) and estimated cost since start
@@ -196,7 +200,8 @@ Processing is asynchronous. Callers do not need to wait or poll.
   counts input tokens at the provider's list price. Set a spending limit or
   alert with the provider.
 - To hold messages back, start with `--no-emit`. Decisions are still recorded
-  and queued, and a later start without the flag sends them in order.
+  and queued. Stop that process, or leave it running and start another process
+  without the flag, to send them in order.
 
 ## Receiving candidates from Fetcher
 
@@ -249,6 +254,10 @@ the file, check its references to the service settings, questions and credential
   linear retries for both fetches and judgments. The delay is the configured
   number of seconds times the attempt count. Omit both keys to use the
   [longer fetch schedule](#transient-failures). This does not change rate limits.
+- `checker.timeout_seconds` must be a positive number and `checker.max_attempts`
+  a positive integer. `guards.failure_window` must be a positive integer, and
+  `guards.max_failure_rate` a number between 0 and 1. Booleans and fractional
+  window sizes are rejected.
 - `checker.model_proxy` (optional), such as `socks5h://127.0.0.1:1080` or a
   list of such addresses, sends model requests, and only those, through a
   SOCKS5 proxy. Each worker thread keeps one connection open and reuses it, and
@@ -274,6 +283,45 @@ the file, check its references to the service settings, questions and credential
   A `stop` policy fires when either probability is below its threshold.
 - Changing a policy's thresholds or the question file registers a new policy
   or checker row. Earlier decisions keep pointing at the versions they used.
+
+### Jev 1.16 and q-v8 for new candidates
+
+The [new-candidate profile](../examples/checker/new-q-v8.json) pairs Jev
+`jev-1.16.0` with the [q-v8 questions](../examples/checker/q-v8.json) for
+[criteria 2.2](criteria.md). It requires both a vocal work score of at least
+0.19 and a voicebank score of at least 0.11. The two questions still use
+the v1 input. The profile is opt-in.
+
+1. Back up the current configuration and question files. Leave the top-level
+   `checker` and `policies.stock` unchanged. They continue to govern stock
+   review. For example, a service using Jev 1.14 with q-v4 for stock keeps
+   those questions and its existing stop thresholds.
+2. Copy `q-v8.json` next to the private configuration. Replace only
+   `policies.new` with the contents of `new-q-v8.json`. Its optional `checker`
+   object specifies the name, model and question file. It inherits the
+   service provider, credentials, proxy, timeout and retry settings.
+3. Pause submissions and stop all old workers before switching. Use a distinct
+   policy name for each release. Workers route by the policy ID saved on the
+   job. The current new policy selects its own checker. Stock and jobs queued
+   under older policy IDs use the top-level checker. An override records a
+   judgment under the new policy but the manual action always wins.
+4. Restart and verify both policy names, model IDs and question hashes in
+   the startup log before resuming submissions. The q-v8 runtime hash is
+   `fda53410ce7abd1767b20d510617be1982cdf6c2ccaa5b755918c9f4605591f1`.
+   Existing decisions keep their history and reuse behavior. There is no
+   automatic recheck.
+
+With two checkers, `shadow` defaults to the new policy. Use `--mode stock`
+to inspect the stock verdict separately. With one checker and no mode,
+`shadow` still shows both verdicts from the same judgment.
+
+For rollback or a subsequent profile change, pause submissions and drain
+the outgoing profile's pending and running jobs, including delayed retries.
+Only the policy is pinned at enqueue time. Removing the profile while those
+jobs remain would pair the default model with their saved thresholds.
+Stop all workers, restore the saved configuration and question files, and
+verify the startup log again. Configuration rollback leaves archived decisions
+and messages intact.
 
 ## Database
 

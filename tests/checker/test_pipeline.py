@@ -27,6 +27,15 @@ class PipelineTest(unittest.TestCase):
         refused = fetch_snapshot(service, log, 8)
         self.assertEqual((refused.status, refused.view_code, refused.transient, refused.refused),
                          ("failed", -403, False, True))
+        service.videos[9] = api_error("video_view", "http_error", 404)
+        permanent = fetch_snapshot(service, log, 9)
+        self.assertEqual((permanent.status, permanent.transient), ("failed", False))
+        service.videos[10] = api_error("video_view", "http_error", 502)
+        self.assertTrue(fetch_snapshot(service, log, 10).transient)
+        service.videos[11] = api_error("video_view", "api_error", api_code=-400)
+        self.assertFalse(fetch_snapshot(service, log, 11).transient)
+        service.videos[12] = api_error("video_view", "api_error", api_code=-500)
+        self.assertTrue(fetch_snapshot(service, log, 12).transient)
 
     def test_rate_limited_tags_and_reported_calls(self):
         log, calls = AttemptLog(), []

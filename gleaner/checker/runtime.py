@@ -177,11 +177,32 @@ class Runtime:
             return False
         with self.active_lock:
             self.active[claim.token] = claim
+        stop_renew = threading.Event()
+        renewer = threading.Thread(target=self._renew_lease, args=(claim, stop_renew),
+                                   name="checker-lease", daemon=True)
+        renewer.start()
         try:
             return self._process(claim, service, log)
         finally:
+            stop_renew.set()
+            renewer.join(timeout=5)
             with self.active_lock:
                 self.active.pop(claim.token, None)
+
+    def _renew_lease(self, claim, stop: threading.Event) -> None:
+        """Keep the claim while this worker is still fetching or judging.
+
+        Default Bilibili and model timeouts can outlast the default lease. Without
+        renewal another worker would reclaim the job and count another try.
+        """
+        interval = max(1.0, self.config.lease_seconds / 3)
+        while not stop.wait(interval):
+            try:
+                with self.pool.connection() as conn:
+                    if not store.renew(conn, claim, self.config.lease_seconds):
+                        return
+            except Exception:
+                LOG.exception("could not renew job %s lease", claim.job_id)
 
     def _process(self, claim, service, log) -> bool:
         snapshot = fetch_snapshot(service, log, claim.aid, on_call=self.guards.fetch_call)
@@ -189,7 +210,8 @@ class Runtime:
         if snapshot.status == "ok":
             kwargs = {"transport": self.transport} if self.transport else {}
             try:
-                judgment = judge(self.config.checker, self.api_key, snapshot.input_text,
+                checker, _ = self.ctx.checker_for(claim.policy_id)
+                judgment = judge(checker, self.api_key, snapshot.input_text,
                                  on_call=self.guards.model_call, **kwargs)
             except ProxyUnavailable as exc:
                 # Not the video's fault: put the job back without using a try, and wait.
@@ -249,13 +271,17 @@ class Runtime:
                 self.stop.wait(5.0)
 
     def _emit_on_one_connection(self) -> None:
+        if not self.guards.emit:
+            # Holding the lock without sending would stop every other process from emitting.
+            self.stop.wait()
+            return
         with self.pool.connection() as conn:
             while not conn.execute("SELECT pg_try_advisory_lock(%s)", (store.EMITTER_LOCK,)).fetchone()[0]:
                 if self.stop.wait(5.0):
                     return
             try:
                 while not self.stop.is_set():
-                    sent = store.emit_some(conn, self.ctx) if self.guards.emit else 0
+                    sent = store.emit_some(conn, self.ctx)
                     if sent:
                         LOG.info("emitted %d messages", sent)
                     else:

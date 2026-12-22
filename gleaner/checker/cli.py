@@ -37,6 +37,7 @@ def parser(prog):
     start.add_argument("--log-level", default="INFO")
     shadow = commands.add_parser("shadow", help="fetch and judge one video; print the result; change nothing")
     shadow.add_argument("aid")
+    shadow.add_argument("--mode", choices=("new", "stock"), help="choose one policy and its checker")
     return cli
 
 
@@ -47,22 +48,25 @@ def cmd_shadow(args) -> int:
 
     config = load(args.config)
     aid = parse_aid(args.aid)
+    mode = args.mode or ("new" if config.new_checker else None)
+    checker = config.new_checker if mode == "new" and config.new_checker else config.checker
+    policies = {mode: config.policies[mode]} if mode else config.policies
     log = AttemptLog()
     service = BilibiliService(json.loads(config.bilibili.read_text(encoding="utf-8")), on_attempt=log)
     snapshot = fetch_snapshot(service, log, aid)
     if snapshot.rate_limited:
         print(f"error: rate limited ({snapshot.error})", file=sys.stderr)
         return 3
-    out = {"aid": aid, "checker": config.checker.name,
+    out = {"aid": aid, "checker": checker.name,
            "snapshot": {"status": snapshot.status, "attempts": snapshot.attempts, "error": snapshot.error,
                         "input_text": snapshot.input_text}}
     if snapshot.status == "ok":
         kwargs = {}
-        if config.checker.model_proxy:
+        if checker.model_proxy:
             from .proxy import socks_transport
-            kwargs["transport"] = socks_transport(config.checker.model_proxy)
+            kwargs["transport"] = socks_transport(checker.model_proxy)
         try:
-            j = judge(config.checker, api_key(config), snapshot.input_text, **kwargs)
+            j = judge(checker, api_key(config), snapshot.input_text, **kwargs)
         except ProviderStop as exc:
             print(f"error: the model provider refused ({exc})", file=sys.stderr)
             return 4
@@ -75,7 +79,7 @@ def cmd_shadow(args) -> int:
             out["verdicts"] = {key: {"policy": p.name, "rule": p.rule,
                                      "result": ("include" if p.verdict(j.probabilities) else "reject")
                                      if p.type == "include" else ("untrack" if p.verdict(j.probabilities) else "keep")}
-                               for key, p in config.policies.items()}
+                               for key, p in policies.items()}
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
@@ -97,8 +101,13 @@ def cmd_start(args) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    logger = logging.getLogger("gleaner.checker")
+    for mode, policy in config.policies.items():
+        spec, checker_id = runtime.ctx.checker_for(runtime.ctx.policy_ids[policy.name])
+        logger.info("%s policy=%s checker_id=%s model=%s questions_sha256=%s",
+                    mode, policy.name, checker_id, spec.model, spec.questions_sha256)
     runtime.start()
-    logging.getLogger("gleaner.checker").info(
+    logger.info(
         "listening on %s:%d with %d workers, emit=%s", *server.server_address[:2], runtime.threads, not args.no_emit)
     try:
         server.serve_forever()
