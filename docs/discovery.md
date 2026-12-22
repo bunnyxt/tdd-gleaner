@@ -494,14 +494,17 @@ tdd-gl fetcher run recent-uploader_10001 --start 1700000000 --end 1700003600 --p
 
 ## Ranking issues
 
-Register a single file such as `evocalrank_example.yaml`. Enable
-`discover_latest` for ongoing discovery. The default run budget is 240
-seconds. Publication bounds for individual videos do not apply to rankings.
+The bundled [weekly ranking instance](../gleaner/fetcher/instances/evocalrank_weekly.yaml)
+runs at the top of every hour. Edit this file to change the schedule or
+add backfill issues. Keep its filename stable to preserve export history.
+The default run budget is 240 seconds. Publication bounds for individual
+videos do not apply to rankings.
 
 ```yaml
 template: evocalrank
 enabled: true
-schedule: "0 * * * *"
+schedule:
+  cron: "0 * * * *"
 params:
   discover_latest: true
 ```

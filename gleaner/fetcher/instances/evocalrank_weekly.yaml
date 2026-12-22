@@ -1,5 +1,5 @@
 template: evocalrank
-enabled: false
+enabled: true
 schedule:
   cron: "0 * * * *"
 params:
