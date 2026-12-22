@@ -97,6 +97,41 @@ class DatabaseTest(DatabaseCase):
             self.admin.execute(f"DROP OWNED BY {role}")
             self.admin.execute(f"DROP ROLE {role}")
 
+    def test_permanent_fetch_errors_fail_once(self):
+        self.videos[64] = api_error("video_view", "http_error", 404)
+        self.videos[69] = api_error("video_view", "api_error", api_code=-400)
+        self.submit("k", [64, 69])
+        self.drain()
+        self.assertEqual(self.q("SELECT aid, status, tries FROM job ORDER BY aid"),
+                         [(64, "done", 1), (69, "done", 1)])
+        self.assertEqual(self.q("SELECT aid, reason FROM decision ORDER BY aid"),
+                         [(64, "fetch_failed"), (69, "fetch_failed")])
+
+    def test_a_slow_job_keeps_its_lease(self):
+        import time
+        from gleaner.checker import store
+
+        self.video(70, 0.9, 0.9)
+        original = self.service.video_view
+
+        def slow(aid):
+            time.sleep(14)  # longer than the 10-second lease
+            return original(aid)
+
+        self.service.video_view = slow
+        self.config.lease_seconds = 10
+        self.submit("k", [70])
+        worker = threading.Thread(target=self.runtime.work_once, args=(self.service, self.log))
+        worker.start()
+        self.wait_for(lambda: self.q("SELECT status FROM job WHERE aid = 70") == [("running",)])
+        time.sleep(11)  # past the original lease, while the fetch is still running
+        self.assertEqual(self.q("SELECT status, tries FROM job WHERE aid = 70"), [("running", 1)])
+        with self.runtime.pool.connection() as conn:
+            self.assertIsNone(store.claim(conn, 10))
+        worker.join(10)
+        self.assertEqual(self.job_row(70)[:2], ("done", 1))
+        self.assertEqual(self.q("SELECT reason FROM decision WHERE aid = 70"), [("policy_include",)])
+
     def test_unavailable_and_transient_fetch_recovery(self):
         self.videos[61] = api_error("video_view", "unavailable", api_code=-404)
         self.videos[62] = api_error("video_view", "http_error", 502)

@@ -38,6 +38,16 @@ def claim(conn, lease_seconds: int) -> Optional[Claim]:
     return Claim(row[0], row[1], token, row[2], row[3]) if row else None
 
 
+def renew(conn, c: Claim, lease_seconds: int) -> bool:
+    """Extend a live claim. Returns False when this worker no longer holds the job."""
+    with conn.transaction():
+        row = conn.execute(
+            "UPDATE job SET lease_until = now() + make_interval(secs => %s), updated_at = now()"
+            " WHERE id = %s AND claim_token = %s AND status = 'running' RETURNING id",
+            (lease_seconds, c.job_id, c.token)).fetchone()
+    return row is not None
+
+
 def release(conn, c: Claim, delay_seconds: float, count_try: bool = False) -> None:
     """Put a claimed job back, for example while the model proxy is down."""
     with conn.transaction():

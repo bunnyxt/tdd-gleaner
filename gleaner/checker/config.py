@@ -7,6 +7,7 @@ separate credentials file.
 """
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field, replace
@@ -201,8 +202,8 @@ def load(path=None) -> Config:
         model=_require(c, "model", str, "checker."),
         questions=questions,
         questions_sha256=sha256_bytes(canonical_json(questions).encode("utf-8")),
-        timeout=float(c.get("timeout_seconds", 30)),
-        max_attempts=int(c.get("max_attempts", 4)),
+        timeout=_positive_number(c.get("timeout_seconds", 30), "checker.timeout_seconds"),
+        max_attempts=_positive_int(c.get("max_attempts", 4), "checker.max_attempts"),
         model_proxy=_model_proxy(c.get("model_proxy")),
     )
 
@@ -253,9 +254,27 @@ def load(path=None) -> Config:
         retry_delay_seconds=float(workers.get("retry_delay_seconds", 60)),
         # Preserve the linear schedule for deployments that set either option.
         linear_fetch_retries="max_tries" in workers or "retry_delay_seconds" in workers,
-        failure_window=int(guards.get("failure_window", 500)),
-        max_failure_rate=float(guards.get("max_failure_rate", 0.02)),
+        failure_window=_positive_int(guards.get("failure_window", 500), "guards.failure_window"),
+        max_failure_rate=_rate(guards.get("max_failure_rate", 0.02), "guards.max_failure_rate"),
     )
     if cfg.threads < 1 or cfg.max_tries < 1 or cfg.lease_seconds < 10:
         raise ConfigError("workers: threads and max_tries must be positive, lease_seconds at least 10")
     return cfg
+
+
+def _positive_int(value, where) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"{where}: expected a positive integer")
+    return value
+
+
+def _positive_number(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{where}: expected a positive number of seconds")
+    return float(value)
+
+
+def _rate(value, where) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ConfigError(f"{where}: expected a rate in [0, 1]")
+    return float(value)
