@@ -207,9 +207,21 @@ class HistoryTest(unittest.TestCase):
     def test_missed_slots_are_written_in_batches(self):
         from unittest.mock import patch
 
+        import gleaner.fetcher.scheduling.history as history_mod
+
         missed = [("alpha", 100 + index) for index in range(5)]
-        with patch("gleaner.fetcher.scheduling.history.SLOT_BATCH", 2):
+        sizes = []
+        real_write = history_mod._write_slot_rows
+
+        def record(db, rows):
+            sizes.append(len(rows))
+            return real_write(db, rows)
+
+        with patch.object(history_mod, "SLOT_BATCH", 2), \
+                patch.object(history_mod, "_write_slot_rows", side_effect=record):
             self.history.replace_upcoming(200, self.instances, "UTC", None, [("later", 400)], missed)
+        # One pending slot, then five missed slots as 2 + 2 + 1 under SLOT_BATCH=2.
+        self.assertEqual(sizes, [1, 2, 2, 1])
         rows = self.history.history("alpha", 0, 500)
         self.assertEqual([row["scheduled_at"] for row in rows], [104, 103, 102, 101, 100])
         self.assertEqual({row["status"] for row in rows}, {"missing"})
