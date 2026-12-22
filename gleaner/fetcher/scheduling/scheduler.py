@@ -80,7 +80,7 @@ class Scheduler:
         self.interrupted = self.history.unfinished()
         self.reconcile()
         slots = [(name, due) for due, name in self.upcoming]
-        self.history.replace_upcoming(now, self.instances, zone, self.end, slots, list(missed_slots(self.history, now)))
+        self.history.replace_upcoming(now, self.instances, zone, self.end, slots, missed_slots(self.history, now))
         if not self.instances and not (self.checker_url and (self.interrupted or has_pending())):
             raise ValueError("no enabled instances")
 

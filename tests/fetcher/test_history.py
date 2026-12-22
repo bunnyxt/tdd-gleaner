@@ -203,3 +203,27 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(len(self.history.history(None, 0, 500)), 3)
         self.assertEqual(self.history.previous_schedules(), [])
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM instance").fetchone()["n"], 3)
+
+    def test_missed_slots_are_written_in_batches(self):
+        from unittest.mock import patch
+
+        import gleaner.fetcher.scheduling.history as history_mod
+
+        missed = [("alpha", 100 + index) for index in range(5)]
+        sizes = []
+        real_write = history_mod._write_slot_rows
+
+        def record(db, rows):
+            sizes.append(len(rows))
+            return real_write(db, rows)
+
+        with patch.object(history_mod, "SLOT_BATCH", 2), \
+                patch.object(history_mod, "_write_slot_rows", side_effect=record):
+            self.history.replace_upcoming(200, self.instances, "UTC", None, [("later", 400)], missed)
+        # One pending slot, then five missed slots as 2 + 2 + 1 under SLOT_BATCH=2.
+        self.assertEqual(sizes, [1, 2, 2, 1])
+        rows = self.history.history("alpha", 0, 500)
+        self.assertEqual([row["scheduled_at"] for row in rows], [104, 103, 102, 101, 100])
+        self.assertEqual({row["status"] for row in rows}, {"missing"})
+        planned = {row["instance_id"]: row["last_slot"] for row in self.history.previous_schedules()}
+        self.assertEqual(planned["alpha"], 104)
