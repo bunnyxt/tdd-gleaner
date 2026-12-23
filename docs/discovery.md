@@ -115,8 +115,12 @@ zero-padded YAML IDs. Scheduled children check the list even when reusing
 cached definitions. This applies to uploader polling and uploader backfills.
 It leaves tracked videos, keyword searches and ranking feeds unchanged.
 
-To rebuild the standard uploader groups offline, supply a CSV of assigned
-intervals. For example:
+Use the list for exceptions that would otherwise qualify. If an uploader
+loses eligibility, remove its YAML entry and omit it from the next roster.
+It can then return when it qualifies again.
+
+To rebuild the standard uploader groups offline, supply a CSV of currently
+eligible uploaders and their assigned intervals.
 
 ```csv
 mid,interval
@@ -143,8 +147,9 @@ present they must agree. Use uploader-only inputs.
   files, including obsolete groups that disappear. Preserve the disabled
   examples and other templates. Run `python -m gleaner fetcher validate`
   after updating the source registry.
-- `filter-uploaders` accepts repeated MIDs for separate windows. Use the
-  effective rows when preparing a backfill or retry. Neither command
+- `filter-uploaders` accepts repeated MIDs for separate windows. It applies the
+  exclusion list only. Intersect old windows with the current eligible roster
+  before preparing a backfill or retry. Neither command
   issues requests, modifies the installed registry or starts a schedule.
 
 ### Review the schedule in a pull request
