@@ -29,7 +29,9 @@ or commands. Existing data directories and environment variables still work.
 
 For discovery, install the optional dependencies
 with `python -m pip install '.[fetcher]'`. The package includes the
-[instance YAML](gleaner/fetcher/instances). Keep operator settings in
+[instance YAML](gleaner/fetcher/instances) and the [MID exclusion list](docs/discovery.md#uploader-exclusions).
+Use `tdd-gl fetcher build-uploaders` to generate uploader files and `tdd-gl fetcher filter-uploaders`
+to filter a backfill plan offline. Keep operator settings in
 [`runtime/config/`](docs/discovery.md#runtime-layout). Initialize a dedicated
 [PostgreSQL schema](docs/discovery.md#postgresql-setup) and set
 `GLEANER_FETCHER_DSN` and `GLEANER_FETCHER_ROOT`. Existing SQLite runtimes

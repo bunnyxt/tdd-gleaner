@@ -31,6 +31,7 @@ class SchedulerTest(unittest.TestCase):
         self.root = Path(directory.name) / "runtime"
         self.folder = Path(directory.name) / "bundle"
         self.folder.mkdir()
+        (self.folder / "excluded_mids.txt").touch()
         self.mock("gleaner.fetcher.config.BUNDLED", new=self.folder)
         self.configure()
         self.now = BASE

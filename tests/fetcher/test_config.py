@@ -87,6 +87,7 @@ class RegistryTest(unittest.TestCase):
         self.root = Path(directory.name) / "runtime"
         self.folder = Path(directory.name) / "bundle"
         self.folder.mkdir()
+        (self.folder / "excluded_mids.txt").touch()
         registry = patch("gleaner.fetcher.config.BUNDLED", self.folder)
         registry.start()
         self.addCleanup(registry.stop)

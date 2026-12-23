@@ -25,7 +25,8 @@ In [`gleaner/fetcher/`](../gleaner/fetcher), `cli.py` handles commands and
 
 | Path | Responsibility |
 | --- | --- |
-| `instances/` | YAML files declaring one or more instances each. |
+| `instances/` | Instance YAML and the uploader exclusion list. |
+| `uploader_registry.py` | Filter uploader plans and generate uploader YAML offline. |
 | `templates/` | Source-specific discovery, listing checks, local deduplication and Checker submissions. |
 | `execution/` | Execute an instance, attach provenance and commit results. |
 | `scheduling/` | Plan and preview slots, supervise children and index runs. |
@@ -99,6 +100,52 @@ Use the following command to check source definitions from the repository root.
 ```sh
 python -m gleaner fetcher validate
 ```
+
+### Uploader exclusions
+
+[excluded_mids.txt](../gleaner/fetcher/instances/excluded_mids.txt) contains
+one positive decimal MID per line. Use canonical digits only, without a
+header, leading zeros, duplicates, comments or blank lines. Keep the file
+empty if there are no exclusions. To exclude an uploader, add its MID and
+remove it from all uploader YAML files in the same change. To restore
+polling, remove the MID and register it again.
+
+The registry check rejects any overlap, including disabled definitions and
+zero-padded YAML IDs. Scheduled children check the list even when reusing
+cached definitions. This applies to uploader polling and uploader backfills.
+It leaves tracked videos, keyword searches and ranking feeds unchanged.
+
+To rebuild the standard uploader groups offline, supply a CSV of assigned
+intervals. For example:
+
+```csv
+mid,interval
+101,1h
+202,1d
+303,7d
+404,30d
+```
+
+```sh
+python -m gleaner fetcher build-uploaders roster.csv proposed
+python -m gleaner fetcher filter-uploaders windows.csv filtered
+```
+
+Both commands read the packaged list and write `effective.csv` and
+`excluded.csv` in a new directory. They preserve all input columns.
+Keep those CSVs outside version control. A row can use a canonical
+`instance_id` such as `recent-uploader_101` in place of `mid`. If both are
+present they must agree. Use uploader-only inputs.
+
+- `build-uploaders` requires one row per MID and a supported interval.
+  It groups the remaining MIDs into deterministic YAML files under
+  `proposed/instances/`. Review the complete set of enabled uploader
+  files, including obsolete groups that disappear. Preserve the disabled
+  examples and other templates. Run `python -m gleaner fetcher validate`
+  after updating the source registry.
+- `filter-uploaders` accepts repeated MIDs for separate windows. Use the
+  effective rows when preparing a backfill or retry. Neither command
+  issues requests, modifies the installed registry or starts a schedule.
 
 ### Review the schedule in a pull request
 

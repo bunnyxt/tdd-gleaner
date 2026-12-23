@@ -12,6 +12,7 @@ from .templates.evocalrank import Evocalrank
 from .templates.listings import parse_mid
 from .templates.recent_keyword import RecentKeyword
 from .templates.recent_uploader import RecentUploader
+from .uploader_registry import EXCLUSIONS, excluded_mids
 
 TEMPLATES = {"recent-keyword": RecentKeyword, "recent-uploader": RecentUploader, "evocalrank": Evocalrank}
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -134,6 +135,8 @@ def _read(path):
 
 
 def load_registry(folder: Path, *, allow_empty=False) -> dict:
+    # A schedule preview may also read historical registries predating the list.
+    excluded = excluded_mids(folder) if folder == BUNDLED or (folder / EXCLUSIONS).exists() else set()
     result, keywords = {}, {}
     ranking = None
     for path in sorted(folder.iterdir()):
@@ -142,6 +145,8 @@ def load_registry(folder: Path, *, allow_empty=False) -> dict:
         try:
             for instance in _definition(path, _read(path)):
                 key = instance.instance_id
+                if instance.template == "recent-uploader" and instance.params["mid"] in excluded:
+                    raise ValueError(f"{key} conflicts with {EXCLUSIONS}")
                 if key in result:
                     raise ValueError(f"duplicate instance ID {key} in {result[key].config_file} and {path.name}")
                 result[key] = instance
@@ -176,6 +181,9 @@ def scheduled_instance(name, config_file, snapshot):
     """Use one validated expansion when the file is unchanged, reloading edits."""
     if Path(config_file).name != config_file:
         raise ValueError("invalid definition file")
+    # The cached YAML digest does not cover changes to the exclusion list.
+    if name.startswith("recent-uploader_") and name.removeprefix("recent-uploader_") in excluded_mids(BUNDLED):
+        raise ValueError(f"{name} conflicts with {EXCLUSIONS}")
     path = BUNDLED / config_file
     data = _read(path)
     if snapshot:
