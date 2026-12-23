@@ -26,7 +26,8 @@ tdd-gleaner 是[天钿 Daily](https://tdd.bunnyxt.com)（TDD）的视频发现�
 升级已有脚本时，在原有实验选项或命令前加上 `lab`。已有数据目录和环境变量继续有效。
 
 候选发现需要用 `python -m pip install '.[fetcher]'` 安装可选依赖。
-[实例 YAML](gleaner/fetcher/instances) 随包安装。人工维护的配置放在 [`runtime/config/`](docs/discovery.md#runtime-layout)。
+[实例 YAML](gleaner/fetcher/instances) 和 [MID 排除名单](docs/discovery.md#uploader-exclusions) 随包安装。
+用 `tdd-gl fetcher build-uploaders` 离线生成 UP 主配置，用 `tdd-gl fetcher filter-uploaders` 过滤补收计划。人工维护的配置放在 [`runtime/config/`](docs/discovery.md#runtime-layout)。
 先初始化[独立的 PostgreSQL schema](docs/discovery.md#postgresql-setup)，设置
 `GLEANER_FETCHER_DSN` 和 `GLEANER_FETCHER_ROOT`。旧 SQLite 运行目录需[单独处理](docs/discovery.md#upgrading-an-existing-runtime)。
 确认启用的实例后，用 `tdd-gl fetcher start` 在前台运行调度器。参阅[调度指南](docs/discovery.md#foreground-scheduler)，

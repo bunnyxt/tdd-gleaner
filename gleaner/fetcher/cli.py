@@ -1,6 +1,7 @@
 """Command line for registered instances and schedule history."""
 
 import argparse
+import csv
 import json
 import os
 import re
@@ -8,14 +9,19 @@ import signal
 import sys
 import time
 from dataclasses import asdict, replace
+from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
 from ..util import private_directory
-from .config import instances, scheduled_instance
+from .config import BUNDLED, instances, scheduled_instance
 from .execution.runner import run_instance
 from .scheduling.history import History
 from .scheduling.schedule import DEFAULT_ZONE, planned_interval, ticks
 from .scheduling.scheduler import KILL_GRACE, start
+from .uploader_registry import generate
+
+
+OFFLINE = ("list", "validate", "build-uploaders", "filter-uploaders")
 
 
 def interval(value):
@@ -28,11 +34,16 @@ def interval(value):
 def parser(prog):
     cli = argparse.ArgumentParser(prog=f"{prog} fetcher")
     cli.add_argument("--root", default=os.environ.get("GLEANER_FETCHER_ROOT"),
-                     help="runtime for locks and logs (or GLEANER_FETCHER_ROOT), optional for list and validate")
+                     help="runtime for locks and logs (or GLEANER_FETCHER_ROOT), optional for offline commands")
     commands = cli.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="list registered instances and upcoming slots")
     validate = commands.add_parser("validate", help="check the registry and template parameters")
     validate.add_argument("id", nargs="?", metavar="instance_id")
+    for verb, help_text in (("build-uploaders", "build uploader YAML from a tiered CSV"),
+                            ("filter-uploaders", "filter an uploader plan without scheduling it")):
+        command = commands.add_parser(verb, help=help_text)
+        command.add_argument("source", type=Path, help="uploader CSV")
+        command.add_argument("output", type=Path, help="new output directory")
     run = commands.add_parser("run", help="run one instance once")
     run.add_argument("id", metavar="instance_id")
     run.add_argument("--start", type=int, help="inclusive publication time in Unix seconds (requires --end)")
@@ -75,6 +86,8 @@ def manual_window(args, template):
 
 def execute(root, args):
     command = args.command
+    if command in ("build-uploaders", "filter-uploaders"):
+        return generate(args.source, args.output, BUNDLED, build=command == "build-uploaders")
     if command in ("list", "validate"):
         registered = instances(getattr(args, "id", None))
         now = int(time.time())
@@ -139,7 +152,7 @@ def main(argv=None, *, prog="tdd-gl"):
     supervised = args.command == "run" and args.run_id and args.deadline
     try:
         root = None
-        if args.command not in ("list", "validate"):
+        if args.command not in OFFLINE:
             if not args.root:
                 raise ValueError("set GLEANER_FETCHER_ROOT or pass --root before the subcommand")
             root = private_directory(args.root)
@@ -165,7 +178,7 @@ def main(argv=None, *, prog="tdd-gl"):
             raise
         print("Install tdd-gleaner[fetcher] to use discovery.", file=sys.stderr)
         return 2
-    except (ValueError, OSError, ZoneInfoNotFoundError) as exc:
+    except (ValueError, OSError, csv.Error, ZoneInfoNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:

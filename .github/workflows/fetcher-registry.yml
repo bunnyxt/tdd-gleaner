@@ -24,8 +24,20 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install '.[fetcher]'
-      - name: Validate all bundled definitions
+      - name: Validate all bundled definitions and uploader exclusions
         run: python -m gleaner fetcher validate > /dev/null
+      - name: Check that the installed package includes the same exclusion list
+        run: |
+          python -I - <<'PYTHON'
+          from pathlib import Path
+          from gleaner.fetcher.config import BUNDLED
+          from gleaner.fetcher.uploader_registry import EXCLUSIONS
+
+          if (BUNDLED / EXCLUSIONS).read_bytes() != (Path("gleaner/fetcher/instances") / EXCLUSIONS).read_bytes():
+              raise SystemExit("Installed uploader exclusions differ from source")
+          PYTHON
+      - name: Test uploader exclusion and regeneration rules
+        run: python -m unittest tests.fetcher.test_uploader_registry
       - name: Read base definitions
         if: github.event_name == 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

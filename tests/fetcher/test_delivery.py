@@ -47,6 +47,7 @@ class DeliveryTest(unittest.TestCase):
     def test_registered_runs_apply_cadence_and_keep_dedup_across_invocations(self):
         folder = self.root / "bundle"
         folder.mkdir()
+        (folder / "excluded_mids.txt").touch()
         (folder / "recent-keyword_group.yaml").write_text(json.dumps(
             dict(template="recent-keyword", schedule="*/10 * * * *",
                  params=dict(keywords={"example": "Example", "other": "Other"}, lookback_hours=[24, 1]))))
