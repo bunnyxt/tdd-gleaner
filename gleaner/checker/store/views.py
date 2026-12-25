@@ -51,6 +51,32 @@ def video_view(conn, aid: int) -> Dict[str, Any]:
     }
 
 
+def status(conn) -> Dict[str, Any]:
+    """Read open work and cluster headroom without scanning completed jobs.
+
+    Count other roles even when PostgreSQL hides their backend type. Hidden
+    database workers may make this estimate conservative. The probe itself
+    is already using a slot.
+    """
+    pending, running, ready, waiting, queue, capacity, used = conn.execute("""
+        SELECT count(*) FILTER (WHERE status = 'pending'),
+               count(*) FILTER (WHERE status = 'running'),
+               count(*) FILTER (WHERE status = 'pending' AND not_before <= now()),
+               count(*) FILTER (WHERE status = 'pending' AND rate_limits > 0),
+               (SELECT count(*) FROM emission_queue),
+               current_setting('max_connections')::int
+                 - current_setting('superuser_reserved_connections')::int
+                 - coalesce(current_setting('reserved_connections', true)::int, 0),
+               (SELECT count(*) FROM pg_stat_activity
+                WHERE backend_type = 'client backend' OR (backend_type IS NULL AND datid IS NOT NULL))
+        FROM job WHERE status <> 'done'
+    """).fetchone()
+    return {"jobs": {"pending": pending, "running": running}, "jobs_ready": ready,
+            "rate_limited_jobs": {"waiting": waiting}, "emission_queue": queue,
+            "database": {"ordinary_capacity": capacity, "clients": used,
+                         "ordinary_free": max(0, capacity - used)}}
+
+
 def stats(conn) -> Dict[str, Any]:
     jobs = dict(conn.execute("SELECT status, count(*) FROM job GROUP BY status").fetchall())
     ready = conn.execute("SELECT count(*) FROM job WHERE status = 'pending' AND not_before <= now()").fetchone()[0]

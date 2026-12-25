@@ -168,7 +168,24 @@ Processing is asynchronous. Callers do not need to wait or poll.
   aid's disposition and decision.
 - `GET /v1/videos/{aid}`: current state, override events, requests,
   snapshots, judgments, decisions and when each was sent, for one video.
-- `GET /v1/stats`, `GET /v1/health`.
+- `GET /v1/health` checks database connectivity with `SELECT 1`. A healthy
+  connection alone says nothing about worker pauses or delivery.
+- `GET /v1/status` is the live admission check. It returns `process` (including
+  guard state), open `jobs.pending` and `jobs.running`, `jobs_ready`,
+  `emission_queue` and `rate_limited_jobs.waiting`. It reads open jobs and
+  the outbox, skipping historical costs and completed jobs.
+  `database.ordinary_capacity` excludes reserved slots. `database.clients`
+  includes the probe and may include database workers hidden from the role.
+  Treat `database.ordinary_free` as a snapshot estimate, never a reservation.
+  `pool` contains psycopg pool statistics including `pool_size`, `pool_available`,
+  `requests_waiting` and cumulative request, wait and usage counters when present.
+- `GET /v1/stats` includes full historical counts and costs. It can scan the
+  archive. Concurrent callers share one scan. Use it for occasional reports.
+  All three endpoints wait up to one second for a pool slot and set a local
+  statement timeout of one second (15 seconds per statement for historical
+  reports). On database timeouts they return HTTP 503. On a failed probe,
+  pause new bulk work, back off and recheck all guards before resuming.
+  Keep enough free connections for scheduled work at peak concurrency.
 
 ### Operating
 
@@ -230,7 +247,8 @@ the file, check its references to the service settings, questions and credential
 
 ```json
 {
-  "database": {"dsn": "host=/run/postgresql dbname=example user=checker"},
+  "database": {"dsn": "host=/run/postgresql dbname=example user=checker",
+               "pool_max_size": 12, "pool_max_idle_seconds": 10},
   "schema": "tdd_gleaner",
   "message_table": "public.tdd_video_track_message",
   "listen": {"host": "127.0.0.1", "port": 8710},
@@ -247,6 +265,14 @@ the file, check its references to the service settings, questions and credential
 }
 ```
 
+- `database.pool_max_size` bounds the whole process independently of the
+  worker count (default 12, minimum 4). An enabled emitter holds one slot
+  for its session lock. API requests, claims, completions and lease renewals
+  share the rest. Workers share one empty poll per second and release the
+  connection before fetching or judging. Budget separately for each process.
+  The pool starts with one connection. It can shed one surplus connection
+  per `database.pool_max_idle_seconds` interval (default 10) while spare
+  capacity persists.
 - `GLEANER_CHECKER_DSN` overrides `database.dsn`. Keep the password in a libpq
   password file, not in the configuration.
 - For compatibility, setting either `workers.max_tries` (default 5, including

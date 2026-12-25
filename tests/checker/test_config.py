@@ -18,6 +18,19 @@ class ConfigTest(unittest.TestCase):
                 for fetch in (True, False):
                     self.assertEqual([cfg.retry_delay(i, fetch=fetch) for i in range(1, len(expected) + 1)], expected)
 
+    def test_pool_budget_is_independent_of_worker_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load(write_config(tmp, workers={"threads": 80}))
+            self.assertEqual((cfg.pool_max_size, cfg.pool_max_idle_seconds), (12, 10))
+            db = {"pool_max_size": 6, "pool_max_idle_seconds": 2.5}
+            cfg = load(write_config(tmp, database=db))
+            self.assertEqual((cfg.pool_max_size, cfg.pool_max_idle_seconds), (6, 2.5))
+            for bad in ({"pool_max_size": 3}, {"pool_max_size": True}, {"pool_max_size": 5.5},
+                        {"pool_max_idle_seconds": 0}, {"pool_max_idle_seconds": float("inf")},
+                        {"pool_max_idle_seconds": False}, {"pool_max": 10}):
+                with self.assertRaises(ConfigError):
+                    load(write_config(tmp, database=bad))
+
     def test_load_and_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load(write_config(tmp))

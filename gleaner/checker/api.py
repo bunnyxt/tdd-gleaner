@@ -9,8 +9,12 @@ import io
 import json
 import logging
 import re
+import threading
+from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+from psycopg import OperationalError
 
 from ..util import parse_aid
 from . import store
@@ -71,15 +75,49 @@ def make_handler(runtime):
         with runtime.pool.connection() as conn:
             return 200, store.video_view(conn, parse_aid(aid))
 
+    def probe(read, *, full=False):
+        try:
+            with runtime.pool.connection(timeout=1) as conn, conn.transaction():
+                if full:
+                    conn.execute("SET LOCAL statement_timeout = '15s'")
+                else:
+                    conn.execute("SET LOCAL statement_timeout = '1s'")
+                return read(conn)
+        except OperationalError as exc:
+            LOG.warning("database probe unavailable (%s)", type(exc).__name__)
+            raise HttpError(503, "database probe unavailable") from exc
+
+    # Concurrent diagnostic requests share one historical scan. Do not cache
+    # the result across calls or make readiness wait for this scan.
+    stats_lock = threading.Lock()
+    current_scan = None
+
     @route("GET", r"/v1/stats")
     def get_stats(h, body, query):
-        with runtime.pool.connection() as conn:
-            return 200, {**store.stats(conn), "process": runtime.guards.snapshot()}
+        nonlocal current_scan
+        with stats_lock:
+            leader = current_scan is None
+            if leader:
+                current_scan = Future()
+            scan = current_scan
+        if leader:
+            try:
+                scan.set_result(probe(store.stats, full=True))
+            except Exception as exc:
+                scan.set_exception(exc)
+            finally:
+                with stats_lock:
+                    current_scan = None
+        return 200, {**scan.result(), "process": runtime.guards.snapshot()}
+
+    @route("GET", r"/v1/status")
+    def get_status(h, body, query):
+        data = probe(store.status)
+        return 200, {**data, "process": runtime.guards.snapshot(), "pool": runtime.pool.get_stats()}
 
     @route("GET", r"/v1/health")
     def get_health(h, body, query):
-        with runtime.pool.connection() as conn:
-            conn.execute("SELECT 1")
+        probe(lambda conn: conn.execute("SELECT 1"))
         return 200, {"ok": True}
 
     class Handler(BaseHTTPRequestHandler):
@@ -144,7 +182,10 @@ def make_handler(runtime):
     return Handler
 
 
+class CheckerServer(ThreadingHTTPServer):
+    # A burst of submissions must leave room for simultaneous status probes.
+    request_queue_size = 32
+
+
 def make_server(runtime, host, port) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(runtime))
-    server.daemon_threads = True
-    return server
+    return CheckerServer((host, port), make_handler(runtime))

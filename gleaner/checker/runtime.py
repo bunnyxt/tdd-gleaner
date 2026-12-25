@@ -23,14 +23,15 @@ from .proxy import ProxyUnavailable
 LOG = logging.getLogger("gleaner.checker")
 
 
-def make_pool(config: Config, size: int) -> ConnectionPool:
+def make_pool(config: Config) -> ConnectionPool:
     schema = config.schema
 
     def configure(conn):
         conn.execute(sql.SQL("SET search_path TO {}, public").format(sql.Identifier(schema)))
         conn.commit()
 
-    return ConnectionPool(config.dsn or "", min_size=1, max_size=size, configure=configure,
+    return ConnectionPool(config.dsn or "", min_size=1, max_size=config.pool_max_size,
+                          max_idle=config.pool_max_idle_seconds, configure=configure,
                           kwargs={"autocommit": True}, open=True)
 
 
@@ -149,7 +150,9 @@ class Runtime:
         self.config = config
         self.api_key = api_key
         self.threads = threads or config.threads
-        self.pool = make_pool(config, self.threads + 4)
+        self.pool = make_pool(config)
+        self.claim_lock = threading.Lock()
+        self.next_poll = 0.0
         with self.pool.connection() as conn:
             self.ctx = store.ensure_reference(conn, config)
         if service_config is None:
@@ -169,12 +172,22 @@ class Runtime:
 
     # -- workers --------------------------------------------------------
 
-    def work_once(self, service, log) -> bool:
+    def work_once(self, service, log, *, poll=False) -> bool:
         """Process one job. Returns False when there was nothing to do."""
-        with self.pool.connection() as conn:
-            claim = store.claim(conn, self.config.lease_seconds)
-        if claim is None:
-            return False
+        # Share the empty-queue interval. Only claiming is serialized, never
+        # the upstream calls, lease renewals, completions or API requests.
+        with self.claim_lock:
+            if poll and (self.stop.is_set() or time.monotonic() < self.next_poll or not self.guards.can_work()):
+                return False
+            try:
+                with self.pool.connection() as conn:
+                    claim = store.claim(conn, self.config.lease_seconds)
+            except Exception:
+                self.next_poll = time.monotonic() + 1
+                raise
+            if claim is None:
+                self.next_poll = time.monotonic() + 1
+                return False
         with self.active_lock:
             self.active[claim.token] = claim
         stop_renew = threading.Event()
@@ -247,7 +260,7 @@ class Runtime:
                 self.stop.wait(1.0)
                 continue
             try:
-                busy = self.work_once(service, log)
+                busy = self.work_once(service, log, poll=True)
             except Exception:  # keep the thread alive; the lease brings the job back
                 LOG.exception("worker error")
                 busy = False
