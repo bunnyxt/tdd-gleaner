@@ -87,6 +87,8 @@ class Config:
     max_failure_rate: float = 0.02
     extra: Dict[str, Any] = field(default_factory=dict)
     new_checker: Optional[CheckerSpec] = None
+    pool_max_size: int = 12
+    pool_max_idle_seconds: float = 10.0
 
     def retry_delay(self, tries: int, *, fetch: bool) -> Optional[float]:
         """Seconds after a failed job attempt, or None when it was the last try."""
@@ -178,8 +180,11 @@ def load(path=None) -> Config:
         raise ConfigError("schema: expected a non-empty name without double quotes")
 
     db = data.get("database", {})
-    if not isinstance(db, dict) or set(db) - {"dsn"}:
-        raise ConfigError("database: expected an object with an optional 'dsn'")
+    if not isinstance(db, dict) or set(db) - {"dsn", "pool_max_size", "pool_max_idle_seconds"}:
+        raise ConfigError("database: expected an object with optional dsn, pool_max_size and pool_max_idle_seconds")
+    pool_max_size = _positive_int(db.get("pool_max_size", 12), "database.pool_max_size")
+    if pool_max_size < 4:
+        raise ConfigError("database.pool_max_size: expected at least 4 connections")
     dsn = os.environ.get(DSN_ENV) or db.get("dsn")
 
     listen = data.get("listen", {})
@@ -239,6 +244,8 @@ def load(path=None) -> Config:
     cfg = Config(
         path=path,
         dsn=dsn,
+        pool_max_size=pool_max_size,
+        pool_max_idle_seconds=_positive_number(db.get("pool_max_idle_seconds", 10), "database.pool_max_idle_seconds"),
         schema=schema,
         message_table=_table(data.get("message_table", "public.tdd_video_track_message"), "message_table"),
         listen_host=host,
