@@ -128,6 +128,15 @@ class RecentKeywordTest(unittest.TestCase):
             self.assertIn("search pagination changed", window["error"])
             self.assertIn("duplicate search result", window["error"])
 
+    def test_manual_window_distinguishes_first_and_later_request_failures(self):
+        errors = [(503, b"unavailable")] * 4
+        for initial, status, count in [([], "failed", None), ([page((1, 10), size=1, total=2)], "partial", 1)]:
+            with self.subTest(status=status):
+                hits, _, (window,) = self.sample(initial + errors, start=END - 3600)
+                self.assertEqual((window["status"], window["unique_count"]), (status, count))
+                self.assertEqual(window["error"], "http_503")
+                self.assertEqual(list(hits), ["1"] if initial else [])
+
     def test_later_page_failure_preserves_first_page_and_other_windows(self):
         hits, _, windows = self.sample([
             page((1, 1), (2, 2), (3, 3), total=4),
@@ -175,7 +184,7 @@ class RecentKeywordTest(unittest.TestCase):
             [(412, b"unavailable")] * 4 + [page((11, 100), (False, 100)), page()],
         )
         self.assertEqual(list(candidates), ["11"])
-        self.assertEqual([w["status"] for w in windows], ["partial", "partial", "complete"])
+        self.assertEqual([w["status"] for w in windows], ["failed", "partial", "complete"])
         self.assertEqual([w["unique_count"] for w in windows], [None, 1, 0])
         self.assertEqual([w["added_count"] for w in windows], [None, None, None])
         self.assertEqual(windows[0]["error"], "http_412")
@@ -193,7 +202,7 @@ class RecentKeywordTest(unittest.TestCase):
             [TimeoutError(), (504, b"late"), page((42, 60)), (502, b"failed")] +
             [TimeoutError()] * 3 + [page((43, 60))],
         )
-        self.assertEqual([w["status"] for w in windows], ["complete", "partial", "complete"])
+        self.assertEqual([w["status"] for w in windows], ["complete", "failed", "complete"])
         self.assertEqual([w["attempts"] for w in windows], [3, 4, 1])
         self.assertEqual([attempt["attempt"] for attempt in attempts], [1, 2, 3, 1, 2, 3, 4, 1])
         self.assertEqual([candidates[k][0]["request"] for k in ("42", "43")], [3, 8])
@@ -203,7 +212,7 @@ class RecentKeywordTest(unittest.TestCase):
         hits, attempts, windows = self.sample([], deadline=0)
         self.assertEqual(hits, {})
         self.assertEqual([a["sent"] for a in attempts], [False] * 3)
-        self.assertEqual([w["status"] for w in windows], ["partial"] * 3)
+        self.assertEqual([w["status"] for w in windows], ["failed"] * 3)
         self.assertEqual([w["error"] for w in windows], ["deadline"] * 3)
         self.assertEqual([w["attempts"] for w in windows], [0] * 3)
         self.assertEqual([w["unique_count"] for w in windows], [None] * 3)

@@ -131,7 +131,8 @@ class RunnerTest(unittest.TestCase):
                                config=self.config, sleep=lambda _: None)
         empty = run_instance(self.root, self.instance, transport=Mock(return_value=page()),
                              config=self.config, sleep=lambda _: None)
-        self.assertEqual((failure["status"], failure["error"]), ("partial", "http_412"))
+        self.assertEqual((failure["status"], failure["error"]), ("failed", "http_412"))
+        self.assertIsNone(failure["candidates"])
         self.assertTrue(all(w["unique_count"] is None for w in failure["windows"]))
         self.assertTrue(all(w["unique_count"] == 0 for w in empty["windows"]))
         self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
@@ -175,6 +176,7 @@ class RunnerTest(unittest.TestCase):
             result = run_instance(self.root, self.instance, END - 1, deadline=END + 1, transport=transport)
         self.assertEqual(transport.call_count, 1)
         self.assertEqual(result["status"], "partial")
+        self.assertEqual([w["status"] for w in result["windows"]], ["complete", "failed", "failed"])
         self.assertEqual([w["attempts"] for w in result["windows"]], [1, 0, 0])
         self.assertEqual(result["windows"][0]["end"], END - 1)
         self.assertEqual((result["requests"], result["failed_attempts"]), (1, 0))

@@ -62,8 +62,11 @@ class RecentKeyword(ExportedAids):
             errors.append("search page limit reached")
 
         sent = [a for a in pages.attempts[first:] if a["sent"]]
-        window = dict(start=start, end=end, lookback_hours=hours,
-                      status="partial" if errors else "complete",
+        if pagination is None:
+            status = "failed"
+        else:
+            status = "partial" if errors else "complete"
+        window = dict(start=start, end=end, lookback_hours=hours, status=status,
                       unique_count=len(hits) if pagination is not None else None,
                       more_pages=record.get("more_pages"), pages=len({a["page"] for a in sent}),
                       attempts=len(sent))

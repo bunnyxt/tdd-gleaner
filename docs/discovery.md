@@ -354,15 +354,19 @@ Each window has a fixed safety limit of 50 pages. Remove any legacy
 keyword `params.pages` or `--pages` overrides before upgrading. If results
 remain after page 50, split the publication window and query it again.
 
-A window is `complete` only after a consistent last page, including a
-valid empty search. A request error, deadline, truncated response, page
-limit, changing totals, invalid rows, duplicate videos, unexpected order
-or out-of-window posts produce `partial` with an `error` on the window.
-A final count of exactly 1,000 may indicate upstream truncation and also
-leaves a gap. Fetcher keeps reading available pages when the pagination
-can still advance. It retains valid in-window hits, merges origins by aid
-and queues new candidates through the usual export path even on partial
-runs. A window without a usable response has a null `unique_count`.
+- `failed` means no usable page was received. The window records the
+  error and a null `unique_count`. This includes a deadline before page one.
+- `partial` means at least one page was received but coverage is uncertain.
+  The window records the reason, such as a later request failure, a page
+  limit, changing totals, invalid rows, duplicates, unexpected order or
+  out-of-window posts. A final count of exactly 1,000 may also indicate
+  upstream truncation.
+- `complete` requires a consistent last page. A valid empty search is
+  complete with a `unique_count` of zero.
+
+Fetcher keeps reading available pages when pagination can still advance.
+It retains valid in-window hits, merges origins by aid and queues new
+candidates through the usual export path even on partial runs.
 
 Inspect `windows` and `attempts` for the bounds, pages, counts, remaining
 pages and reasons for gaps. Completion describes the search results
