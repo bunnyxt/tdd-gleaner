@@ -48,7 +48,7 @@ def parser(prog):
     run.add_argument("id", metavar="instance_id")
     run.add_argument("--start", type=int, help="inclusive publication time in Unix seconds (requires --end)")
     run.add_argument("--end", type=int, help="exclusive publication time in Unix seconds (requires --start)")
-    run.add_argument("--pages", type=int, help="page budget per instance for this manual window only")
+    run.add_argument("--pages", type=int, help="page budget for a manual uploader window only")
     run.add_argument("--scheduled-at", type=int, help=argparse.SUPPRESS)
     run.add_argument("--deadline", type=int, help=argparse.SUPPRESS)
     run.add_argument("--schedule-sha256", help=argparse.SUPPRESS)
@@ -118,6 +118,8 @@ def execute(root, args):
         if args.pages is not None:
             if window is None or args.pages < 1:
                 raise ValueError("--pages requires a positive integer and both --start and --end")
+            if instance.template != "recent-uploader":
+                raise ValueError("--pages only applies to manual uploader windows")
             instance = replace(instance, params=dict(instance.params, pages=args.pages))
         if args.schedule_sha256 and args.schedule_sha256 != instance.schedule_digest:
             raise ValueError(f"restart the scheduler to apply scheduling changes for {args.id}")

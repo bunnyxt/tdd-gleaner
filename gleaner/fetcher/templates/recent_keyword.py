@@ -1,15 +1,15 @@
-"""Rolling WBI samples and paginated backfills with one per-keyword export state."""
+"""Traverse each WBI publication window with one per-keyword export state."""
 
 from .exports import ExportedAids
-from .listings import can_continue_backfill
 from .submission import with_origins
 
 
 class RecentKeyword(ExportedAids):
     default_timeout_seconds = 240
+    PAGE_LIMIT = 50
 
     def __init__(self, params):
-        allowed = {"keyword", "lookback_hours", "pages"}
+        allowed = {"keyword", "lookback_hours"}
         if not isinstance(params, dict) or params.keys() - allowed:
             raise ValueError("unexpected recent-keyword parameters")
         self.keyword = params.get("keyword")
@@ -21,81 +21,61 @@ class RecentKeyword(ExportedAids):
         if not isinstance(hours, list) or not hours or any(type(h) is not int or h <= 0 for h in hours):
             raise ValueError("lookback_hours must be a nonempty list of positive integers")
         self.lookback_hours = tuple(hours)
-        self.pages = params.get("pages", 10)
-        self.rolling_pages = params.get("pages", 2)
-        if type(self.pages) is not int or self.pages < 1:
-            raise ValueError("pages must be a positive integer")
 
     def submission(self, run, candidates):
         return with_origins(run, candidates)
 
-    def _sample(self, start, end, pages, hours, interval_seconds):
+    def _window(self, start, end, pages, hours):
         target = {"keyword": self.keyword, "search_api": "wbi"}
-        backfill = hours is None
-        limit = self.pages if backfill else self.rolling_pages
-        # Keep the original search bounds on every page. A narrower WBI
-        # query can return a different set of results for the same dates.
-        cutoff = None
-        if not backfill and interval_seconds is not None:
-            cutoff = max(start, end - interval_seconds)
         hits = {}
         first = len(pages.attempts)
-        status = "complete"
-        error = None
+        errors = []
         pagination = None
         oldest = None
-        for page in range(1, limit + 1):
+        for page in range(1, self.PAGE_LIMIT + 1):
+            # A narrower WBI query can return different results for the same dates.
+            before = len(hits)
             done = pages.fetch(target, page, start, end, hours, hits)
             record = pages.attempts[-1]
-            if record["errors"]:
-                if backfill and can_continue_backfill(record):
-                    status = "partial"
-                    continue
-                status = "partial" if hits or page > 1 else "failed"
+            errors.extend(record["errors"])
+            if "total" not in record:
+                # The request failed or expired. There is no next page to trust.
                 break
+
+            # Audit gaps without discarding later pages or changing the query.
             current = record["size"], record["total"]
             if pagination is not None and current != pagination:
-                status, error = "partial", "search pagination changed"
-                break
+                errors.append("search pagination changed")
             pagination = current
-            if backfill:
-                if record["filtered"]:
-                    status, error = "partial", "search window mismatch"
-                if done:
-                    break
-                continue
-
-            # An entirely out-of-window sample cannot establish an empty result.
-            if record["filtered"] and record["filtered"] == record["received"]:
-                status, error = "partial", "search window mismatch"
-                break
-            if cutoff is None or not record["received"]:
-                break
-            if not record["descending"] or (oldest is not None and record["newest"] > oldest):
-                status, error = "partial", "search results out of order"
-            oldest = record["oldest"]
-            # Include all posts in the boundary second, even across pages.
-            if done or (status == "complete" and not record["filtered"] and oldest < cutoff):
+            if record["filtered"]:
+                errors.append("search window mismatch")
+            valid = record["received"] - record["filtered"] - record.get("invalid_rows", 0)
+            if len(hits) - before < valid:
+                errors.append("duplicate search result")
+            if "oldest" in record:
+                if not record["descending"] or (oldest is not None and record["newest"] > oldest):
+                    errors.append("search results out of order")
+                oldest = record["oldest"]
+            if done:
                 break
         else:
-            status, error = "partial", "search page limit reached"
+            errors.append("search page limit reached")
 
         sent = [a for a in pages.attempts[first:] if a["sent"]]
+        if pagination is None:
+            status = "failed"
+        else:
+            status = "partial" if errors else "complete"
         window = dict(start=start, end=end, lookback_hours=hours, status=status,
-                      unique_count=len(hits) if status != "failed" else None,
+                      unique_count=len(hits) if pagination is not None else None,
                       more_pages=record.get("more_pages"), pages=len({a["page"] for a in sent}),
                       attempts=len(sent))
-        if cutoff is not None:
-            window["pagination_cutoff"] = cutoff
-        if error:
-            window["error"] = error
+        if errors:
+            window["error"] = ", ".join(dict.fromkeys(errors))
         return hits, window
 
     def fetch(self, end: int, pages, *, start=None, interval_seconds=None):
-        """Sample each lookback to the planned boundary or traverse an explicit window."""
-        if start is None and interval_seconds is not None:
-            if type(interval_seconds) is not int or interval_seconds < 1:
-                raise ValueError("interval_seconds must be a positive integer")
+        """Use identical pagination for scheduled lookbacks and manual windows."""
         bounds = [(start, None)] if start is not None else [
             (end - hours * 3600, hours) for hours in self.lookback_hours
         ]
@@ -103,9 +83,9 @@ class RecentKeyword(ExportedAids):
             raise ValueError("expected a positive publication window")
         windows, candidates = [], {}
         for lower, hours in bounds:
-            hits, window = self._sample(lower, end, pages, hours, interval_seconds)
+            hits, window = self._window(lower, end, pages, hours)
             windows.append(window)
-            # A missing earlier sample makes the incremental contribution unknown.
+            # An incomplete window makes the incremental contribution unknown.
             window["added_count"] = None
             if all(w["status"] == "complete" for w in windows):
                 window["added_count"] = len(hits.keys() - candidates.keys())

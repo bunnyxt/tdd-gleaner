@@ -20,7 +20,7 @@ def _archive_publisher(item):
     return next(iter(publishers), None)
 
 
-def listing(data, target, page, start, end, record, *, rolling=False):
+def listing(data, target, page, start, end, record):
     """Check the source's own pagination before advancing a publication window."""
     search = "keyword" in target
     if search:
@@ -78,10 +78,18 @@ def listing(data, target, page, start, end, record, *, rolling=False):
     done = offset + size >= total
     if search:
         record["more_pages"] = not done
-        if not rolling and done and total >= 1000:
+        if done and total == 1000:
             errors.append("possible search cap; split window")
-        if not done and "numPages" in data and page >= data["numPages"]:
-            errors.append("truncated search")
+        count = data.get("numPages")
+        # Empty searches can report either zero pages or one empty page.
+        expected_pages = (total + size - 1) // size
+        if count is not None and count != expected_pages and not (total == 0 and count == 1):
+            if not done and page >= count:
+                # No next page is available despite the reported total.
+                errors.append("truncated search")
+                done = True
+            else:
+                errors.append("inconsistent search page count")
     return rows, done
 
 

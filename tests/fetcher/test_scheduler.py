@@ -385,17 +385,17 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(scheduler.children["alpha"].due, BASE + 900)
         self.assertEqual(self.history.status("alpha", BASE, BASE + 924)["totals"]["missing"], 3)
         args = parser("tdd-gl").parse_args(self.spawn.call_args.args[0][5:])
-        # Cover the last planned interval only, even after three missed slots.
+        # The current slot can still discover older posts after three missed slots.
         service = self.root / "service.json"
         service.write_text(json.dumps(dict(workers=[dict(id="example", url="https://example.invalid")])))
-        reply = search(1, 3, (1, BASE + 850), (2, BASE + 599))
+        replies = [search(1, 3, (1, BASE + 850), (2, BASE + 599)), search(2, 3, (3, BASE + 100))]
         with patch.dict("os.environ", GLEANER_BILIBILI_CONFIG=str(service)), \
-                patch("gleaner.fetcher.execution.pages.send", return_value=reply) as send:
+                patch("gleaner.fetcher.execution.pages.send", side_effect=replies) as send:
             result = execute(self.root, args)
-        send.assert_called_once()
+        self.assertEqual(send.call_count, 2)
         self.assertEqual(result["interval_seconds"], 300)
         self.assertEqual(result["windows"][0]["end"], BASE + 900)
-        self.assertEqual(result["windows"][0]["pagination_cutoff"], BASE + 600)
+        self.assertEqual(result["locally_queued"], 3)
         self.assertEqual(result["status"], "complete")
 
     def test_cadence_follows_calendar_slots_even_for_an_off_schedule_invocation(self):
@@ -431,12 +431,13 @@ class SchedulerTest(unittest.TestCase):
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             for name in ("alpha", "recent-uploader_1"):
                 original = instances()[name]
-                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
-                                                  "--pages", "60"]))
+                options = [] if name == "alpha" else ["--pages", "60"]
+                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101"] + options))
                 self.assertEqual(run.call_args.kwargs["window"], (100, 101))
                 self.assertIsNone(run.call_args.kwargs["interval_seconds"])
                 self.assertIsNone(run.call_args.args[2])
-                self.assertEqual(run.call_args.args[1].params, dict(original.params, pages=60))
+                expected = dict(original.params, pages=60) if options else original.params
+                self.assertEqual(run.call_args.args[1].params, expected)
                 self.assertEqual(instances()[name], original)
             execute(self.root, cli.parse_args(["run", "alpha"]))
             self.assertIsNone(run.call_args.kwargs["window"])
@@ -454,6 +455,8 @@ class SchedulerTest(unittest.TestCase):
             (["--start", "201", "--end", "200"], "before"),
             (["--pages", "2"], "--pages"),
             (valid + ["--pages", "0"], "--pages"),
+            (valid + ["--pages", "60"], "--pages"),
+            (valid + ["--pages", "2"], "--pages"),
         ]
         for flag in ("--scheduled-at", "--deadline", "--run-id", "--schedule-sha256"):
             cases.append((valid + [flag, "300"], "scheduled"))
