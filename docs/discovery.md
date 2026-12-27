@@ -313,7 +313,7 @@ and backfill explicit windows when necessary.
 | Change | When it takes effect |
 | --- | --- |
 | Roster, filenames, template selection, enablement, schedule, timeout, time zone or scheduler code | Restart the scheduler. A child rejects changed scheduling fields until restart. |
-| Compatible parameters such as lookback windows and page limits | The next child checks the source file and reloads its definition if the file changed. |
+| Compatible parameters such as lookback windows and uploader page limits | The next child checks the source file and reloads its definition if the file changed. |
 | Template or service implementation | The next child imports the installed code from the same environment. Restart if scheduler dependencies changed. |
 | Contents of the configured service file | The next child reads the file. Restart to change its environment path. |
 
@@ -342,27 +342,32 @@ Use `tdd-gl fetcher history --issues` to check for interruptions and skipped slo
 
 ## Recent keyword searches
 
-Each rolling run queries every configured WBI lookback with the same end
-time, even when a longer search returns zero results. It filters publication
-times locally and combines hits by aid, keeping all matching origins.
+For each keyword and publication window, Fetcher requests all available
+WBI pages in publication order. The same rule applies to scheduled runs,
+rolling manual runs and explicit backfills. Each page uses the original
+inclusive start and exclusive end. The schedule controls how often a run
+starts. Its interval has no effect on pagination or which hits qualify.
 
-Scheduled runs and rolling CLI runs follow available pages up to the
-page limit for each lookback. Every page uses the original query bounds.
-For example, an hourly run still requests page two of a 24-hour search
-when the first page already includes videos older than an hour. This can
-surface posts missed in an earlier run or indexed late.
+Rolling runs query every configured lookback with the same end time.
+A failure or empty result in one lookback leaves the others eligible.
+Each window has a fixed safety limit of 50 pages. Remove any legacy
+keyword `params.pages` or `--pages` overrides before upgrading. If results
+remain after page 50, split the publication window and query it again.
 
-The default rolling limit is two pages per lookback. An explicit
-`params.pages` sets the limit for both rolling searches and backfills.
-If more results remain at the limit, the window is marked `partial` with
-`search page limit reached`. The instance keeps in-window hits and continues
-with the next lookback. Inspect busy windows and raise the limit or backfill
-a narrower publication window as needed.
+A window is `complete` only after a consistent last page, including a
+valid empty search. A request error, deadline, truncated response, page
+limit, changing totals, invalid rows, duplicate videos, unexpected order
+or out-of-window posts produce `partial` with an `error` on the window.
+A final count of exactly 1,000 may indicate upstream truncation and also
+leaves a gap. Fetcher keeps reading available pages when the pagination
+can still advance. It retains valid in-window hits, merges origins by aid
+and queues new candidates through the usual export path even on partial
+runs. A window without a usable response has a null `unique_count`.
 
-The run records page and attempt counts, unique aids, the contribution
-beyond previous windows and `more_pages`. Inconsistent ordering or a
-nonempty page entirely outside its window leaves a gap. Valid empty
-results count as complete. Other lookbacks still run after a failure.
+Inspect `windows` and `attempts` for the bounds, pages, counts, remaining
+pages and reasons for gaps. Completion describes the search results
+available at query time. Late indexing and changes in visibility can
+still affect later searches.
 
 ## Candidate history and monitoring
 
@@ -521,8 +526,8 @@ path as every subsequent run.
 Use both bounds to backfill a keyword or uploader instance. Times are positive
 Unix seconds with an inclusive start and exclusive end. A manual window
 replaces the configured lookback for this run and leaves the schedule
-unchanged. Optional `--pages` overrides the
-per-instance page budget only for this manual window. The run records
+unchanged. For uploaders only, `--pages` overrides the page budget for
+this manual window. The run records
 the effective `params` alongside the original YAML digest.
 
 ```sh
@@ -530,10 +535,8 @@ tdd-gl fetcher run recent-keyword_example-song --start 1700000000 --end 17000036
 tdd-gl fetcher run recent-uploader_10001 --start 1700000000 --end 1700003600 --pages 60
 ```
 
-- **Keyword** runs traverse WBI pages up to `params.pages` (default 10).
-  A bounded search keeps
-  in-range hits and reports out-of-range rows, inconsistent pagination and
-  possible result caps. Inspect `show RUN_ID` and split busy windows.
+- **Keyword** runs use the same [50-page safety limit](#recent-keyword-searches)
+  as scheduled searches. Inspect `show RUN_ID` and split busy windows.
 - **Uploader** runs read the latest posts first and filter publication times
   locally. Set `params.pages` (default 4 per author) high enough to reach the
   start. For a page limit, retry with a larger budget. Each run starts

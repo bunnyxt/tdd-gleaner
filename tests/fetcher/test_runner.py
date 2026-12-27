@@ -131,7 +131,9 @@ class RunnerTest(unittest.TestCase):
                                config=self.config, sleep=lambda _: None)
         empty = run_instance(self.root, self.instance, transport=Mock(return_value=page()),
                              config=self.config, sleep=lambda _: None)
-        self.assertEqual((failure["status"], failure["candidates"]), ("failed", None))
+        self.assertEqual((failure["status"], failure["error"]), ("partial", "http_412"))
+        self.assertTrue(all(w["unique_count"] is None for w in failure["windows"]))
+        self.assertTrue(all(w["unique_count"] == 0 for w in empty["windows"]))
         self.assertEqual((empty["status"], empty["candidates"]), ("complete", 0))
 
     def test_scheduler_reservation_cannot_be_claimed_by_another_mid(self):

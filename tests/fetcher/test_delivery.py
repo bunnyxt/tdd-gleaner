@@ -89,7 +89,7 @@ class DeliveryTest(unittest.TestCase):
     def test_explicit_keyword_window_paginates_with_exact_bounds_and_shared_dedup(self):
         replies = [search(1, 3, (1, 108), (2, 105)), search(2, 3, (1, 100))]
         result = self.collect(self.keyword, replies, window=(100, 109))
-        self.assertEqual(result["status"], "complete")
+        self.assertEqual((result["status"], result["error"]), ("partial", "duplicate search result"))
         self.assertEqual(result["window"], {"start": 100, "end": 109})
         self.assertIsNone(result["scheduled_at"])
         self.assertEqual(len(result["windows"]), 1)
@@ -122,16 +122,22 @@ class DeliveryTest(unittest.TestCase):
         result = self.collect(self.keyword, [first, search(2, 3, (3, 101))], window=(100, 109))
         self.assertEqual(result["locally_queued"], 3)
 
-    def test_bad_bounds_and_page_limits_keep_valid_rows_and_mark_the_gap(self):
-        result = self.collect(self.keyword, [search(1, 3, (1, 99), (2, 109)),
+    def test_bad_bounds_keep_valid_rows_and_mark_the_gap(self):
+        result = self.collect(self.keyword, [search(1, 3, (2, 109), (1, 99)),
                                              search(2, 3, (3, 100))], window=(100, 109))
-        self.assertEqual((result["status"], result["error"]), ("partial", "search window mismatch"))
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("search window mismatch", result["error"])
+        self.assertIn("search results out of order", result["error"])
         self.assertEqual([row["aid"] for row in self.rows(result)], [3])
-        limited = Instance("limited", "recent-keyword", True, "* * * * *",
-                           dict(self.keyword.params, pages=1), "digest")
-        result = self.collect(limited, [search(1, 3, (1, 107), (2, 106))], window=(100, 109))
-        self.assertEqual(result["error"], "search page limit reached")
-        self.assertEqual(result["locally_queued"], 2)
+
+    def test_page_limit_preserves_deliveries_and_next_lookback(self):
+        end = 100000
+        replies = [search(i, 101, (2*i-1, end-2*i+1), (2*i, end-2*i)) for i in range(1, 51)]
+        replies.append(search(1, 2, (1, end-1), (101, end-101)))
+        result = self.collect(self.keyword, replies, scheduled=end, interval_seconds=1)
+        self.assertEqual((result["status"], result["error"]), ("partial", "search page limit reached"))
+        self.assertEqual([w["status"] for w in result["windows"]], ["partial", "complete"])
+        self.assertEqual([r["aid"] for r in self.rows(result)], list(range(1, 102)))
         self.assertEqual(result["failed_attempts"], 0)
 
     def test_invalid_rows_do_not_block_later_backfill_pages(self):

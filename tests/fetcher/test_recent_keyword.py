@@ -26,19 +26,19 @@ class RecentKeywordTest(unittest.TestCase):
         hits, windows = template.fetch(END, pages, interval_seconds=interval_seconds, start=start)
         return hits, pages.attempts, windows
 
-    def test_union_uses_a_single_cutoff_and_keeps_each_origin(self):
+    def test_union_uses_a_single_end_and_keeps_each_origin(self):
         candidates, attempts, windows = self.sample([
-            page((1, 86400), (2, 60), (3, 0), total=4),
-            page((2, 60), (4, 3600), (5, 43201)),
-            page((2, 60), (4, 3600), (6, 1)),
+            page((2, 60), (1, 86400)),
+            page((2, 60), (4, 3600)),
+            page((6, 1), (2, 60), (4, 3600)),
         ])
-        self.assertEqual(list(candidates), ["1", "2", "4", "6"])
+        self.assertEqual(list(candidates), ["2", "1", "4", "6"])
         self.assertEqual([o["request"] for o in candidates["2"]], [1, 2, 3])
         self.assertEqual([o["lookback_hours"] for o in candidates["2"]], [24, 12, 1])
         self.assertEqual([w["unique_count"] for w in windows], [2, 2, 3])
         self.assertEqual([w["added_count"] for w in windows], [2, 1, 1])
-        self.assertEqual([w["more_pages"] for w in windows], [True, False, False])
-        self.assertEqual([a["filtered"] for a in attempts], [1, 1, 0])
+        self.assertEqual([w["more_pages"] for w in windows], [False, False, False])
+        self.assertEqual([a["filtered"] for a in attempts], [0, 0, 0])
         calls = self.transport.call_args_list
         self.assertEqual(len(calls), 3)
         for hours, request, origin in zip(PARAMS["lookback_hours"], calls, candidates["2"]):
@@ -52,19 +52,28 @@ class RecentKeywordTest(unittest.TestCase):
             self.assertEqual(query["pubtime_end_s"], [str(END - 1)])
             self.assertEqual((origin["start"], origin["end"]), (END - hours * 3600, END))
 
-    def test_first_page_sample_does_not_require_a_page_count(self):
-        status, body = page((1, 60), (2, 50), (3, 40), total=4)
-        payload = json.loads(body)
-        del payload["data"]["numPages"]
-        hits, attempts, windows = self.sample([(status, json.dumps(payload).encode())], lookback_hours=[1])
-        self.assertEqual(windows[0]["status"], "complete")
-        self.assertTrue(windows[0]["more_pages"])
-        self.assertEqual(attempts[0]["errors"], [])
-        self.assertNotIn("latest_page", hits["1"][0])
+    def test_missing_page_count_still_traverses_all_reported_results(self):
+        replies = []
+        for i in range(1, 4):
+            status, body = page((i, i), total=3, size=1, number=i)
+            payload = json.loads(body)
+            del payload["data"]["numPages"]
+            replies.append((status, json.dumps(payload).encode()))
+        hits, attempts, (window,) = self.sample(replies, lookback_hours=[1])
+        self.assertEqual((window["status"], len(attempts), len(hits)), ("complete", 3, 3))
+        self.assertFalse(window["more_pages"])
+
+    def test_conflicting_page_counts_never_claim_coverage(self):
+        for total, count, reason in [(4, 1, "truncated search"), (3, 2, "inconsistent search page count")]:
+            status, body = page((1, 1), (2, 2), (3, 3), total=total)
+            payload = json.loads(body)
+            payload["data"]["numPages"] = count
+            hits, _, (window,) = self.sample([(status, json.dumps(payload).encode())], lookback_hours=[1])
+            self.assertEqual((window["status"], window["error"], len(hits)), ("partial", reason, 3))
 
     def test_wholly_out_of_window_page_is_not_an_empty_success(self):
         hits, attempts, windows = self.sample([
-            page((1, 86401), (2, 0), (4, 86402), total=1000), page(), page((3, 30)),
+            page((2, 0), (1, 86401), (4, 86402)), page(), page((3, 30)),
         ], interval_seconds=300)
         self.assertEqual(set(hits), {"3"})
         self.assertEqual([w["status"] for w in windows], ["partial", "complete", "complete"])
@@ -93,18 +102,31 @@ class RecentKeywordTest(unittest.TestCase):
             self.assertEqual(query["pubtime_begin_s"], [str(END - hours * 3600)])
             self.assertEqual(query["pubtime_end_s"], [str(END - 1)])
 
-    def test_rolling_limit_preserves_partial_results_and_can_be_overridden(self):
-        replies = [page((1, 10), (2, 11), (3, 12), total=7),
-                   page((4, 60), (5, 120), (6, 3600), number=2, total=7),
-                   page((7, 3600), number=3, total=7)]
-        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=5)
-        self.assertEqual(set(hits), set("123456"))
-        self.assertTrue(window["more_pages"])
-        self.assertEqual((window["status"], window["error"]), ("partial", "search page limit reached"))
-        self.assertIsNone(window["added_count"])
-        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=5, pages=3)
-        self.assertEqual((len(hits), window["status"], window["pages"]), (7, "complete", 3))
-        self.assertFalse(window["more_pages"])
+    def test_same_fifty_page_guard_for_every_cadence_and_explicit_window(self):
+        for total in (50, 51):
+            replies = [page((i, i), number=i, size=1, total=total) for i in range(1, 51)]
+            for options in ({}, {"interval_seconds": 1}, {"interval_seconds": 7200}, {"start": END - 3600}):
+                with self.subTest(total=total, options=options):
+                    hits, attempts, (window,) = self.sample(replies, lookback_hours=[1], **options)
+                    self.assertEqual((len(hits), window["pages"], len(attempts)), (50, 50, 50))
+                    self.assertEqual(window["more_pages"], total > 50)
+                    self.assertNotIn("pagination_cutoff", window)
+                    if total == 50:
+                        self.assertEqual((window["status"], window["added_count"]), ("complete", 50))
+                    else:
+                        self.assertEqual((window["status"], window["error"]),
+                                         ("partial", "search page limit reached"))
+                        self.assertIsNone(window["added_count"])
+
+    def test_pagination_drift_and_duplicates_do_not_discard_later_pages(self):
+        replies = [page((1, 1), number=1, total=4, size=1),
+                   page((1, 1), number=2, total=3, size=1),
+                   page((2, 2), number=3, total=3, size=1)]
+        for options in ({"interval_seconds": 1}, {"start": END - 3600}):
+            hits, _, (window,) = self.sample(replies, lookback_hours=[1], **options)
+            self.assertEqual((window["status"], list(hits), len(hits["1"])), ("partial", ["1", "2"], 2))
+            self.assertIn("search pagination changed", window["error"])
+            self.assertIn("duplicate search result", window["error"])
 
     def test_later_page_failure_preserves_first_page_and_other_windows(self):
         hits, _, windows = self.sample([
@@ -115,6 +137,7 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual([w["status"] for w in windows], ["partial", "complete"])
         self.assertEqual([w["pages"] for w in windows], [2, 1])
         self.assertEqual([w["attempts"] for w in windows], [5, 1])
+        self.assertEqual(windows[0]["error"], "http_503")
         self.assertIsNone(windows[1]["added_count"])
 
     def test_unreliable_pagination_keeps_later_hits_without_claiming_coverage(self):
@@ -130,13 +153,6 @@ class RecentKeywordTest(unittest.TestCase):
                 self.assertIn("4", hits)
                 self.assertEqual((window["status"], window["error"]), ("partial", error))
 
-    def test_explicit_window_uses_its_own_budget_and_ignores_the_planned_boundary(self):
-        replies = [page((i, i * 10), number=i, total=11, size=1) for i in range(1, 12)]
-        hits, _, (window,) = self.sample(replies, start=END - 3600, interval_seconds=10)
-        self.assertEqual((len(hits), window["pages"]), (10, 10))
-        self.assertEqual((window["status"], window["error"]), ("partial", "search page limit reached"))
-        self.assertNotIn("pagination_cutoff", window)
-
     def test_explicit_window_keeps_hits_when_the_page_count_shrinks(self):
         hits, _, (window,) = self.sample([
             page((1, 1), (2, 2), size=2, total=6),
@@ -146,28 +162,24 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual(window["status"], "partial")
         self.assertEqual(window["error"], "search pagination changed")
 
-    def test_search_cap_warning_applies_to_backfill_only(self):
+    def test_possible_source_cap_applies_to_every_window(self):
         response = page(*[(i, i) for i in range(1, 1001)], size=1000)
-        _, _, (window,) = self.sample([response], lookback_hours=[1], interval_seconds=60)
-        self.assertEqual(window["status"], "complete")
-        _, attempts, (window,) = self.sample([response], start=END - 3600)
-        self.assertEqual(window["status"], "partial")
-        self.assertIn("possible search cap; split window", attempts[0]["errors"])
+        for options in ({"interval_seconds": 60}, {"start": END - 3600}):
+            hits, _, (window,) = self.sample([response], lookback_hours=[1], **options)
+            self.assertEqual(len(hits), 1000)
+            self.assertEqual(window["status"], "partial")
+            self.assertIn("possible search cap", window["error"])
 
-    def test_rejects_invalid_intervals_before_a_rolling_query(self):
-        for interval in (0, -1, True, 0.5):
-            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "interval_seconds"):
-                self.sample([], interval_seconds=interval)
-            self.transport.assert_not_called()
-
-    def test_failed_partial_and_empty_windows_remain_distinct(self):
+    def test_incomplete_windows_report_reasons_and_are_distinct_from_empty_success(self):
         candidates, attempts, windows = self.sample(
             [(412, b"unavailable")] * 4 + [page((11, 100), (False, 100)), page()],
         )
         self.assertEqual(list(candidates), ["11"])
-        self.assertEqual([w["status"] for w in windows], ["failed", "partial", "complete"])
+        self.assertEqual([w["status"] for w in windows], ["partial", "partial", "complete"])
         self.assertEqual([w["unique_count"] for w in windows], [None, 1, 0])
         self.assertEqual([w["added_count"] for w in windows], [None, None, None])
+        self.assertEqual(windows[0]["error"], "http_412")
+        self.assertEqual(windows[1]["error"], "invalid item at 2")
         self.assertEqual(attempts[0]["http_status"], 412)
         self.assertEqual([w["attempts"] for w in windows], [4, 1, 1])
         self.assertEqual([a["attempt"] for a in attempts[:4]], [1, 2, 3, 4])
@@ -181,7 +193,7 @@ class RecentKeywordTest(unittest.TestCase):
             [TimeoutError(), (504, b"late"), page((42, 60)), (502, b"failed")] +
             [TimeoutError()] * 3 + [page((43, 60))],
         )
-        self.assertEqual([w["status"] for w in windows], ["complete", "failed", "complete"])
+        self.assertEqual([w["status"] for w in windows], ["complete", "partial", "complete"])
         self.assertEqual([w["attempts"] for w in windows], [3, 4, 1])
         self.assertEqual([attempt["attempt"] for attempt in attempts], [1, 2, 3, 1, 2, 3, 4, 1])
         self.assertEqual([candidates[k][0]["request"] for k in ("42", "43")], [3, 8])
@@ -191,7 +203,8 @@ class RecentKeywordTest(unittest.TestCase):
         hits, attempts, windows = self.sample([], deadline=0)
         self.assertEqual(hits, {})
         self.assertEqual([a["sent"] for a in attempts], [False] * 3)
-        self.assertEqual([w["status"] for w in windows], ["failed"] * 3)
+        self.assertEqual([w["status"] for w in windows], ["partial"] * 3)
+        self.assertEqual([w["error"] for w in windows], ["deadline"] * 3)
         self.assertEqual([w["attempts"] for w in windows], [0] * 3)
         self.assertEqual([w["unique_count"] for w in windows], [None] * 3)
         self.transport.assert_not_called()
@@ -223,7 +236,7 @@ class RecentKeywordTest(unittest.TestCase):
             dict(PARAMS, keyword="\ufeffExample"), dict(PARAMS, keyword="Example\x00song"),
             dict(PARAMS, lookback_hours=1), dict(PARAMS, lookback_hours=[]),
             dict(PARAMS, lookback_hours=[1, 0]), dict(PARAMS, lookback_hours=[True]),
-            dict(PARAMS, pages=True), dict(PARAMS, pages=0),
+            dict(PARAMS, pages=True), dict(PARAMS, pages=0), dict(PARAMS, pages=2), dict(PARAMS, pages=51),
             dict(PARAMS, retries=3), dict(PARAMS, delay_seconds=1), dict(PARAMS, typo=True),
         ]:
             with self.subTest(params=invalid), self.assertRaises(ValueError):

@@ -431,12 +431,13 @@ class SchedulerTest(unittest.TestCase):
         with patch("gleaner.fetcher.cli.run_instance", return_value={"status": "complete"}) as run:
             for name in ("alpha", "recent-uploader_1"):
                 original = instances()[name]
-                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101",
-                                                  "--pages", "60"]))
+                options = [] if name == "alpha" else ["--pages", "60"]
+                execute(self.root, cli.parse_args(["run", name, "--start", "100", "--end", "101"] + options))
                 self.assertEqual(run.call_args.kwargs["window"], (100, 101))
                 self.assertIsNone(run.call_args.kwargs["interval_seconds"])
                 self.assertIsNone(run.call_args.args[2])
-                self.assertEqual(run.call_args.args[1].params, dict(original.params, pages=60))
+                expected = dict(original.params, pages=60) if options else original.params
+                self.assertEqual(run.call_args.args[1].params, expected)
                 self.assertEqual(instances()[name], original)
             execute(self.root, cli.parse_args(["run", "alpha"]))
             self.assertIsNone(run.call_args.kwargs["window"])
@@ -454,6 +455,8 @@ class SchedulerTest(unittest.TestCase):
             (["--start", "201", "--end", "200"], "before"),
             (["--pages", "2"], "--pages"),
             (valid + ["--pages", "0"], "--pages"),
+            (valid + ["--pages", "60"], "--pages"),
+            (valid + ["--pages", "2"], "--pages"),
         ]
         for flag in ("--scheduled-at", "--deadline", "--run-id", "--schedule-sha256"):
             cases.append((valid + [flag, "300"], "scheduled"))
