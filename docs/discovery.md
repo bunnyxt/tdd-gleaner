@@ -346,20 +346,21 @@ Each rolling run queries every configured WBI lookback with the same end
 time, even when a longer search returns zero results. It filters publication
 times locally and combines hits by aid, keeping all matching origins.
 
-The first page often suffices. When more pages are available, the instance
-continues until an ordered page crosses `pagination_cutoff`, the later of
-the window start and one planned interval before the end. An exact tie
-needs another page because more videos can share that second. Every page
-uses the original query bounds. For example, with a ten-minute schedule,
-an ordered 24-hour page covering eight minutes triggers another request.
-All in-window hits count, including those older than ten minutes.
+Scheduled runs and rolling CLI runs follow available pages up to the
+page limit for each lookback. Every page uses the original query bounds.
+For example, an hourly run still requests page two of a 24-hour search
+when the first page already includes videos older than an hour. This can
+surface posts missed in an earlier run or indexed late.
 
 The default rolling limit is two pages per lookback. An explicit
 `params.pages` sets the limit for both rolling searches and backfills.
-If a busy keyword regularly reaches the limit, run it more frequently.
+If more results remain at the limit, the window is marked `partial` with
+`search page limit reached`. The instance keeps in-window hits and continues
+with the next lookback. Inspect busy windows and raise the limit or backfill
+a narrower publication window as needed.
+
 The run records page and attempt counts, unique aids, the contribution
-beyond previous windows and `more_pages`. A complete rolling sample may
-still have older pages. An exhausted budget, inconsistent ordering or a
+beyond previous windows and `more_pages`. Inconsistent ordering or a
 nonempty page entirely outside its window leaves a gap. Valid empty
 results count as complete. Other lookbacks still run after a failure.
 
@@ -519,8 +520,8 @@ path as every subsequent run.
 
 Use both bounds to backfill a keyword or uploader instance. Times are positive
 Unix seconds with an inclusive start and exclusive end. A manual window
-replaces the configured lookback for this run. It bypasses cadence-based
-pagination and leaves the schedule unchanged. Optional `--pages` overrides the
+replaces the configured lookback for this run and leaves the schedule
+unchanged. Optional `--pages` overrides the
 per-instance page budget only for this manual window. The run records
 the effective `params` alongside the original YAML digest.
 

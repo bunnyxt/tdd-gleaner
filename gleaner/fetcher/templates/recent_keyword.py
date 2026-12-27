@@ -35,9 +35,6 @@ class RecentKeyword(ExportedAids):
         limit = self.pages if backfill else self.rolling_pages
         # Keep the original search bounds on every page. A narrower WBI
         # query can return a different set of results for the same dates.
-        cutoff = None
-        if not backfill and interval_seconds is not None:
-            cutoff = max(start, end - interval_seconds)
         hits = {}
         first = len(pages.attempts)
         status = "complete"
@@ -69,13 +66,13 @@ class RecentKeyword(ExportedAids):
             if record["filtered"] and record["filtered"] == record["received"]:
                 status, error = "partial", "search window mismatch"
                 break
-            if cutoff is None or not record["received"]:
+            # Direct samples without a schedule still request only the first page.
+            if interval_seconds is None or not record["received"]:
                 break
             if not record["descending"] or (oldest is not None and record["newest"] > oldest):
                 status, error = "partial", "search results out of order"
             oldest = record["oldest"]
-            # Include all posts in the boundary second, even across pages.
-            if done or (status == "complete" and not record["filtered"] and oldest < cutoff):
+            if done:
                 break
         else:
             status, error = "partial", "search page limit reached"
@@ -85,14 +82,12 @@ class RecentKeyword(ExportedAids):
                       unique_count=len(hits) if status != "failed" else None,
                       more_pages=record.get("more_pages"), pages=len({a["page"] for a in sent}),
                       attempts=len(sent))
-        if cutoff is not None:
-            window["pagination_cutoff"] = cutoff
         if error:
             window["error"] = error
         return hits, window
 
     def fetch(self, end: int, pages, *, start=None, interval_seconds=None):
-        """Sample each lookback to the planned boundary or traverse an explicit window."""
+        """Page through each lookback or explicit window within its page budget."""
         if start is None and interval_seconds is not None:
             if type(interval_seconds) is not int or interval_seconds < 1:
                 raise ValueError("interval_seconds must be a positive integer")

@@ -72,21 +72,22 @@ class RecentKeywordTest(unittest.TestCase):
         self.assertEqual(attempts[0]["filtered"], 3)
         self.assertIsNone(windows[2]["added_count"])
 
-    def test_each_lookback_pages_through_ties_using_its_original_query(self):
+    def test_each_lookback_pages_past_the_planned_interval_using_its_original_query(self):
         hits, attempts, windows = self.sample([
-            page((1, 10), (2, 180), (3, 300), total=8),
-            page((4, 300), (5, 301), (6, 302), number=2, total=8),
+            page((1, 10), (2, 180), (3, 300), total=6),
+            page((4, 300), (5, 301), (6, 302), number=2, total=6),
             page((1, 10), (4, 300), (7, 301), total=4),
+            page((8, 1800), number=2, total=4),
         ], lookback_hours=[24, 1], interval_seconds=300)
-        self.assertEqual(set(hits), set("1234567"))
+        self.assertEqual(set(hits), set("12345678"))
         self.assertEqual([w["status"] for w in windows], ["complete", "complete"])
-        self.assertEqual([w["added_count"] for w in windows], [6, 1])
-        self.assertEqual([w["pages"] for w in windows], [2, 1])
-        self.assertTrue(all(w["more_pages"] and w["pagination_cutoff"] == END - 300 for w in windows))
+        self.assertEqual([w["added_count"] for w in windows], [6, 2])
+        self.assertEqual([w["pages"] for w in windows], [2, 2])
+        self.assertTrue(all(not w["more_pages"] and "pagination_cutoff" not in w for w in windows))
         self.assertEqual([(o["page"], o["request"], o["lookback_hours"]) for o in hits["4"]],
                          [(2, 2, 24), (1, 3, 1)])
-        self.assertEqual([a["page"] for a in attempts], [1, 2, 1])
-        for call, hours, number in zip(self.transport.call_args_list, [24, 24, 1], [1, 2, 1]):
+        self.assertEqual([a["page"] for a in attempts], [1, 2, 1, 2])
+        for call, hours, number in zip(self.transport.call_args_list, [24, 24, 1, 1], [1, 2, 1, 2]):
             query = parse_qs(urlsplit(call.args[0]).query)
             self.assertEqual(query["page"], [str(number)])
             self.assertEqual(query["pubtime_begin_s"], [str(END - hours * 3600)])
@@ -96,12 +97,12 @@ class RecentKeywordTest(unittest.TestCase):
         replies = [page((1, 10), (2, 11), (3, 12), total=7),
                    page((4, 60), (5, 120), (6, 3600), number=2, total=7),
                    page((7, 3600), number=3, total=7)]
-        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=7200)
+        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=5)
         self.assertEqual(set(hits), set("123456"))
-        self.assertEqual(window["pagination_cutoff"], END - 3600)
+        self.assertTrue(window["more_pages"])
         self.assertEqual((window["status"], window["error"]), ("partial", "search page limit reached"))
         self.assertIsNone(window["added_count"])
-        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=7200, pages=3)
+        hits, _, (window,) = self.sample(replies, lookback_hours=[1], interval_seconds=5, pages=3)
         self.assertEqual((len(hits), window["status"], window["pages"]), (7, "complete", 3))
         self.assertFalse(window["more_pages"])
 
